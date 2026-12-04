@@ -1,0 +1,148 @@
+{
+  "schema": 2,
+  "map": "厄运之女",
+  "difficulty": "新手",
+  "floor": "f1",
+  "reference": "随机箱子样本10.png",
+  "source_count": 11,
+  "panel": [
+    470,
+    60,
+    1520,
+    1000
+  ],
+  "canvas_origin_in_reference_panel": [
+    313,
+    177
+  ],
+  "canvas_size": [
+    622,
+    577
+  ],
+  "scale": 1.0,
+  "uncovered_value": 0,
+  "coverage_pixels": 127690,
+  "walkable_pixels": 117167,
+  "walkable_ratio": 0.326467,
+  "coverage_ratio": 0.355788,
+  "transforms": {
+    "map_overview.png": {
+      "dx": 0.0142,
+      "dy": 0.0101,
+      "score": 0.94101,
+      "method": "phase",
+      "overlap": 0.96606
+    },
+    "红色区域0-刚进室内大厅门-全览.png": {
+      "dx": -0.1017,
+      "dy": 0.1233,
+      "score": 0.59795,
+      "method": "phase",
+      "overlap": 0.81912
+    },
+    "红色区域1-非常短的走廊-开启地图G全览样本（概率走廊中间刷新夹子，需要贴着墙走）.png": {
+      "dx": 0.05,
+      "dy": 0.1013,
+      "score": 0.6077,
+      "method": "phase",
+      "overlap": 0.82861
+    },
+    "红色区域2-开启地图G全览样本-走廊.png": {
+      "dx": 0.0173,
+      "dy": 0.0815,
+      "score": 0.69496,
+      "method": "phase",
+      "overlap": 0.90991
+    },
+    "红色区域3-打开地图G全览图-走廊（一定刷2个箱子或瓷瓶，具体见专门讲箱子分布的文件夹）.png": {
+      "dx": 0.0055,
+      "dy": 0.0449,
+      "score": 0.70337,
+      "method": "phase",
+      "overlap": 0.85011
+    },
+    "绿色区域0-橙色房间-开启地图G全览样本-新手难度不会刷箱子（但是会刷掉地上的物品）.png": {
+      "dx": 0.0233,
+      "dy": 0.0643,
+      "score": 0.65771,
+      "method": "phase",
+      "overlap": 0.8796
+    },
+    "固定刷木箱&瓷瓶点1-全览.png": {
+      "dx": 0.4752,
+      "dy": 0.2327,
+      "score": 0.76881,
+      "method": "phase+ecc",
+      "overlap": 0.942
+    },
+    "固定刷木箱&瓷瓶点2-全览图.png": {
+      "dx": 0.0361,
+      "dy": 0.0732,
+      "score": 0.77366,
+      "method": "phase",
+      "overlap": 0.94392
+    },
+    "固定刷木箱点1-全览图（没有全开只能看到这一些）.png": {
+      "dx": 0.0327,
+      "dy": -0.0002,
+      "score": 0.74443,
+      "method": "phase",
+      "overlap": 0.93768
+    },
+    "固定刷木箱点2-全览.png": {
+      "dx": -0.0002,
+      "dy": 0.0693,
+      "score": 0.74276,
+      "method": "phase",
+      "overlap": 0.93123
+    },
+    "随机箱子样本10.png": {
+      "dx": 0.0,
+      "dy": 0.0,
+      "score": 1.0,
+      "method": "identity",
+      "overlap": 1.0
+    }
+  },
+  "train_frames": [
+    "map_overview.png",
+    "红色区域0-刚进室内大厅门-全览.png",
+    "红色区域1-非常短的走廊-开启地图G全览样本（概率走廊中间刷新夹子，需要贴着墙走）.png",
+    "红色区域2-开启地图G全览样本-走廊.png",
+    "红色区域3-打开地图G全览图-走廊（一定刷2个箱子或瓷瓶，具体见专门讲箱子分布的文件夹）.png",
+    "绿色区域0-橙色房间-开启地图G全览样本-新手难度不会刷箱子（但是会刷掉地上的物品）.png",
+    "固定刷木箱&瓷瓶点1-全览.png",
+    "固定刷木箱&瓷瓶点2-全览图.png",
+    "固定刷木箱点1-全览图（没有全开只能看到这一些）.png",
+    "固定刷木箱点2-全览.png",
+    "随机箱子样本10.png"
+  ],
+  "holdout_frames": [
+    "路线指引原图&随机箱子样本1.png",
+    "附加：特殊区域雕像交互位置(全览模式）.png",
+    "随机箱子样本11.png",
+    "随机箱子样本2（新手局只会刷两个大箱子）.png",
+    "随机箱子样本3.png",
+    "随机箱子样本5.png",
+    "随机箱子样本6.png",
+    "随机箱子样本7.png",
+    "随机箱子样本8.png",
+    "随机箱子样本9.png"
+  ],
+  "skipped": [
+    {
+      "path": "D:\\autogames\\IDV-auto\\pngshots\\map_f9\\map_other_room.png",
+      "reason": "map_other_room.png: 视图 'myloc' ≠ 'fullview'，拒绝混入主图"
+    },
+    {
+      "path": "D:\\autogames\\IDV-auto\\pngshots\\map_f9\\map_room_chests.png",
+      "reason": "map_room_chests.png: 视图 'myloc' ≠ 'fullview'，拒绝混入主图"
+    },
+    {
+      "path": "D:\\autogames\\IDV-auto\\pngshots\\regions\\红色区域0-开启夜视仪-关掉地图G样本-更远距离全览样本.png",
+      "reason": "红色区域0-开启夜视仪-关掉地图G样本-更远距离全览样本.png: 视图 None ≠ 'fullview'，拒绝混入主图"
+    }
+  ],
+  "note": "origin 是主图左上角在参考帧 MAP_PANEL 中的坐标；master=干净视觉，walkable=严格真实地板，coverage=地板附近真实观测像素；参考帧视觉优先。",
+  "fog_suppress": true
+}

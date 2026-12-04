@@ -1,0 +1,9 @@
+# 核心依赖（本机 envs/default 已有 numpy / cv2）
+numpy>=1.26
+opencv-python>=4.8
+
+# 可选：局部 OCR（读物品价值等）。本机已装 rapidocr-onnxruntime(GPU)
+# rapidocr-onnxruntime>=1.3
+
+# 可选：目标检测（怪物/宝箱/物品/陷阱）。3070 8G 建议 YOLOv8s/v11s 导 ONNX
+# onnxruntime-gpu==1.26.0   # 注意必须匹配 CUDA 大版本，且卸掉同名 CPU 包

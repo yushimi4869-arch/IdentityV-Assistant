@@ -1,0 +1,161 @@
+{
+  "metric": "留出帧重对齐残差（几何一致性，不是实机玩家定位误差）",
+  "holdout": [
+    {
+      "name": "路线指引原图&随机箱子样本1.png",
+      "transform": {
+        "dx": 0.2073,
+        "dy": 0.4981,
+        "score": 0.95425,
+        "method": "phase+ecc",
+        "overlap": 0.98425
+      },
+      "residual_px": 0.5395,
+      "score": 0.95425,
+      "containment": 0.98425,
+      "iou": 0.88426
+    },
+    {
+      "name": "附加：特殊区域雕像交互位置(全览模式）.png",
+      "transform": {
+        "dx": -0.0423,
+        "dy": 0.0193,
+        "score": 0.8897,
+        "method": "phase",
+        "overlap": 0.99978
+      },
+      "residual_px": 0.0465,
+      "score": 0.8897,
+      "containment": 0.99978,
+      "iou": 0.63282
+    },
+    {
+      "name": "随机箱子样本11.png",
+      "transform": {
+        "dx": 0.2321,
+        "dy": 0.407,
+        "score": 0.88272,
+        "method": "phase+ecc",
+        "overlap": 0.91682
+      },
+      "residual_px": 0.4685,
+      "score": 0.88272,
+      "containment": 0.91682,
+      "iou": 0.80315
+    },
+    {
+      "name": "随机箱子样本2（新手局只会刷两个大箱子）.png",
+      "transform": {
+        "dx": -0.4832,
+        "dy": 0.2057,
+        "score": 0.91646,
+        "method": "phase+ecc",
+        "overlap": 0.96264
+      },
+      "residual_px": 0.5252,
+      "score": 0.91646,
+      "containment": 0.96264,
+      "iou": 0.8087
+    },
+    {
+      "name": "随机箱子样本3.png",
+      "transform": {
+        "dx": 0.1074,
+        "dy": 0.4937,
+        "score": 0.97218,
+        "method": "phase+ecc",
+        "overlap": 0.99227
+      },
+      "residual_px": 0.5053,
+      "score": 0.97218,
+      "containment": 0.99227,
+      "iou": 0.9253
+    },
+    {
+      "name": "随机箱子样本5.png",
+      "transform": {
+        "dx": 0.3383,
+        "dy": 0.4487,
+        "score": 0.95334,
+        "method": "phase+ecc",
+        "overlap": 0.98704
+      },
+      "residual_px": 0.562,
+      "score": 0.95334,
+      "containment": 0.98704,
+      "iou": 0.8747
+    },
+    {
+      "name": "随机箱子样本6.png",
+      "transform": {
+        "dx": 0.0202,
+        "dy": 0.0507,
+        "score": 0.9574,
+        "method": "phase",
+        "overlap": 0.99212
+      },
+      "residual_px": 0.0545,
+      "score": 0.9574,
+      "containment": 0.99212,
+      "iou": 0.87639
+    },
+    {
+      "name": "随机箱子样本7.png",
+      "transform": {
+        "dx": 0.0066,
+        "dy": 0.0148,
+        "score": 0.96457,
+        "method": "phase",
+        "overlap": 0.99502
+      },
+      "residual_px": 0.0162,
+      "score": 0.96457,
+      "containment": 0.99502,
+      "iou": 0.89352
+    },
+    {
+      "name": "随机箱子样本8.png",
+      "transform": {
+        "dx": 0.0229,
+        "dy": 0.0084,
+        "score": 0.96206,
+        "method": "phase",
+        "overlap": 0.99472
+      },
+      "residual_px": 0.0244,
+      "score": 0.96206,
+      "containment": 0.99472,
+      "iou": 0.88585
+    },
+    {
+      "name": "随机箱子样本9.png",
+      "transform": {
+        "dx": 0.1198,
+        "dy": 0.1731,
+        "score": 0.97026,
+        "method": "phase+ecc",
+        "overlap": 0.99147
+      },
+      "residual_px": 0.2105,
+      "score": 0.97026,
+      "containment": 0.99147,
+      "iou": 0.92077
+    }
+  ],
+  "residual_median_px": 0.3395,
+  "residual_p95_px": 0.5519,
+  "skipped": [
+    {
+      "path": "D:\\autogames\\IDV-auto\\pngshots\\map_f9\\map_other_room.png",
+      "reason": "map_other_room.png: 视图 'myloc' ≠ 'fullview'，拒绝混入主图"
+    },
+    {
+      "path": "D:\\autogames\\IDV-auto\\pngshots\\map_f9\\map_room_chests.png",
+      "reason": "map_room_chests.png: 视图 'myloc' ≠ 'fullview'，拒绝混入主图"
+    },
+    {
+      "path": "D:\\autogames\\IDV-auto\\pngshots\\regions\\红色区域0-开启夜视仪-关掉地图G样本-更远距离全览样本.png",
+      "reason": "红色区域0-开启夜视仪-关掉地图G样本-更远距离全览样本.png: 视图 None ≠ 'fullview'，拒绝混入主图"
+    }
+  ]
+}

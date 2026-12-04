@@ -1,0 +1,5284 @@
+{
+  "schema": 2,
+  "map": "厄运之女",
+  "difficulty": "新手",
+  "floor": "f1",
+  "canvas_size": [
+    622,
+    577
+  ],
+  "canvas_origin_in_reference_panel": [
+    313,
+    177
+  ],
+  "floor_scope": {
+    "included": [
+      "f1"
+    ],
+    "excluded": [
+      {
+        "floor": "f2",
+        "reason": "首版无可靠楼梯坐标和二楼主图，不做二维连线，不纳入路线"
+      }
+    ],
+    "stairs_status": "unresolved_not_guessed"
+  },
+  "source_coordinate_note": "v2 路线/门/房样本是 1920×1080 全屏坐标；固定槽位是全览面板坐标；raw_canvas_xy 为未吸附原始投影，synthetic_walkable_bridge 为穿墙段的地板内桥点。",
+  "coverage_note": "coverage 只表示真实观测，不等于可走区域；walkable 来自独立真实地板掩码，路线不得用 coverage 重画。",
+  "nodes": [
+    {
+      "id": "route_start",
+      "kind": "start",
+      "name": "早局真实入口盘心",
+      "source_space": "screen_1920x1080",
+      "source_xy": [
+        1068.0,
+        746.0
+      ],
+      "canvas_xy": [
+        285.0,
+        509.0
+      ],
+      "evidence": "pngshots/regions/红色区域0.png：早局玩家盘心 (1068,746)",
+      "verification": "offline_evidence_only",
+      "raw_canvas_xy": [
+        285.0,
+        509.0
+      ],
+      "clearance_px": 39.9534912109375,
+      "snap_distance_px": 0.0
+    },
+    {
+      "id": "exit",
+      "kind": "exit",
+      "name": "出口图标旁安全接近点",
+      "source_space": "screen_1920x1080",
+      "source_xy": [
+        1068.0,
+        798.5
+      ],
+      "canvas_xy": [
+        296.0,
+        562.0
+      ],
+      "evidence": "随机箱子样本10.png：出口图标 ROI(1045,780)-(1092,817)；节点为净空接近点",
+      "verification": "offline_evidence_only",
+      "raw_canvas_xy": [
+        285.0,
+        561.5
+      ],
+      "clearance_px": 6.196899890899658,
+      "snap_distance_px": 11.01135777277262
+    },
+    {
+      "id": "wood_1",
+      "kind": "fixed_slot",
+      "name": "固定木箱点1",
+      "source_space": "reference_panel",
+      "source_xy": [
+        755.0,
+        461.0
+      ],
+      "canvas_xy": [
+        442.0,
+        284.0
+      ],
+      "evidence": "logs/route_guide/slot_vs_chest.json + docs/context/DECISIONS.md",
+      "verification": "offline_evidence_only",
+      "raw_canvas_xy": [
+        442.0,
+        284.0
+      ],
+      "clearance_px": 13.0,
+      "snap_distance_px": 0.0
+    },
+    {
+      "id": "wood_2",
+      "kind": "fixed_slot",
+      "name": "固定木箱点2",
+      "source_space": "reference_panel",
+      "source_xy": [
+        715.0,
+        444.0
+      ],
+      "canvas_xy": [
+        402.0,
+        267.0
+      ],
+      "evidence": "logs/route_guide/slot_vs_chest.json + docs/context/DECISIONS.md",
+      "verification": "offline_evidence_only",
+      "raw_canvas_xy": [
+        402.0,
+        267.0
+      ],
+      "clearance_px": 24.78759765625,
+      "snap_distance_px": 0.0
+    },
+    {
+      "id": "mixed_1",
+      "kind": "fixed_slot",
+      "name": "固定箱/瓶点1",
+      "source_space": "reference_panel",
+      "source_xy": [
+        882.0,
+        414.0
+      ],
+      "canvas_xy": [
+        569.0,
+        237.0
+      ],
+      "evidence": "logs/route_guide/slot_vs_chest.json + docs/context/DECISIONS.md",
+      "verification": "offline_evidence_only",
+      "raw_canvas_xy": [
+        569.0,
+        237.0
+      ],
+      "clearance_px": 9.993799209594727,
+      "snap_distance_px": 0.0
+    },
+    {
+      "id": "mixed_2",
+      "kind": "fixed_slot",
+      "name": "固定箱/瓶点2",
+      "source_space": "reference_panel",
+      "source_xy": [
+        896.0,
+        375.0
+      ],
+      "canvas_xy": [
+        583.0,
+        198.0
+      ],
+      "evidence": "logs/route_guide/slot_vs_chest.json + docs/context/DECISIONS.md",
+      "verification": "offline_evidence_only",
+      "raw_canvas_xy": [
+        583.0,
+        198.0
+      ],
+      "clearance_px": 7.590699672698975,
+      "snap_distance_px": 0.0
+    },
+    {
+      "id": "statue",
+      "kind": "statue",
+      "name": "雕像交互中心",
+      "source_space": "screen_1920x1080",
+      "source_xy": [
+        1132.5,
+        317.2
+      ],
+      "canvas_xy": [
+        349.5,
+        80.19999999999999
+      ],
+      "evidence": "docs/context/HANDOFF.md：v2 雕像圆心配准",
+      "verification": "offline_evidence_only",
+      "raw_canvas_xy": [
+        349.5,
+        80.19999999999999
+      ],
+      "clearance_px": 43.0,
+      "snap_distance_px": 0.0
+    },
+    {
+      "id": "hidden_room_south",
+      "kind": "door",
+      "name": "雕像隐藏房南侧安全入口",
+      "source_space": "screen_1920x1080",
+      "source_xy": [
+        1132.5,
+        333.0
+      ],
+      "canvas_xy": [
+        349.5,
+        96.0
+      ],
+      "evidence": "docs/context/HANDOFF.md：入口南侧 x≈1119–1146、y≈333；中心为区间中点",
+      "verification": "offline_evidence_only",
+      "raw_canvas_xy": [
+        349.5,
+        96.0
+      ],
+      "clearance_px": 29.16279411315918,
+      "snap_distance_px": 0.0
+    },
+    {
+      "id": "random_chest_green1",
+      "kind": "random_chest_room",
+      "name": "随机大箱子候选房·绿色区域1（3选1或不刷）",
+      "source_space": "screen_1920x1080",
+      "source_xy": [
+        1195.0,
+        556.0
+      ],
+      "canvas_xy": [
+        412.0,
+        319.0
+      ],
+      "evidence": "pngshots/regions/绿色区域1-橙色房间-打开地图G样本-概率三个位置刷新一个宝箱或者不刷宝箱（详细见专门讲箱子分布的文件夹）.png：玩家盘心",
+      "verification": "offline_evidence_only",
+      "raw_canvas_xy": [
+        412.0,
+        319.0
+      ],
+      "clearance_px": 43.0,
+      "snap_distance_px": 0.0
+    },
+    {
+      "id": "random_chest_green3",
+      "kind": "random_chest_room",
+      "name": "随机大箱子候选房·绿色区域3（2选1或不刷）",
+      "source_space": "screen_1920x1080",
+      "source_xy": [
+        1263.0,
+        382.0
+      ],
+      "canvas_xy": [
+        480.0,
+        145.0
+      ],
+      "evidence": "pngshots/regions/绿色区域3-打开地图G样本-2个随机点位概率刷一个箱子.png：玩家盘心",
+      "verification": "offline_evidence_only",
+      "raw_canvas_xy": [
+        480.0,
+        145.0
+      ],
+      "clearance_px": 25.0,
+      "snap_distance_px": 0.0
+    },
+    {
+      "id": "no_chest_green0",
+      "kind": "no_chest_room",
+      "name": "新手不刷随机大箱子房·绿色区域0",
+      "source_space": "screen_1920x1080",
+      "source_xy": [
+        1199.0,
+        726.0
+      ],
+      "canvas_xy": [
+        416.0,
+        489.0
+      ],
+      "evidence": "pngshots/regions/绿色区域0-橙色房间-开启地图G全览样本-新手难度不会刷箱子（但是会刷掉地上的物品）.png",
+      "verification": "offline_evidence_only",
+      "raw_canvas_xy": [
+        416.0,
+        489.0
+      ],
+      "clearance_px": 23.181396484375,
+      "snap_distance_px": 0.0
+    },
+    {
+      "id": "red1_trap_corridor",
+      "kind": "hazard",
+      "name": "红色区域1·概率夹子短走廊",
+      "source_space": "screen_1920x1080",
+      "source_xy": [
+        1132.0,
+        773.0
+      ],
+      "canvas_xy": [
+        349.0,
+        536.0
+      ],
+      "evidence": "pngshots/regions/红色区域1-非常短的走廊-开启地图G全览样本（概率走廊中间刷新夹子，需要贴着墙走）.png：玩家盘心",
+      "verification": "offline_evidence_only",
+      "raw_canvas_xy": [
+        349.0,
+        536.0
+      ],
+      "clearance_px": 8.0,
+      "snap_distance_px": 0.0
+    },
+    {
+      "id": "door_ne",
+      "kind": "door",
+      "name": "黄线门·door_ne",
+      "source_space": "screen_1920x1080",
+      "source_xy": [
+        1324.857142857143,
+        344.57142857142856
+      ],
+      "canvas_xy": [
+        541.8571428571429,
+        107.57142857142856
+      ],
+      "evidence": "随机箱子样本10.png：core.door_state.read_doors；样本 open=True；canvas_xy 为安全接近点",
+      "verification": "offline_evidence_only",
+      "interaction_source_xy": [
+        1324.857142857143,
+        344.57142857142856
+      ],
+      "raw_canvas_xy": [
+        541.8571428571429,
+        107.57142857142856
+      ],
+      "clearance_px": 13.984498977661133,
+      "snap_distance_px": 0.0,
+      "interaction_canvas_xy": [
+        541.8571428571429,
+        107.57142857142856
+      ]
+    },
+    {
+      "id": "door_east",
+      "kind": "door",
+      "name": "黄线门·door_east",
+      "source_space": "screen_1920x1080",
+      "source_xy": [
+        1234.1904761904761,
+        402.3333333333333
+      ],
+      "canvas_xy": [
+        451.19047619047615,
+        165.33333333333331
+      ],
+      "evidence": "随机箱子样本10.png：core.door_state.read_doors；样本 open=True；canvas_xy 为安全接近点",
+      "verification": "offline_evidence_only",
+      "interaction_source_xy": [
+        1234.1904761904761,
+        402.3333333333333
+      ],
+      "raw_canvas_xy": [
+        451.19047619047615,
+        165.33333333333331
+      ],
+      "clearance_px": 13.0,
+      "snap_distance_px": 0.0,
+      "interaction_canvas_xy": [
+        451.19047619047615,
+        165.33333333333331
+      ]
+    },
+    {
+      "id": "door_south_e",
+      "kind": "door",
+      "name": "黄线门·door_south_e",
+      "source_space": "screen_1920x1080",
+      "source_xy": [
+        1149.9,
+        764.7
+      ],
+      "canvas_xy": [
+        366.9000000000001,
+        527.7
+      ],
+      "evidence": "随机箱子样本10.png：core.door_state.read_doors；样本 open=True；canvas_xy 为安全接近点",
+      "verification": "offline_evidence_only",
+      "interaction_source_xy": [
+        1149.9,
+        764.7
+      ],
+      "raw_canvas_xy": [
+        366.9000000000001,
+        527.7
+      ],
+      "clearance_px": 14.5906982421875,
+      "snap_distance_px": 0.0,
+      "interaction_canvas_xy": [
+        366.9000000000001,
+        527.7
+      ]
+    },
+    {
+      "id": "door_south_w",
+      "kind": "door",
+      "name": "黄线门·door_south_w",
+      "source_space": "screen_1920x1080",
+      "source_xy": [
+        1029.0,
+        767.1052631578947
+      ],
+      "canvas_xy": [
+        246.0,
+        530.1052631578947
+      ],
+      "evidence": "随机箱子样本10.png：core.door_state.read_doors；样本 open=True；canvas_xy 为安全接近点",
+      "verification": "offline_evidence_only",
+      "interaction_source_xy": [
+        1029.0,
+        767.1052631578947
+      ],
+      "raw_canvas_xy": [
+        246.0,
+        530.1052631578947
+      ],
+      "clearance_px": 14.0,
+      "snap_distance_px": 0.0,
+      "interaction_canvas_xy": [
+        246.0,
+        530.1052631578947
+      ]
+    },
+    {
+      "id": "door_mid_w",
+      "kind": "door",
+      "name": "黄线门·door_mid_w",
+      "source_space": "screen_1920x1080",
+      "source_xy": [
+        1025.5,
+        615.0
+      ],
+      "canvas_xy": [
+        239.0,
+        379.0
+      ],
+      "evidence": "pngshots/map_f9/map_overview.png：core.door_state.read_doors；样本 open=False；canvas_xy 为安全接近点",
+      "verification": "offline_evidence_only",
+      "interaction_source_xy": [
+        1025.5,
+        615.0
+      ],
+      "raw_canvas_xy": [
+        242.5,
+        378.0
+      ],
+      "clearance_px": 6.0,
+      "snap_distance_px": 3.640054944640259,
+      "interaction_canvas_xy": [
+        242.5,
+        378.0
+      ]
+    }
+  ],
+  "special_regions": [
+    {
+      "id": "statue_hidden_room",
+      "name": "雕像隐藏房",
+      "source_space": "screen_1920x1080",
+      "source_bbox": [
+        1086.0,
+        236.0,
+        1180.0,
+        333.0
+      ],
+      "canvas_bbox": [
+        303.0,
+        -1.0,
+        397.0,
+        96.0
+      ],
+      "evidence": "docs/context/HANDOFF.md：隐藏房范围 (1086,236)-(1180,333)"
+    }
+  ],
+  "route": {
+    "source": "logs/route_guide/v2_waypoints.png（右半底→顶）+ logs/route_guide/v2_waypoints.json（左半单程顶→底）+ 净空地板上桥接闭环",
+    "closed_loop": true,
+    "simple_closed_loop": true,
+    "self_intersection_count": 0,
+    "self_intersection_pairs": [],
+    "loop_pruned_points": 12,
+    "pruned_source_points": [
+      {
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1072.1,
+          805.1
+        ],
+        "canvas_xy": [
+          296.0,
+          568.0
+        ],
+        "reason": "closure_endpoint_spike"
+      },
+      {
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1072.0,
+          774.8284271247462
+        ],
+        "canvas_xy": [
+          289.0,
+          537.8284271247462
+        ],
+        "reason": "closure_start_spike"
+      },
+      {
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          931.0,
+          465.9
+        ],
+        "canvas_xy": [
+          148.0,
+          228.89999999999998
+        ],
+        "reason": "self_intersection_loop"
+      },
+      {
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          946.1,
+          451.0
+        ],
+        "canvas_xy": [
+          163.10000000000002,
+          214.0
+        ],
+        "reason": "self_intersection_loop"
+      },
+      {
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          916.1,
+          497.0
+        ],
+        "canvas_xy": [
+          133.10000000000002,
+          260.0
+        ],
+        "reason": "self_intersection_loop"
+      },
+      {
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          890.9,
+          500.0
+        ],
+        "canvas_xy": [
+          107.89999999999998,
+          263.0
+        ],
+        "reason": "self_intersection_loop"
+      },
+      {
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          915.9,
+          494.2
+        ],
+        "canvas_xy": [
+          132.89999999999998,
+          257.2
+        ],
+        "reason": "self_intersection_loop"
+      },
+      {
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          905.7,
+          490.7
+        ],
+        "canvas_xy": [
+          122.70000000000005,
+          253.7
+        ],
+        "reason": "self_intersection_loop"
+      },
+      {
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1058.1,
+          790.0
+        ],
+        "canvas_xy": [
+          272.0,
+          549.0
+        ],
+        "reason": "self_intersection_loop"
+      },
+      {
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1061.5,
+          796.5
+        ],
+        "canvas_xy": [
+          272.0,
+          549.0
+        ],
+        "reason": "self_intersection_loop"
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1055.0,
+          785.0
+        ],
+        "canvas_xy": [
+          272.0,
+          548.0
+        ],
+        "reason": "self_intersection_loop"
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1056.0,
+          785.0
+        ],
+        "canvas_xy": [
+          273.0,
+          548.0
+        ],
+        "reason": "self_intersection_loop"
+      }
+    ],
+    "right_half_included": true,
+    "right_top_split_index": 35,
+    "bridge_to_top_px": 3.893447961448917,
+    "bridge_points_inserted": 99,
+    "bridge_points_retained": 97,
+    "bridge_points_pruned": 2,
+    "spacing_median_px": 7.163417256470995,
+    "spacing_max_px": 42.166806121868994,
+    "wall_crossing_segments": 0,
+    "waypoints": [
+      {
+        "index": 0,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1074.0,
+          804.0
+        ],
+        "raw_canvas_xy": [
+          291.0,
+          567.0
+        ],
+        "canvas_xy": [
+          296.0,
+          567.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 5.0,
+        "is_bridge": false
+      },
+      {
+        "index": 1,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1092.3431457505076,
+          764.0
+        ],
+        "raw_canvas_xy": [
+          309.3431457505076,
+          527.0
+        ],
+        "canvas_xy": [
+          309.3431457505076,
+          527.0
+        ],
+        "clearance_px": 17.393798828125,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 2,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1122.3431457505076,
+          764.0
+        ],
+        "raw_canvas_xy": [
+          339.3431457505076,
+          527.0
+        ],
+        "canvas_xy": [
+          339.3431457505076,
+          527.0
+        ],
+        "clearance_px": 13.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 3,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1152.3431457505076,
+          764.0
+        ],
+        "raw_canvas_xy": [
+          369.3431457505076,
+          527.0
+        ],
+        "canvas_xy": [
+          369.3431457505076,
+          527.0
+        ],
+        "clearance_px": 13.984498977661133,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 4,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1180.192388155425,
+          758.8076118445749
+        ],
+        "raw_canvas_xy": [
+          397.1923881554251,
+          521.8076118445749
+        ],
+        "canvas_xy": [
+          397.1923881554251,
+          521.8076118445749
+        ],
+        "clearance_px": 22.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 5,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1201.9913780286483,
+          739.0086219713518
+        ],
+        "raw_canvas_xy": [
+          418.99137802864834,
+          502.0086219713518
+        ],
+        "canvas_xy": [
+          418.99137802864834,
+          502.0086219713518
+        ],
+        "clearance_px": 12.984498977661133,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 6,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1223.7903679018714,
+          719.2096320981286
+        ],
+        "raw_canvas_xy": [
+          440.7903679018714,
+          482.2096320981286
+        ],
+        "canvas_xy": [
+          440.7903679018714,
+          482.2096320981286
+        ],
+        "clearance_px": 14.393798828125,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 7,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1248.7329726952405,
+          707.0
+        ],
+        "raw_canvas_xy": [
+          465.7329726952405,
+          470.0
+        ],
+        "canvas_xy": [
+          465.7329726952405,
+          470.0
+        ],
+        "clearance_px": 13.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 8,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1278.7329726952405,
+          707.0
+        ],
+        "raw_canvas_xy": [
+          495.7329726952405,
+          470.0
+        ],
+        "canvas_xy": [
+          495.7329726952405,
+          470.0
+        ],
+        "clearance_px": 13.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 9,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1284.0,
+          681.6812408671326
+        ],
+        "raw_canvas_xy": [
+          501.0,
+          444.6812408671326
+        ],
+        "canvas_xy": [
+          501.0,
+          444.6812408671326
+        ],
+        "clearance_px": 13.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 10,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1284.0,
+          651.6812408671326
+        ],
+        "raw_canvas_xy": [
+          501.0,
+          414.6812408671326
+        ],
+        "canvas_xy": [
+          501.0,
+          414.6812408671326
+        ],
+        "clearance_px": 13.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 11,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1259.5096679918788,
+          645.0
+        ],
+        "raw_canvas_xy": [
+          476.5096679918788,
+          408.0
+        ],
+        "canvas_xy": [
+          476.5096679918788,
+          408.0
+        ],
+        "clearance_px": 15.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 12,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1229.5096679918788,
+          645.0
+        ],
+        "raw_canvas_xy": [
+          446.5096679918788,
+          408.0
+        ],
+        "canvas_xy": [
+          446.5096679918788,
+          408.0
+        ],
+        "clearance_px": 15.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 13,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1221.0,
+          622.338095116625
+        ],
+        "raw_canvas_xy": [
+          438.0,
+          385.338095116625
+        ],
+        "canvas_xy": [
+          438.0,
+          385.338095116625
+        ],
+        "clearance_px": 15.184497833251953,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 14,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1221.4680374315349,
+          592.531962568465
+        ],
+        "raw_canvas_xy": [
+          438.46803743153487,
+          355.531962568465
+        ],
+        "canvas_xy": [
+          438.46803743153487,
+          355.531962568465
+        ],
+        "clearance_px": 17.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 15,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1221.0,
+          563.4127334926065
+        ],
+        "raw_canvas_xy": [
+          438.0,
+          326.41273349260655
+        ],
+        "canvas_xy": [
+          438.0,
+          326.41273349260655
+        ],
+        "clearance_px": 17.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 16,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1221.0,
+          533.4127334926065
+        ],
+        "raw_canvas_xy": [
+          438.0,
+          296.41273349260655
+        ],
+        "canvas_xy": [
+          438.0,
+          296.41273349260655
+        ],
+        "clearance_px": 17.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 17,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1221.0,
+          503.41273349260655
+        ],
+        "raw_canvas_xy": [
+          438.0,
+          266.41273349260655
+        ],
+        "canvas_xy": [
+          438.0,
+          266.41273349260655
+        ],
+        "clearance_px": 18.378297805786133,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 18,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1244.1730529450203,
+          496.0
+        ],
+        "raw_canvas_xy": [
+          461.17305294502034,
+          259.0
+        ],
+        "canvas_xy": [
+          461.17305294502034,
+          259.0
+        ],
+        "clearance_px": 13.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 19,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1274.1730529450203,
+          496.0
+        ],
+        "raw_canvas_xy": [
+          491.17305294502034,
+          259.0
+        ],
+        "canvas_xy": [
+          491.17305294502034,
+          259.0
+        ],
+        "clearance_px": 13.1968994140625,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 20,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1281.0,
+          471.65537417972587
+        ],
+        "raw_canvas_xy": [
+          498.0,
+          234.65537417972587
+        ],
+        "canvas_xy": [
+          498.0,
+          234.65537417972587
+        ],
+        "clearance_px": 13.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 21,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1302.930412257901,
+          463.0
+        ],
+        "raw_canvas_xy": [
+          519.930412257901,
+          226.0
+        ],
+        "canvas_xy": [
+          519.930412257901,
+          226.0
+        ],
+        "clearance_px": 14.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 22,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1332.930412257901,
+          463.0
+        ],
+        "raw_canvas_xy": [
+          549.930412257901,
+          226.0
+        ],
+        "canvas_xy": [
+          549.930412257901,
+          226.0
+        ],
+        "clearance_px": 14.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 23,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1362.930412257901,
+          463.0
+        ],
+        "raw_canvas_xy": [
+          579.930412257901,
+          226.0
+        ],
+        "canvas_xy": [
+          579.930412257901,
+          226.0
+        ],
+        "clearance_px": 24.984495162963867,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 24,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1376.0,
+          445.4838013044721
+        ],
+        "raw_canvas_xy": [
+          593.0,
+          208.48380130447208
+        ],
+        "canvas_xy": [
+          593.0,
+          208.48380130447208
+        ],
+        "clearance_px": 16.799997329711914,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 25,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1376.0,
+          415.4838013044721
+        ],
+        "raw_canvas_xy": [
+          593.0,
+          178.48380130447208
+        ],
+        "canvas_xy": [
+          593.0,
+          178.48380130447208
+        ],
+        "clearance_px": 12.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 26,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1376.0,
+          385.4838013044721
+        ],
+        "raw_canvas_xy": [
+          593.0,
+          148.48380130447208
+        ],
+        "canvas_xy": [
+          593.0,
+          148.48380130447208
+        ],
+        "clearance_px": 12.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 27,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1376.0,
+          355.4838013044721
+        ],
+        "raw_canvas_xy": [
+          593.0,
+          118.48380130447208
+        ],
+        "canvas_xy": [
+          593.0,
+          118.48380130447208
+        ],
+        "clearance_px": 12.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 28,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1355.8980148668452,
+          345.0
+        ],
+        "raw_canvas_xy": [
+          572.8980148668452,
+          108.0
+        ],
+        "canvas_xy": [
+          572.8980148668452,
+          108.0
+        ],
+        "clearance_px": 13.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 29,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1325.8980148668452,
+          345.0
+        ],
+        "raw_canvas_xy": [
+          542.8980148668452,
+          108.0
+        ],
+        "canvas_xy": [
+          542.8980148668452,
+          108.0
+        ],
+        "clearance_px": 13.787599563598633,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 30,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1295.8980148668452,
+          345.0
+        ],
+        "raw_canvas_xy": [
+          512.8980148668452,
+          108.0
+        ],
+        "canvas_xy": [
+          512.8980148668452,
+          108.0
+        ],
+        "clearance_px": 16.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 31,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1271.2710313712737,
+          353.7289686287263
+        ],
+        "raw_canvas_xy": [
+          488.2710313712737,
+          116.7289686287263
+        ],
+        "canvas_xy": [
+          490.0,
+          119.0
+        ],
+        "clearance_px": 6.396899700164795,
+        "snap_distance_px": 2.854280296051703,
+        "is_bridge": false
+      },
+      {
+        "index": 32,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1258.0,
+          378.2319274480658
+        ],
+        "raw_canvas_xy": [
+          475.0,
+          141.2319274480658
+        ],
+        "canvas_xy": [
+          475.0,
+          141.2319274480658
+        ],
+        "clearance_px": 20.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 33,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1244.4009736861851,
+          402.59902631381493
+        ],
+        "raw_canvas_xy": [
+          461.4009736861851,
+          165.59902631381493
+        ],
+        "canvas_xy": [
+          461.4009736861851,
+          165.59902631381493
+        ],
+        "clearance_px": 15.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 34,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1214.5670624251577,
+          403.0
+        ],
+        "raw_canvas_xy": [
+          431.5670624251577,
+          166.0
+        ],
+        "canvas_xy": [
+          431.5670624251577,
+          166.0
+        ],
+        "clearance_px": 14.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 35,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1194.0,
+          392.9812759875308
+        ],
+        "raw_canvas_xy": [
+          411.0,
+          155.9812759875308
+        ],
+        "canvas_xy": [
+          411.0,
+          155.9812759875308
+        ],
+        "clearance_px": 14.787599563598633,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 36,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1194.0,
+          362.9812759875308
+        ],
+        "raw_canvas_xy": [
+          411.0,
+          125.98127598753081
+        ],
+        "canvas_xy": [
+          411.0,
+          125.98127598753081
+        ],
+        "clearance_px": 13.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 37,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1181.3299058743196,
+          342.3299058743197
+        ],
+        "raw_canvas_xy": [
+          398.3299058743196,
+          105.3299058743197
+        ],
+        "canvas_xy": [
+          398.3299058743196,
+          105.3299058743197
+        ],
+        "clearance_px": 14.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 38,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1155.1944794231274,
+          333.0
+        ],
+        "raw_canvas_xy": [
+          372.1944794231274,
+          96.0
+        ],
+        "canvas_xy": [
+          372.1944794231274,
+          96.0
+        ],
+        "clearance_px": 22.181398391723633,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 39,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1129.238022782283,
+          324.76197721771695
+        ],
+        "raw_canvas_xy": [
+          346.238022782283,
+          87.76197721771695
+        ],
+        "canvas_xy": [
+          346.238022782283,
+          87.76197721771695
+        ],
+        "clearance_px": 36.5596923828125,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 40,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1126.0,
+          322.6
+        ],
+        "raw_canvas_xy": [
+          343.0,
+          85.60000000000002
+        ],
+        "canvas_xy": [
+          343.0,
+          85.60000000000002
+        ],
+        "clearance_px": 37.968994140625,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 41,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1107.4,
+          334.0
+        ],
+        "raw_canvas_xy": [
+          324.4000000000001,
+          97.0
+        ],
+        "canvas_xy": [
+          324.4000000000001,
+          97.0
+        ],
+        "clearance_px": 21.575197219848633,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 42,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1089.0,
+          345.6
+        ],
+        "raw_canvas_xy": [
+          306.0,
+          108.60000000000002
+        ],
+        "canvas_xy": [
+          306.0,
+          108.60000000000002
+        ],
+        "clearance_px": 13.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 43,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1071.0,
+          357.6
+        ],
+        "raw_canvas_xy": [
+          288.0,
+          120.60000000000002
+        ],
+        "canvas_xy": [
+          288.0,
+          120.60000000000002
+        ],
+        "clearance_px": 15.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 44,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1087.0,
+          348.4
+        ],
+        "raw_canvas_xy": [
+          304.0,
+          111.39999999999998
+        ],
+        "canvas_xy": [
+          304.0,
+          111.39999999999998
+        ],
+        "clearance_px": 11.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 45,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1105.6,
+          337.0
+        ],
+        "raw_canvas_xy": [
+          322.5999999999999,
+          100.0
+        ],
+        "canvas_xy": [
+          322.5999999999999,
+          100.0
+        ],
+        "clearance_px": 21.772096633911133,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 46,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1123.6,
+          325.0
+        ],
+        "raw_canvas_xy": [
+          340.5999999999999,
+          88.0
+        ],
+        "canvas_xy": [
+          340.5999999999999,
+          88.0
+        ],
+        "clearance_px": 35.5751953125,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 47,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1118.5,
+          330.0
+        ],
+        "raw_canvas_xy": [
+          335.5,
+          93.0
+        ],
+        "canvas_xy": [
+          335.5,
+          93.0
+        ],
+        "clearance_px": 29.5906982421875,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 48,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1094.4,
+          345.3
+        ],
+        "raw_canvas_xy": [
+          311.4000000000001,
+          108.30000000000001
+        ],
+        "canvas_xy": [
+          311.4000000000001,
+          108.30000000000001
+        ],
+        "clearance_px": 14.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 49,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1071.4,
+          360.0
+        ],
+        "raw_canvas_xy": [
+          288.4000000000001,
+          123.0
+        ],
+        "canvas_xy": [
+          288.4000000000001,
+          123.0
+        ],
+        "clearance_px": 15.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 50,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1073.0,
+          367.6
+        ],
+        "raw_canvas_xy": [
+          290.0,
+          130.60000000000002
+        ],
+        "canvas_xy": [
+          290.0,
+          130.60000000000002
+        ],
+        "clearance_px": 13.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 51,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1071.6,
+          375.0
+        ],
+        "raw_canvas_xy": [
+          288.5999999999999,
+          138.0
+        ],
+        "canvas_xy": [
+          288.5999999999999,
+          138.0
+        ],
+        "clearance_px": 14.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 52,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1070.0,
+          382.6
+        ],
+        "raw_canvas_xy": [
+          287.0,
+          145.60000000000002
+        ],
+        "canvas_xy": [
+          287.0,
+          145.60000000000002
+        ],
+        "clearance_px": 14.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 53,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1071.4,
+          390.0
+        ],
+        "raw_canvas_xy": [
+          288.4000000000001,
+          153.0
+        ],
+        "canvas_xy": [
+          288.4000000000001,
+          153.0
+        ],
+        "clearance_px": 15.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 54,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1073.0,
+          397.6
+        ],
+        "raw_canvas_xy": [
+          290.0,
+          160.60000000000002
+        ],
+        "canvas_xy": [
+          290.0,
+          160.60000000000002
+        ],
+        "clearance_px": 13.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 55,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1062.4,
+          403.0
+        ],
+        "raw_canvas_xy": [
+          279.4000000000001,
+          166.0
+        ],
+        "canvas_xy": [
+          279.4000000000001,
+          166.0
+        ],
+        "clearance_px": 15.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 56,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1032.4,
+          403.0
+        ],
+        "raw_canvas_xy": [
+          249.4000000000001,
+          166.0
+        ],
+        "canvas_xy": [
+          249.4000000000001,
+          166.0
+        ],
+        "clearance_px": 14.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 57,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1002.4,
+          403.0
+        ],
+        "raw_canvas_xy": [
+          219.39999999999998,
+          166.0
+        ],
+        "canvas_xy": [
+          219.39999999999998,
+          166.0
+        ],
+        "clearance_px": 14.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 58,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          980.0,
+          413.0
+        ],
+        "raw_canvas_xy": [
+          197.0,
+          176.0
+        ],
+        "canvas_xy": [
+          197.0,
+          176.0
+        ],
+        "clearance_px": 15.984498977661133,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 59,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          965.0,
+          428.0
+        ],
+        "raw_canvas_xy": [
+          182.0,
+          191.0
+        ],
+        "canvas_xy": [
+          182.0,
+          191.0
+        ],
+        "clearance_px": 30.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 60,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          975.0,
+          420.0
+        ],
+        "raw_canvas_xy": [
+          192.0,
+          183.0
+        ],
+        "canvas_xy": [
+          192.0,
+          183.0
+        ],
+        "clearance_px": 20.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 61,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          970.0,
+          426.0
+        ],
+        "raw_canvas_xy": [
+          187.0,
+          189.0
+        ],
+        "canvas_xy": [
+          187.0,
+          189.0
+        ],
+        "clearance_px": 25.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 62,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          952.7,
+          441.0
+        ],
+        "raw_canvas_xy": [
+          169.70000000000005,
+          204.0
+        ],
+        "canvas_xy": [
+          169.70000000000005,
+          204.0
+        ],
+        "clearance_px": 38.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 63,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          953.0,
+          442.7
+        ],
+        "raw_canvas_xy": [
+          170.0,
+          205.7
+        ],
+        "canvas_xy": [
+          170.0,
+          205.7
+        ],
+        "clearance_px": 36.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 64,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          957.4,
+          439.6
+        ],
+        "raw_canvas_xy": [
+          174.39999999999998,
+          202.60000000000002
+        ],
+        "canvas_xy": [
+          174.39999999999998,
+          202.60000000000002
+        ],
+        "clearance_px": 38.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 65,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          938.9,
+          456.0
+        ],
+        "raw_canvas_xy": [
+          155.89999999999998,
+          219.0
+        ],
+        "canvas_xy": [
+          155.89999999999998,
+          219.0
+        ],
+        "clearance_px": 23.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 66,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          926.5,
+          469.0
+        ],
+        "raw_canvas_xy": [
+          143.5,
+          232.0
+        ],
+        "canvas_xy": [
+          143.5,
+          232.0
+        ],
+        "clearance_px": 13.39689826965332,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 67,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          920.0,
+          477.5
+        ],
+        "raw_canvas_xy": [
+          137.0,
+          240.5
+        ],
+        "canvas_xy": [
+          137.0,
+          240.5
+        ],
+        "clearance_px": 15.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 68,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          919.5,
+          479.5
+        ],
+        "raw_canvas_xy": [
+          136.5,
+          242.5
+        ],
+        "canvas_xy": [
+          136.5,
+          242.5
+        ],
+        "clearance_px": 14.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 69,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          915.0,
+          487.4
+        ],
+        "raw_canvas_xy": [
+          132.0,
+          250.39999999999998
+        ],
+        "canvas_xy": [
+          132.0,
+          250.39999999999998
+        ],
+        "clearance_px": 12.190698623657227,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 70,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          918.0,
+          494.4
+        ],
+        "raw_canvas_xy": [
+          135.0,
+          257.4
+        ],
+        "canvas_xy": [
+          135.0,
+          257.4
+        ],
+        "clearance_px": 15.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 71,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          891.4,
+          497.0
+        ],
+        "raw_canvas_xy": [
+          108.39999999999998,
+          260.0
+        ],
+        "canvas_xy": [
+          108.39999999999998,
+          260.0
+        ],
+        "clearance_px": 16.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 72,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          887.0,
+          501.1
+        ],
+        "raw_canvas_xy": [
+          104.0,
+          264.1
+        ],
+        "canvas_xy": [
+          104.0,
+          264.1
+        ],
+        "clearance_px": 12.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 73,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          887.1,
+          509.0
+        ],
+        "raw_canvas_xy": [
+          104.10000000000002,
+          272.0
+        ],
+        "canvas_xy": [
+          104.10000000000002,
+          272.0
+        ],
+        "clearance_px": 12.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 74,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          885.1,
+          517.0
+        ],
+        "raw_canvas_xy": [
+          102.10000000000002,
+          280.0
+        ],
+        "canvas_xy": [
+          102.10000000000002,
+          280.0
+        ],
+        "clearance_px": 12.190698623657227,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 75,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          885.9,
+          524.0
+        ],
+        "raw_canvas_xy": [
+          102.89999999999998,
+          287.0
+        ],
+        "canvas_xy": [
+          102.89999999999998,
+          287.0
+        ],
+        "clearance_px": 17.79069709777832,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 76,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          887.9,
+          532.0
+        ],
+        "raw_canvas_xy": [
+          104.89999999999998,
+          295.0
+        ],
+        "canvas_xy": [
+          104.89999999999998,
+          295.0
+        ],
+        "clearance_px": 16.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 77,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          887.1,
+          539.0
+        ],
+        "raw_canvas_xy": [
+          104.10000000000002,
+          302.0
+        ],
+        "canvas_xy": [
+          104.10000000000002,
+          302.0
+        ],
+        "clearance_px": 17.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 78,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          885.1,
+          547.0
+        ],
+        "raw_canvas_xy": [
+          102.10000000000002,
+          310.0
+        ],
+        "canvas_xy": [
+          102.10000000000002,
+          310.0
+        ],
+        "clearance_px": 19.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 79,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          885.9,
+          554.0
+        ],
+        "raw_canvas_xy": [
+          102.89999999999998,
+          317.0
+        ],
+        "canvas_xy": [
+          102.89999999999998,
+          317.0
+        ],
+        "clearance_px": 18.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 80,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          887.9,
+          562.0
+        ],
+        "raw_canvas_xy": [
+          104.89999999999998,
+          325.0
+        ],
+        "canvas_xy": [
+          104.89999999999998,
+          325.0
+        ],
+        "clearance_px": 16.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 81,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          887.1,
+          569.0
+        ],
+        "raw_canvas_xy": [
+          104.10000000000002,
+          332.0
+        ],
+        "canvas_xy": [
+          104.10000000000002,
+          332.0
+        ],
+        "clearance_px": 17.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 82,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          885.1,
+          577.0
+        ],
+        "raw_canvas_xy": [
+          102.10000000000002,
+          340.0
+        ],
+        "canvas_xy": [
+          102.10000000000002,
+          340.0
+        ],
+        "clearance_px": 20.378297805786133,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 83,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          891.0,
+          581.1
+        ],
+        "raw_canvas_xy": [
+          108.0,
+          344.1
+        ],
+        "canvas_xy": [
+          108.0,
+          344.1
+        ],
+        "clearance_px": 16.993797302246094,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 84,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          905.1,
+          581.0
+        ],
+        "raw_canvas_xy": [
+          122.10000000000002,
+          344.0
+        ],
+        "canvas_xy": [
+          122.10000000000002,
+          344.0
+        ],
+        "clearance_px": 11.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 85,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          935.1,
+          581.0
+        ],
+        "raw_canvas_xy": [
+          152.10000000000002,
+          344.0
+        ],
+        "canvas_xy": [
+          152.10000000000002,
+          344.0
+        ],
+        "clearance_px": 11.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 86,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          965.1,
+          581.0
+        ],
+        "raw_canvas_xy": [
+          182.10000000000002,
+          344.0
+        ],
+        "canvas_xy": [
+          182.10000000000002,
+          344.0
+        ],
+        "clearance_px": 11.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 87,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          959.9,
+          582.0
+        ],
+        "raw_canvas_xy": [
+          176.89999999999998,
+          345.0
+        ],
+        "canvas_xy": [
+          176.89999999999998,
+          345.0
+        ],
+        "clearance_px": 12.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 88,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          929.9,
+          582.0
+        ],
+        "raw_canvas_xy": [
+          146.89999999999998,
+          345.0
+        ],
+        "canvas_xy": [
+          146.89999999999998,
+          345.0
+        ],
+        "clearance_px": 12.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 89,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          899.9,
+          582.0
+        ],
+        "raw_canvas_xy": [
+          116.89999999999998,
+          345.0
+        ],
+        "canvas_xy": [
+          116.89999999999998,
+          345.0
+        ],
+        "clearance_px": 12.787599563598633,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 90,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          895.9,
+          583.0
+        ],
+        "raw_canvas_xy": [
+          112.89999999999998,
+          346.0
+        ],
+        "canvas_xy": [
+          112.89999999999998,
+          346.0
+        ],
+        "clearance_px": 15.184497833251953,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 91,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          925.9,
+          583.0
+        ],
+        "raw_canvas_xy": [
+          142.89999999999998,
+          346.0
+        ],
+        "canvas_xy": [
+          142.89999999999998,
+          346.0
+        ],
+        "clearance_px": 13.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 92,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          955.9,
+          583.0
+        ],
+        "raw_canvas_xy": [
+          172.89999999999998,
+          346.0
+        ],
+        "canvas_xy": [
+          172.89999999999998,
+          346.0
+        ],
+        "clearance_px": 13.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 93,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          969.1,
+          584.0
+        ],
+        "raw_canvas_xy": [
+          186.10000000000002,
+          347.0
+        ],
+        "canvas_xy": [
+          186.10000000000002,
+          347.0
+        ],
+        "clearance_px": 14.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 94,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          939.1,
+          584.0
+        ],
+        "raw_canvas_xy": [
+          156.10000000000002,
+          347.0
+        ],
+        "canvas_xy": [
+          156.10000000000002,
+          347.0
+        ],
+        "clearance_px": 14.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 95,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          909.1,
+          584.0
+        ],
+        "raw_canvas_xy": [
+          126.10000000000002,
+          347.0
+        ],
+        "canvas_xy": [
+          126.10000000000002,
+          347.0
+        ],
+        "clearance_px": 14.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 96,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          889.9,
+          588.0
+        ],
+        "raw_canvas_xy": [
+          106.89999999999998,
+          351.0
+        ],
+        "canvas_xy": [
+          106.89999999999998,
+          351.0
+        ],
+        "clearance_px": 11.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 97,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          916.3,
+          602.3
+        ],
+        "raw_canvas_xy": [
+          133.29999999999995,
+          365.29999999999995
+        ],
+        "canvas_xy": [
+          133.0,
+          357.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 8.3054199171384,
+        "is_bridge": false
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          917.0,
+          594.0
+        ],
+        "raw_canvas_xy": [
+          134.0,
+          357.0
+        ],
+        "canvas_xy": [
+          134.0,
+          357.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 98
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          918.0,
+          594.0
+        ],
+        "raw_canvas_xy": [
+          135.0,
+          357.0
+        ],
+        "canvas_xy": [
+          135.0,
+          357.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 99
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          919.0,
+          594.0
+        ],
+        "raw_canvas_xy": [
+          136.0,
+          357.0
+        ],
+        "canvas_xy": [
+          136.0,
+          357.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 100
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          920.0,
+          594.0
+        ],
+        "raw_canvas_xy": [
+          137.0,
+          357.0
+        ],
+        "canvas_xy": [
+          137.0,
+          357.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 101
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          921.0,
+          594.0
+        ],
+        "raw_canvas_xy": [
+          138.0,
+          357.0
+        ],
+        "canvas_xy": [
+          138.0,
+          357.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 102
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          921.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          138.0,
+          356.0
+        ],
+        "canvas_xy": [
+          138.0,
+          356.0
+        ],
+        "clearance_px": 7.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 103
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          922.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          139.0,
+          356.0
+        ],
+        "canvas_xy": [
+          139.0,
+          356.0
+        ],
+        "clearance_px": 6.590699672698975,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 104
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          923.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          140.0,
+          356.0
+        ],
+        "canvas_xy": [
+          140.0,
+          356.0
+        ],
+        "clearance_px": 6.393799781799316,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 105
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          924.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          141.0,
+          356.0
+        ],
+        "canvas_xy": [
+          141.0,
+          356.0
+        ],
+        "clearance_px": 6.196899890899658,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 106
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          925.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          142.0,
+          356.0
+        ],
+        "canvas_xy": [
+          142.0,
+          356.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 107
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          926.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          143.0,
+          356.0
+        ],
+        "canvas_xy": [
+          143.0,
+          356.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 108
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          927.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          144.0,
+          356.0
+        ],
+        "canvas_xy": [
+          144.0,
+          356.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 109
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          928.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          145.0,
+          356.0
+        ],
+        "canvas_xy": [
+          145.0,
+          356.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 110
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          929.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          146.0,
+          356.0
+        ],
+        "canvas_xy": [
+          146.0,
+          356.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 111
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          930.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          147.0,
+          356.0
+        ],
+        "canvas_xy": [
+          147.0,
+          356.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 112
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          931.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          148.0,
+          356.0
+        ],
+        "canvas_xy": [
+          148.0,
+          356.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 113
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          932.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          149.0,
+          356.0
+        ],
+        "canvas_xy": [
+          149.0,
+          356.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 114
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          933.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          150.0,
+          356.0
+        ],
+        "canvas_xy": [
+          150.0,
+          356.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 115
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          934.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          151.0,
+          356.0
+        ],
+        "canvas_xy": [
+          151.0,
+          356.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 116
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          935.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          152.0,
+          356.0
+        ],
+        "canvas_xy": [
+          152.0,
+          356.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 117
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          936.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          153.0,
+          356.0
+        ],
+        "canvas_xy": [
+          153.0,
+          356.0
+        ],
+        "clearance_px": 6.196899890899658,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 118
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          937.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          154.0,
+          356.0
+        ],
+        "canvas_xy": [
+          154.0,
+          356.0
+        ],
+        "clearance_px": 6.393799781799316,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 119
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          938.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          155.0,
+          356.0
+        ],
+        "canvas_xy": [
+          155.0,
+          356.0
+        ],
+        "clearance_px": 6.590699672698975,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 120
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          939.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          156.0,
+          356.0
+        ],
+        "canvas_xy": [
+          156.0,
+          356.0
+        ],
+        "clearance_px": 7.1937994956970215,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 121
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          940.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          157.0,
+          356.0
+        ],
+        "canvas_xy": [
+          157.0,
+          356.0
+        ],
+        "clearance_px": 7.796899795532227,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 122
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          941.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          158.0,
+          356.0
+        ],
+        "canvas_xy": [
+          158.0,
+          356.0
+        ],
+        "clearance_px": 8.399999618530273,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 123
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          942.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          159.0,
+          356.0
+        ],
+        "canvas_xy": [
+          159.0,
+          356.0
+        ],
+        "clearance_px": 9.1968994140625,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 124
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          593.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          356.0
+        ],
+        "canvas_xy": [
+          160.0,
+          356.0
+        ],
+        "clearance_px": 9.993799209594727,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 125
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          594.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          357.0
+        ],
+        "canvas_xy": [
+          160.0,
+          357.0
+        ],
+        "clearance_px": 9.39069938659668,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 126
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          595.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          358.0
+        ],
+        "canvas_xy": [
+          160.0,
+          358.0
+        ],
+        "clearance_px": 8.787599563598633,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 127
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          596.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          359.0
+        ],
+        "canvas_xy": [
+          160.0,
+          359.0
+        ],
+        "clearance_px": 8.590700149536133,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 128
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          597.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          360.0
+        ],
+        "canvas_xy": [
+          160.0,
+          360.0
+        ],
+        "clearance_px": 8.393799781799316,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 129
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          598.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          361.0
+        ],
+        "canvas_xy": [
+          160.0,
+          361.0
+        ],
+        "clearance_px": 8.1968994140625,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 130
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          599.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          362.0
+        ],
+        "canvas_xy": [
+          160.0,
+          362.0
+        ],
+        "clearance_px": 8.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 131
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          600.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          363.0
+        ],
+        "canvas_xy": [
+          160.0,
+          363.0
+        ],
+        "clearance_px": 8.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 132
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          601.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          364.0
+        ],
+        "canvas_xy": [
+          160.0,
+          364.0
+        ],
+        "clearance_px": 8.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 133
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          602.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          365.0
+        ],
+        "canvas_xy": [
+          160.0,
+          365.0
+        ],
+        "clearance_px": 8.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 134
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          603.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          366.0
+        ],
+        "canvas_xy": [
+          160.0,
+          366.0
+        ],
+        "clearance_px": 8.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 135
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          604.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          367.0
+        ],
+        "canvas_xy": [
+          160.0,
+          367.0
+        ],
+        "clearance_px": 8.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 136
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          605.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          368.0
+        ],
+        "canvas_xy": [
+          160.0,
+          368.0
+        ],
+        "clearance_px": 8.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 137
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          606.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          369.0
+        ],
+        "canvas_xy": [
+          160.0,
+          369.0
+        ],
+        "clearance_px": 8.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 138
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          607.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          370.0
+        ],
+        "canvas_xy": [
+          160.0,
+          370.0
+        ],
+        "clearance_px": 8.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 139
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          608.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          371.0
+        ],
+        "canvas_xy": [
+          160.0,
+          371.0
+        ],
+        "clearance_px": 8.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 140
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          609.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          372.0
+        ],
+        "canvas_xy": [
+          160.0,
+          372.0
+        ],
+        "clearance_px": 8.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 141
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          610.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          373.0
+        ],
+        "canvas_xy": [
+          160.0,
+          373.0
+        ],
+        "clearance_px": 8.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 142
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          611.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          374.0
+        ],
+        "canvas_xy": [
+          160.0,
+          374.0
+        ],
+        "clearance_px": 8.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 143
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          612.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          375.0
+        ],
+        "canvas_xy": [
+          160.0,
+          375.0
+        ],
+        "clearance_px": 8.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 144
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          613.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          376.0
+        ],
+        "canvas_xy": [
+          160.0,
+          376.0
+        ],
+        "clearance_px": 8.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 145
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          614.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          377.0
+        ],
+        "canvas_xy": [
+          160.0,
+          377.0
+        ],
+        "clearance_px": 8.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 146
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          615.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          378.0
+        ],
+        "canvas_xy": [
+          160.0,
+          378.0
+        ],
+        "clearance_px": 8.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 147
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          616.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          379.0
+        ],
+        "canvas_xy": [
+          160.0,
+          379.0
+        ],
+        "clearance_px": 8.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 148
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          943.0,
+          617.0
+        ],
+        "raw_canvas_xy": [
+          160.0,
+          380.0
+        ],
+        "canvas_xy": [
+          160.0,
+          380.0
+        ],
+        "clearance_px": 8.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 149
+      },
+      {
+        "index": 150,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          957.1,
+          616.0
+        ],
+        "raw_canvas_xy": [
+          174.10000000000002,
+          379.0
+        ],
+        "canvas_xy": [
+          174.10000000000002,
+          379.0
+        ],
+        "clearance_px": 22.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 151,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          979.0,
+          607.9
+        ],
+        "raw_canvas_xy": [
+          196.0,
+          370.9
+        ],
+        "canvas_xy": [
+          196.0,
+          370.9
+        ],
+        "clearance_px": 38.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 152,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          981.1,
+          580.0
+        ],
+        "raw_canvas_xy": [
+          198.10000000000002,
+          343.0
+        ],
+        "canvas_xy": [
+          198.10000000000002,
+          343.0
+        ],
+        "clearance_px": 10.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 153,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          981.9,
+          589.0
+        ],
+        "raw_canvas_xy": [
+          198.89999999999998,
+          352.0
+        ],
+        "canvas_xy": [
+          198.89999999999998,
+          352.0
+        ],
+        "clearance_px": 19.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 154,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          981.9,
+          599.0
+        ],
+        "raw_canvas_xy": [
+          198.89999999999998,
+          362.0
+        ],
+        "canvas_xy": [
+          198.89999999999998,
+          362.0
+        ],
+        "clearance_px": 29.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 155,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          981.9,
+          609.0
+        ],
+        "raw_canvas_xy": [
+          198.89999999999998,
+          372.0
+        ],
+        "canvas_xy": [
+          198.89999999999998,
+          372.0
+        ],
+        "clearance_px": 39.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 156,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          975.9,
+          617.0
+        ],
+        "raw_canvas_xy": [
+          192.89999999999998,
+          380.0
+        ],
+        "canvas_xy": [
+          192.89999999999998,
+          380.0
+        ],
+        "clearance_px": 41.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 157,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          957.1,
+          618.0
+        ],
+        "raw_canvas_xy": [
+          174.10000000000002,
+          381.0
+        ],
+        "canvas_xy": [
+          174.10000000000002,
+          381.0
+        ],
+        "clearance_px": 22.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 158,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          982.9,
+          618.0
+        ],
+        "raw_canvas_xy": [
+          199.89999999999998,
+          381.0
+        ],
+        "canvas_xy": [
+          199.89999999999998,
+          381.0
+        ],
+        "clearance_px": 42.9844970703125,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 159,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          954.3,
+          620.0
+        ],
+        "raw_canvas_xy": [
+          171.29999999999995,
+          383.0
+        ],
+        "canvas_xy": [
+          171.29999999999995,
+          383.0
+        ],
+        "clearance_px": 19.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 160,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          949.8,
+          628.0
+        ],
+        "raw_canvas_xy": [
+          166.79999999999995,
+          391.0
+        ],
+        "canvas_xy": [
+          166.79999999999995,
+          391.0
+        ],
+        "clearance_px": 15.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 161,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          949.2,
+          635.0
+        ],
+        "raw_canvas_xy": [
+          166.20000000000005,
+          398.0
+        ],
+        "canvas_xy": [
+          166.20000000000005,
+          398.0
+        ],
+        "clearance_px": 14.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 162,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          947.2,
+          643.0
+        ],
+        "raw_canvas_xy": [
+          164.20000000000005,
+          406.0
+        ],
+        "canvas_xy": [
+          164.20000000000005,
+          406.0
+        ],
+        "clearance_px": 12.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 163,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          947.8,
+          650.0
+        ],
+        "raw_canvas_xy": [
+          164.79999999999995,
+          413.0
+        ],
+        "canvas_xy": [
+          164.79999999999995,
+          413.0
+        ],
+        "clearance_px": 13.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 164,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          949.8,
+          658.0
+        ],
+        "raw_canvas_xy": [
+          166.79999999999995,
+          421.0
+        ],
+        "canvas_xy": [
+          166.79999999999995,
+          421.0
+        ],
+        "clearance_px": 15.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 165,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          949.2,
+          665.0
+        ],
+        "raw_canvas_xy": [
+          166.20000000000005,
+          428.0
+        ],
+        "canvas_xy": [
+          166.20000000000005,
+          428.0
+        ],
+        "clearance_px": 14.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 166,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          947.2,
+          673.0
+        ],
+        "raw_canvas_xy": [
+          164.20000000000005,
+          436.0
+        ],
+        "canvas_xy": [
+          164.20000000000005,
+          436.0
+        ],
+        "clearance_px": 12.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 167,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          947.8,
+          680.0
+        ],
+        "raw_canvas_xy": [
+          164.79999999999995,
+          443.0
+        ],
+        "canvas_xy": [
+          164.79999999999995,
+          443.0
+        ],
+        "clearance_px": 13.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 168,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          949.8,
+          688.0
+        ],
+        "raw_canvas_xy": [
+          166.79999999999995,
+          451.0
+        ],
+        "canvas_xy": [
+          166.79999999999995,
+          451.0
+        ],
+        "clearance_px": 15.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 169,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          949.2,
+          695.0
+        ],
+        "raw_canvas_xy": [
+          166.20000000000005,
+          458.0
+        ],
+        "canvas_xy": [
+          166.20000000000005,
+          458.0
+        ],
+        "clearance_px": 14.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 170,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          947.2,
+          703.0
+        ],
+        "raw_canvas_xy": [
+          164.20000000000005,
+          466.0
+        ],
+        "canvas_xy": [
+          164.20000000000005,
+          466.0
+        ],
+        "clearance_px": 12.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 171,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          947.8,
+          710.0
+        ],
+        "raw_canvas_xy": [
+          164.79999999999995,
+          473.0
+        ],
+        "canvas_xy": [
+          164.79999999999995,
+          473.0
+        ],
+        "clearance_px": 13.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 172,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          949.8,
+          718.0
+        ],
+        "raw_canvas_xy": [
+          166.79999999999995,
+          481.0
+        ],
+        "canvas_xy": [
+          166.79999999999995,
+          481.0
+        ],
+        "clearance_px": 15.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 173,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          949.2,
+          725.0
+        ],
+        "raw_canvas_xy": [
+          166.20000000000005,
+          488.0
+        ],
+        "canvas_xy": [
+          166.20000000000005,
+          488.0
+        ],
+        "clearance_px": 14.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 174,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          947.2,
+          733.0
+        ],
+        "raw_canvas_xy": [
+          164.20000000000005,
+          496.0
+        ],
+        "canvas_xy": [
+          164.20000000000005,
+          496.0
+        ],
+        "clearance_px": 12.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 175,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          947.8,
+          740.0
+        ],
+        "raw_canvas_xy": [
+          164.79999999999995,
+          503.0
+        ],
+        "canvas_xy": [
+          164.79999999999995,
+          503.0
+        ],
+        "clearance_px": 12.1968994140625,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 176,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          949.8,
+          748.0
+        ],
+        "raw_canvas_xy": [
+          166.79999999999995,
+          511.0
+        ],
+        "canvas_xy": [
+          166.79999999999995,
+          511.0
+        ],
+        "clearance_px": 14.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 177,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          949.2,
+          755.0
+        ],
+        "raw_canvas_xy": [
+          166.20000000000005,
+          518.0
+        ],
+        "canvas_xy": [
+          166.20000000000005,
+          518.0
+        ],
+        "clearance_px": 13.984498977661133,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 178,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          947.2,
+          763.0
+        ],
+        "raw_canvas_xy": [
+          164.20000000000005,
+          526.0
+        ],
+        "canvas_xy": [
+          164.20000000000005,
+          526.0
+        ],
+        "clearance_px": 12.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 179,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          947.2,
+          767.0
+        ],
+        "raw_canvas_xy": [
+          164.20000000000005,
+          530.0
+        ],
+        "canvas_xy": [
+          164.20000000000005,
+          530.0
+        ],
+        "clearance_px": 12.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 180,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          975.2,
+          765.0
+        ],
+        "raw_canvas_xy": [
+          192.20000000000005,
+          528.0
+        ],
+        "canvas_xy": [
+          192.20000000000005,
+          528.0
+        ],
+        "clearance_px": 14.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 181,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1005.2,
+          765.0
+        ],
+        "raw_canvas_xy": [
+          222.20000000000005,
+          528.0
+        ],
+        "canvas_xy": [
+          222.20000000000005,
+          528.0
+        ],
+        "clearance_px": 14.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 182,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1035.2,
+          765.0
+        ],
+        "raw_canvas_xy": [
+          252.20000000000005,
+          528.0
+        ],
+        "canvas_xy": [
+          252.20000000000005,
+          528.0
+        ],
+        "clearance_px": 16.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 183,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1023.8,
+          766.0
+        ],
+        "raw_canvas_xy": [
+          240.79999999999995,
+          529.0
+        ],
+        "canvas_xy": [
+          240.79999999999995,
+          529.0
+        ],
+        "clearance_px": 15.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 184,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          993.8,
+          766.0
+        ],
+        "raw_canvas_xy": [
+          210.79999999999995,
+          529.0
+        ],
+        "canvas_xy": [
+          210.79999999999995,
+          529.0
+        ],
+        "clearance_px": 15.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 185,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          963.8,
+          766.0
+        ],
+        "raw_canvas_xy": [
+          180.79999999999995,
+          529.0
+        ],
+        "canvas_xy": [
+          180.79999999999995,
+          529.0
+        ],
+        "clearance_px": 15.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 186,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          957.0,
+          767.9
+        ],
+        "raw_canvas_xy": [
+          174.0,
+          530.9
+        ],
+        "canvas_xy": [
+          174.0,
+          530.9
+        ],
+        "clearance_px": 13.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 187,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          986.1,
+          767.0
+        ],
+        "raw_canvas_xy": [
+          203.10000000000002,
+          530.0
+        ],
+        "canvas_xy": [
+          203.10000000000002,
+          530.0
+        ],
+        "clearance_px": 14.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 188,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1016.1,
+          767.0
+        ],
+        "raw_canvas_xy": [
+          233.10000000000002,
+          530.0
+        ],
+        "canvas_xy": [
+          233.10000000000002,
+          530.0
+        ],
+        "clearance_px": 14.393798828125,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 189,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1045.1,
+          766.0
+        ],
+        "raw_canvas_xy": [
+          262.0999999999999,
+          529.0
+        ],
+        "canvas_xy": [
+          262.0999999999999,
+          529.0
+        ],
+        "clearance_px": 15.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 190,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1020.9,
+          768.0
+        ],
+        "raw_canvas_xy": [
+          237.89999999999998,
+          531.0
+        ],
+        "canvas_xy": [
+          237.89999999999998,
+          531.0
+        ],
+        "clearance_px": 13.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 191,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          990.9,
+          768.0
+        ],
+        "raw_canvas_xy": [
+          207.89999999999998,
+          531.0
+        ],
+        "canvas_xy": [
+          207.89999999999998,
+          531.0
+        ],
+        "clearance_px": 13.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 192,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          960.9,
+          768.0
+        ],
+        "raw_canvas_xy": [
+          177.89999999999998,
+          531.0
+        ],
+        "canvas_xy": [
+          177.89999999999998,
+          531.0
+        ],
+        "clearance_px": 13.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 193,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          964.8,
+          769.8
+        ],
+        "raw_canvas_xy": [
+          181.79999999999995,
+          532.8
+        ],
+        "canvas_xy": [
+          181.79999999999995,
+          532.8
+        ],
+        "clearance_px": 11.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 194,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          994.8,
+          769.5
+        ],
+        "raw_canvas_xy": [
+          211.79999999999995,
+          532.5
+        ],
+        "canvas_xy": [
+          211.79999999999995,
+          532.5
+        ],
+        "clearance_px": 12.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 195,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1024.8,
+          769.2
+        ],
+        "raw_canvas_xy": [
+          241.79999999999995,
+          532.2
+        ],
+        "canvas_xy": [
+          241.79999999999995,
+          532.2
+        ],
+        "clearance_px": 12.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 196,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1047.4,
+          771.0
+        ],
+        "raw_canvas_xy": [
+          264.4000000000001,
+          534.0
+        ],
+        "canvas_xy": [
+          264.4000000000001,
+          534.0
+        ],
+        "clearance_px": 10.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 197,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1052.6,
+          777.0
+        ],
+        "raw_canvas_xy": [
+          269.5999999999999,
+          540.0
+        ],
+        "canvas_xy": [
+          269.5999999999999,
+          540.0
+        ],
+        "clearance_px": 6.396899700164795,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "index": 198,
+        "source_space": "screen_1920x1080",
+        "source_xy": [
+          1057.0,
+          783.8
+        ],
+        "raw_canvas_xy": [
+          274.0,
+          546.8
+        ],
+        "canvas_xy": [
+          274.0,
+          546.8
+        ],
+        "clearance_px": 6.590699672698975,
+        "snap_distance_px": 0.0,
+        "is_bridge": false
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1056.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          273.0,
+          547.0
+        ],
+        "canvas_xy": [
+          273.0,
+          547.0
+        ],
+        "clearance_px": 7.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 199
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1057.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          274.0,
+          547.0
+        ],
+        "canvas_xy": [
+          274.0,
+          547.0
+        ],
+        "clearance_px": 6.590699672698975,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 200
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1058.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          275.0,
+          547.0
+        ],
+        "canvas_xy": [
+          275.0,
+          547.0
+        ],
+        "clearance_px": 6.393799781799316,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 201
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1059.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          276.0,
+          547.0
+        ],
+        "canvas_xy": [
+          276.0,
+          547.0
+        ],
+        "clearance_px": 6.196899890899658,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 202
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1060.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          277.0,
+          547.0
+        ],
+        "canvas_xy": [
+          277.0,
+          547.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 203
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1061.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          278.0,
+          547.0
+        ],
+        "canvas_xy": [
+          278.0,
+          547.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 204
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1062.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          279.0,
+          547.0
+        ],
+        "canvas_xy": [
+          279.0,
+          547.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 205
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1063.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          280.0,
+          547.0
+        ],
+        "canvas_xy": [
+          280.0,
+          547.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 206
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1064.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          281.0,
+          547.0
+        ],
+        "canvas_xy": [
+          281.0,
+          547.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 207
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1065.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          282.0,
+          547.0
+        ],
+        "canvas_xy": [
+          282.0,
+          547.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 208
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1066.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          283.0,
+          547.0
+        ],
+        "canvas_xy": [
+          283.0,
+          547.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 209
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1067.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          284.0,
+          547.0
+        ],
+        "canvas_xy": [
+          284.0,
+          547.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 210
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1068.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          285.0,
+          547.0
+        ],
+        "canvas_xy": [
+          285.0,
+          547.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 211
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1069.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          286.0,
+          547.0
+        ],
+        "canvas_xy": [
+          286.0,
+          547.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 212
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1070.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          287.0,
+          547.0
+        ],
+        "canvas_xy": [
+          287.0,
+          547.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 213
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1071.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          288.0,
+          547.0
+        ],
+        "canvas_xy": [
+          288.0,
+          547.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 214
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1072.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          289.0,
+          547.0
+        ],
+        "canvas_xy": [
+          289.0,
+          547.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 215
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1073.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          290.0,
+          547.0
+        ],
+        "canvas_xy": [
+          290.0,
+          547.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 216
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1074.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          291.0,
+          547.0
+        ],
+        "canvas_xy": [
+          291.0,
+          547.0
+        ],
+        "clearance_px": 6.196899890899658,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 217
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1075.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          292.0,
+          547.0
+        ],
+        "canvas_xy": [
+          292.0,
+          547.0
+        ],
+        "clearance_px": 6.393799781799316,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 218
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1076.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          293.0,
+          547.0
+        ],
+        "canvas_xy": [
+          293.0,
+          547.0
+        ],
+        "clearance_px": 6.590699672698975,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 219
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1077.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          294.0,
+          547.0
+        ],
+        "canvas_xy": [
+          294.0,
+          547.0
+        ],
+        "clearance_px": 7.1937994956970215,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 220
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1078.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          295.0,
+          547.0
+        ],
+        "canvas_xy": [
+          295.0,
+          547.0
+        ],
+        "clearance_px": 7.796899795532227,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 221
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1079.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          296.0,
+          547.0
+        ],
+        "canvas_xy": [
+          296.0,
+          547.0
+        ],
+        "clearance_px": 8.399999618530273,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 222
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1080.0,
+          784.0
+        ],
+        "raw_canvas_xy": [
+          297.0,
+          547.0
+        ],
+        "canvas_xy": [
+          297.0,
+          547.0
+        ],
+        "clearance_px": 9.1968994140625,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 223
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1080.0,
+          785.0
+        ],
+        "raw_canvas_xy": [
+          297.0,
+          548.0
+        ],
+        "canvas_xy": [
+          297.0,
+          548.0
+        ],
+        "clearance_px": 8.399999618530273,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 224
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1080.0,
+          786.0
+        ],
+        "raw_canvas_xy": [
+          297.0,
+          549.0
+        ],
+        "canvas_xy": [
+          297.0,
+          549.0
+        ],
+        "clearance_px": 7.796899795532227,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 225
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1080.0,
+          787.0
+        ],
+        "raw_canvas_xy": [
+          297.0,
+          550.0
+        ],
+        "canvas_xy": [
+          297.0,
+          550.0
+        ],
+        "clearance_px": 7.1937994956970215,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 226
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1080.0,
+          788.0
+        ],
+        "raw_canvas_xy": [
+          297.0,
+          551.0
+        ],
+        "canvas_xy": [
+          297.0,
+          551.0
+        ],
+        "clearance_px": 6.590699672698975,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 227
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1080.0,
+          789.0
+        ],
+        "raw_canvas_xy": [
+          297.0,
+          552.0
+        ],
+        "canvas_xy": [
+          297.0,
+          552.0
+        ],
+        "clearance_px": 6.393799781799316,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 228
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1080.0,
+          790.0
+        ],
+        "raw_canvas_xy": [
+          297.0,
+          553.0
+        ],
+        "canvas_xy": [
+          297.0,
+          553.0
+        ],
+        "clearance_px": 6.196899890899658,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 229
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1080.0,
+          791.0
+        ],
+        "raw_canvas_xy": [
+          297.0,
+          554.0
+        ],
+        "canvas_xy": [
+          297.0,
+          554.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 230
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1080.0,
+          792.0
+        ],
+        "raw_canvas_xy": [
+          297.0,
+          555.0
+        ],
+        "canvas_xy": [
+          297.0,
+          555.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 231
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1080.0,
+          793.0
+        ],
+        "raw_canvas_xy": [
+          297.0,
+          556.0
+        ],
+        "canvas_xy": [
+          297.0,
+          556.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 232
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1080.0,
+          794.0
+        ],
+        "raw_canvas_xy": [
+          297.0,
+          557.0
+        ],
+        "canvas_xy": [
+          297.0,
+          557.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 233
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1080.0,
+          795.0
+        ],
+        "raw_canvas_xy": [
+          297.0,
+          558.0
+        ],
+        "canvas_xy": [
+          297.0,
+          558.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 234
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1080.0,
+          796.0
+        ],
+        "raw_canvas_xy": [
+          297.0,
+          559.0
+        ],
+        "canvas_xy": [
+          297.0,
+          559.0
+        ],
+        "clearance_px": 6.196899890899658,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 235
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1080.0,
+          797.0
+        ],
+        "raw_canvas_xy": [
+          297.0,
+          560.0
+        ],
+        "canvas_xy": [
+          297.0,
+          560.0
+        ],
+        "clearance_px": 6.393799781799316,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 236
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1080.0,
+          798.0
+        ],
+        "raw_canvas_xy": [
+          297.0,
+          561.0
+        ],
+        "canvas_xy": [
+          297.0,
+          561.0
+        ],
+        "clearance_px": 6.590699672698975,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 237
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1080.0,
+          799.0
+        ],
+        "raw_canvas_xy": [
+          297.0,
+          562.0
+        ],
+        "canvas_xy": [
+          297.0,
+          562.0
+        ],
+        "clearance_px": 7.1937994956970215,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 238
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1079.0,
+          799.0
+        ],
+        "raw_canvas_xy": [
+          296.0,
+          562.0
+        ],
+        "canvas_xy": [
+          296.0,
+          562.0
+        ],
+        "clearance_px": 6.196899890899658,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 239
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1079.0,
+          800.0
+        ],
+        "raw_canvas_xy": [
+          296.0,
+          563.0
+        ],
+        "canvas_xy": [
+          296.0,
+          563.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 240
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1079.0,
+          801.0
+        ],
+        "raw_canvas_xy": [
+          296.0,
+          564.0
+        ],
+        "canvas_xy": [
+          296.0,
+          564.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 241
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1079.0,
+          802.0
+        ],
+        "raw_canvas_xy": [
+          296.0,
+          565.0
+        ],
+        "canvas_xy": [
+          296.0,
+          565.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 242
+      },
+      {
+        "source_space": "synthetic_walkable_bridge",
+        "source_xy": [
+          1079.0,
+          803.0
+        ],
+        "raw_canvas_xy": [
+          296.0,
+          566.0
+        ],
+        "canvas_xy": [
+          296.0,
+          566.0
+        ],
+        "clearance_px": 6.0,
+        "snap_distance_px": 0.0,
+        "is_bridge": true,
+        "index": 243
+      }
+    ],
+    "d006": {
+      "include_right_half": true,
+      "config_switch": "MASTER_MAP['include_right_half']",
+      "simple_closed_loop_supported": true,
+      "self_intersection_count": 0,
+      "note": ""
+    },
+    "outside_canvas_indices": []
+  },
+  "unresolved": [
+    "楼梯与二楼：无可靠坐标和主图，首版明确排除；不得把楼梯当二维节点连线。",
+    "门两侧拓扑、节点和路线尚未经过 PC 真机闭环验收。"
+  ],
+  "validation": {
+    "min_clearance_px": 6.0,
+    "outside_canvas_count": 0,
+    "insufficient_clearance_count": 0,
+    "insufficient_clearance": [],
+    "all_nodes_clear": true
+  }
+}

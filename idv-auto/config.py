@@ -1,0 +1,3016 @@
+"""全局配置。所有魔数集中在这里，改这里不用动 core。
+
+⚠️ 带 TODO(L1)/TODO(L2) 标记的值必须等游戏里实测后才能定，现在填的是占位值。
+"""
+
+# ---------- 环境 ----------
+EMU_ROOT = r"C:\Program Files\Netease\MuMu"
+# ✅ 实测（2026-09-27）：第五人格装在 **实例 2**（Android 15 / 1920x1080），端口 16448。
+#    5559 与 16448 是同一设备的两个端口。
+#    实例 0（16384）是旧的 Android 12 / 720x1280，**没装游戏** —— 早期默认值写错了。
+#    MuMu 每个大版本各带一份 external_renderer_ipc.dll，不通用；
+#    core/capture.py 会按实例号从 vms/MuMuPlayer-<ver>-<idx> 反推版本自动选 DLL。
+EMU_INSTANCE = 2
+ADB = r"D:/TOOL/PTL/platform-tools/adb.exe"
+ADB_SERIAL = "127.0.0.1:16448"
+
+# ---------- 通道 ----------
+# 首选 ipc（单指、无 adb root、设备内零程序、环境指纹最小）。
+# 实测（2026-09-26）：加页手记手游端**没有摇杆长按式自动奔跑**，而是**点按 toggle**
+#   （点一下就跑，再点取消）→ 移动变成离散点击 → **单指 IPC 完全够用**。
+#   → 当前不需要多指，minitouch（需 adb root + 端口转发 + 设备内二进制）暂不启用。
+# 仅当后续发现必须"双指同时"（例如边跑边点技能）时，才考虑降级 minitouch。
+INPUT_BACKEND = "ipc"               # ipc | minitouch
+INPUT_TRANSFORM = "direct"          # direct | rotate  ← 初步验证可用，精确定位待 L1 复核
+IPC_DISPLAY_ID = 0
+
+# ---------- PC 对齐基线（2026-11-23） ----------
+# 默认迁到 PC；需要回旧模拟器链路时显式改为 "mumu"。当前只完成离线适配，
+# PC 分辨率、UI 坐标与鼠标增益尚未实机标定，不能据此宣称可实机通关。
+PLATFORM = "pc"                  # pc | mumu
+PC_WINDOW_TITLES = ("第五人格", "Identity V")
+PC_CAPTURE_BACKEND = "auto"     # auto = WGC → DXCAM → MSS；也可单独指定
+PC_CAPTURE_TIMEOUT = 3.0
+PC_CLIENT_SIZE = (1920, 1080)    # 尺寸不符直接失败，禁止拉伸坐标
+# ★ 2026-11-27：后台 PostMessage 输入（默认关，D006 可回退）。
+#   仅在上层启动器显式置 True 时启用；需要管理员权限，否则 UIPI err5。
+#   实测 1920×1080 截图对应 1280×720 客户区，消息坐标必须缩放。
+PC_INPUT_BACKGROUND = False
+# ★ 2026-11-28：正常模式的前台守护（主人要求“自动维护第五人格前台，
+#   不在前台就暂停并定点恢复”）。只在 `WindowsInput`（SendInput）生效；
+#   后台 PostMessage 通道不需要，也不会抢前台。
+#   `SwitchToThisWindow` 在本机实测可从非管理员进程把 IDV 切回前台。
+PC_FOREGROUND_GUARD = dict(
+    enabled=True,
+    attempts=4,          # 每次发现失焦后的尝试次数
+    wait_sec=0.35,       # 每次尝试之间的等待；期间不向游戏发任何键
+    restore_window=True, # ShowWindow(SW_RESTORE) + SwitchToThisWindow + SetForegroundWindow
+)
+# ---------- PC 采集防静默降级（Step 3-A.5，D006 可回退） ----------
+# 旧行为：主后端（WGC）单次失败就永久降到桌面级 dxcam/mss，且不再探测恢复；
+# PC 实测 WGC 会话在窗口失焦/切换后会偶发关闭，静默降级会把整局画质降到桌面合成。
+PC_CAPTURE_WGC_RETRIES = 1          # 0 = 旧行为：主后端单次失败即降级
+PC_CAPTURE_RECOVER_INTERVAL_S = 5.0  # 0.0 = 禁止降级后自动恢复 WGC
+PC_CAPTURE_ALLOW_DESKTOP_FALLBACK = True  # False = auto 模式拒绝降级到桌面级 dxcam/mss
+
+# ---------- 移动 / 转向（★ 2026-09-27 重写：键盘版）----------
+# 移动 = **键盘长按 WASD**（`core/motion.py::KeyMotion`）。为什么不是屏幕坐标：
+#   MuMu 的第五人格键位与 PC 一样，`core/input.py` 的 IPC 键盘通道传的是 **PC 扫描码**，
+#   经 MuMu 键位映射 → 等价真人按键 → **移动完全不需要标定任何屏幕坐标**。
+#   实测：按住 `w` 1.2s → 场景整体向前推进（`tools/key_probe.py --key w --hold 1.0`）。
+# ⚠️ 此前这里是一套「点按 toggle 奔跑 + run_pt」的坐标，属于**触摸时代**的结论，已作废。
+#
+# 转向 = **触摸拖动**（IPC 没有 mouse 事件 → 只能在无鼠标模式下拖屏幕）。
+#   这不是猜测：`tools/assist.py::_calibrate_turn`（F4）在真机上量过
+#   「右拖 200px ⇒ 视角顺时针转约 18.4°」→ `AIM_GAIN = 0.092 °/px`，
+#   之后 `aim_at_threat` 用它闭环转向打怪，**主人实战确认可用**。
+#   ★ 真源是 `tools/assist.py`；这里是与它对**字面一致**的副本（改了要两边一起改）。
+MOTION = dict(
+    keys_ready=True,                # 键盘移动：`w` 已实测；`a/s/d` 默认键位、未单独验
+    turn_ready=True,                # 转向：锚点与增益都真机标定过
+    turn_anchor=(1400, 540),        # ✅ 同 tools/assist.py::TURN_ANCHOR
+    deg_per_px=0.092,               # ✅ 同 tools/assist.py::AIM_GAIN（右拖为正=顺时针）
+    dead_zone_px=8,                 # 小于此像素的转向量忽略
+    max_step_px=350,                # 单段拖动上限（同 assist.AIM_CHUNK：拖太远会出屏）
+    # ★★★ 2026-09-30 真机（第 4 局"转向僵硬"）后新增：**锚点抖动**。
+    #   实测（`logs/_mapref/exp_turn_dedup.py`，同一局、同一场景）：
+    #     命令 +6°（同锚点，第 1 次） → Δ = **-325**（动了）
+    #     命令 +6°（同锚点，紧接第 2 次） → Δ = **0**    ← **完全无效**
+    #     命令 -6°（换方向） → Δ = **+327**（又动了）
+    #     命令 +6°（**等 1.5s** 后仍同锚点） → Δ = **0**  ← 等也没用
+    #     命令 +6°（**换锚点**） → Δ = **+82**           ← **立刻恢复！**
+    #   ⇒ 不是"等得不够久"，也不是"游戏限位"，而是
+    #     **同一个起点的重复 swipe 被游戏去重**。
+    #   为什么这条特别致命：`EnterGate.ALIGN` 的偏差**经常需要连续同向修正**
+    #   （门一直在准心同一侧）⇒ 第 2、3 条命令**静默失效、偏差纹丝不动**，
+    #   而循环还在转 ⇒ 真机表现就是"**越转越僵、转到超时**"（32 条命令未收敛）。
+    #   修法：每次转向在基准锚点左右轮换一个偏移（不用随机，便于复现）。
+    #   ⚠️ `turn_anchor_jitter_px=0` ⇒ 永远用基准锚点（旧行为，D006 可回退）。
+    turn_anchor_jitter_px=60,       # 锚点左右轮换幅度（px）；0 = 关掉抖动
+)
+
+# ---------- 触摸通道：**转向**走哪条路（2026-09-29 夜场 C 班新增）----------
+# ★★★ 为什么要有这一块（真机实锤，完整依据见 `docs/context/DECISIONS.md`）：
+#   MuMu 的 `external_renderer_ipc.dll` **只导出 touch_down / touch_up**
+#   （没有 `touch_move`、没有任何 `mouse_*` —— ctypes 逐个 getattr 探过）。
+#   项目原来靠 `IpcInput.drag()`「反复 touch_down 到新坐标」冒充滑动 ⇒
+#   游戏读成**点击 = 左键 = 挥刀**，**视角根本不转**。
+#   真机后果（300s 一局）：`寻路扫描` 88 次 / `寻路前进` 0 次 / 背包峰值 **60**、
+#   看门狗 L3 连续 7 次「掉头 180°」而**帧差恒 0.01（零位移）** ⇒ 撞墙即永久卡死
+#   ⇒ **产出永远 0** ⇒ 撤离链永远走不到（先修撤离链也白修）。
+#   ⇒ 改走 **minitouch**（evdev 直写，协议里有 `m` move）。
+#     **真机 POC 已实测**：右拖 400px 视角真的转了；再转 ≈184° + 键盘前进 1.6s
+#     ⇒ 角色从贴墙卡死**走进开阔森林**（`logs/_mt_after.png` / `logs/_turn_after.png`）。
+#   ⚠️ **可回退**：`backend="ipc"` ⇒ 一个字节都不走 minitouch（旧行为，D006）。
+#   ⚠️ 键盘移动（w/a/s/d/shift）**仍走 IPC**（已实测有效），本块只管转向。
+TOUCH = dict(
+    backend="minitouch",   # "minitouch" | "ipc"（回退开关）
+    inst=2,                # MuMu 实例号 → adb serial 按 16384+32×inst 推算（实测 2→16448）
+    port=1111,             # adb forward 的本地端口
+    adb=None,              # None = 自动发现（MuMu 自带 → PATH）
+    serial=None,           # None = 自动（先按实例号推算，连不上再退回 `adb devices`）
+    binary=None,           # None = 项目自带 `bin/minitouch_x86_64`
+    swipe_ms=250,          # 一次拖动的总时长（ms）
+    swipe_steps=4,         # 中间插几个 `m` 点（越多越像真人滑动；IPC 那条路一个都没有）
+    # ★「最小转向位移」：小于这个值时**抬到该值再发**（方向不变）。
+    #   为什么要它：Android 的 click/drag 判定有 touchSlop（距离阈值），
+    #   位移太小的拖动**仍会被读成点击**（= 挥刀）——跟线伺服每拍只有 13px（见 D029）。
+    #   ⚠️ **默认 0 = 不抬升**（先保持原样）。真机上要用 `tools/mtouch_probe.py`
+    #     标定出"多小的位移还能被认成拖动"之后再定，**别凭空猜**（铁律：拿到样本前不许猜）。
+    min_step_px=0,
+)
+
+# PC 不复用 Android 的转向锚点/增益；相对鼠标增益已在 2026-11-24 真机标定收口。
+# 工作点：**固定 20px 小步**。实测（管理员三轮真机）：
+#   · turn_step20 单圈 360° 闭环 peak_step=77（抛物线亚步 77.060）×20 px
+#     ⇒ 1541.2 px/360° ⇒ deg_per_px=0.2336（peak_similarity=0.8977）；
+#   · 40px 单步增益高 17%~22%（0.2737°/px）、80px 首圈周期 0.2856°/px —— 步长越大增益越高，
+#     只有同一 20px 工作点才能让小角度微调与大角度转向共享一条线性曲线；
+#   · 单次 SendInput(dx>=80~160) 会被引擎尖峰滤波 100% 吞掉，拆 <=20~40px + 20ms 间隔后 0 丢包。
+PC_TOUCH = dict(backend="windows")
+PC_MOTION = dict(MOTION)
+PC_MOTION.update(
+    turn_ready=True,              # 2026-11-24 已获用户正式授权解锁（D006 回退：改回 False 即恢复安全闸拦截）
+    turn_anchor_jitter_px=0,      # PC 相对鼠标没有 MuMu 同锚点去重问题
+    deg_per_px=0.2336,            # 2026-11-24 真机 turn_step20 单圈 360° 闭环：77.060×20=1541.2px/360°（peak_similarity=0.8977）
+    max_step_px=20,               # 固定 20px 小步：对齐 0.2336°/px 工作点，彻底避开 >=80~160px 单发尖峰丢包
+    step_sleep_s=0.02,            # 拆段帧间间隔 20ms（防同帧合并丢包；D006 回退：0.0=旧紧循环无等待）
+)
+
+# ---------- 分辨率 ----------
+# 必须在 MuMu 模拟器设置（VM 层）里改；guest 内 `adb shell wm size` 对 IPC 无效。
+# 更高分辨率 → 模板/OCR 更准，但推理更慢。建议 1600x900 或 1920x1080 折中。
+SCREEN = (1920, 1080)               # (宽, 高)  ✅ 实测确认（实例 2 IPC 抓帧）
+
+# ---------- 节奏 ----------
+LOOP_TICK = 0.04                    # 主循环间隔（闭环约 25Hz）
+GRAB_HZ_TARGET = 20                 # 闭环采样上限，别跑满 215FPS 空烧 CPU
+OCR_ONLY_WHEN_NEEDED = True         # 全屏 OCR 一帧 100ms+，只做局部
+
+# OCR 加速：走 onnxruntime 的 CUDA provider（rec 段是瓶颈，占 ~80%）。
+# ⚠️ 2026-09-27 实测本机**用不了**：onnxruntime-gpu 1.26 要 CUDA 12 ABI
+#    （cublasLt64_12.dll / cudnn64_9.dll），而机器上装的是 CUDA **13.2**（DLL 名 *_13）。
+#    开了也只会**静默退回 CPU** —— 所以这里默认 False，并且 `hud.get_ocr()` 会实建一次
+#    session 去核验，不靠"provider 列表里有 CUDA"这种假信号。
+# ★★ 2026-10-01 已修通并**开启**（主人拍板换 onnxruntime-gpu）。修了三处：
+#    ① `onnxruntime`（CPU 版）→ **`onnxruntime-gpu` 1.21.0**（同名冲突不能共存，必须换包）；
+#    ② **CUDA 依赖 DLL 的搜索路径**：`onnxruntime_providers_cuda.dll` 加载时要的
+#       `cudart64_12/cublasLt64_12/cudnn64_9` 全在 `site-packages/torch/lib/`（torch-cu128
+#       自带），但**不在 Windows DLL 搜索路径** ⇒ `LoadLibrary error 126` ⇒ 静默退 CPU。
+#       修法 = `hud._prime_cuda_dll_dirs()` 在 import onnxruntime **之前**把目录前置进 PATH
+#       （实测 `os.add_dll_directory()` **不够**）；
+#    ③ `hud.ocr_model_path()` **硬编码了 PP-OCRv3 模型名**，而 rapidocr 1.4.4 自带的是
+#       **v4** ⇒ 探针把不存在的路径喂给 session，`NoSuchFile` 被 `except` 吞成
+#       "CUDA 不可用"（假信号，卡了好几天）。已改为自动探测包内实际模型。
+#    实测（全屏 OCR）：CPU 档 1326ms / CPU 时间 9266ms（占满 ~7 核）；
+#    GPU 档 463ms / CPU 时间 **453ms** ⇒ **CPU 占用降到 1/20**，墙钟快 2.9×。
+#    真实 EP 三个模型全为 CUDAExecutionProvider（det/rec/cls）。
+# 回退：改回 False 即回 CPU 档（行为与旧版完全一致，已验证）。
+OCR_USE_GPU = True
+
+# ---------- 主图定位 / 干净地板掩码（D006 可回退） ----------
+MAP_ALIGN = dict(
+    # False = 旧固定色段 floor_mask（含背景渐晕泄漏），仅用于离线对照回退。
+    fog_suppress=True,
+    # Step 2：完整 MAP_PANEL 大平移搜索；False = 旧紧裁窗定位（仅 D006 对照）。
+    panel_search=True,
+    strict_single_frame=True,
+    search_radius_px=150,
+    min_input_mask_px=800,
+    panel_min_score=0.03,
+    min_containment=0.80,
+    # Step 3-A.5 收紧：PC 早局 1 房圆形迷雾 seq_049 曾以 0.0082 峰差/0.270 边缘一致度假阳放行
+    # （偏差 125.5 px）。Step 2 全部 52 帧真值最小峰差 0.0492、最小边缘一致性 0.6667；
+    # PC 早局 2 房 seq_054 为 0.0978/0.568，故取 0.025/0.45。回退到 0.005/0.02 即旧行为。
+    min_peak_margin=0.025,
+    min_peak_ratio=1.005,
+    min_edge_consistency=0.45,
+    panel_mask_scale=0.5,          # 1.0 = 全尺寸掩码（D006 对照）
+    panel_content_precrop=True,    # False = 全面板抑雾后再清 UI（D006 对照）
+    ecc_downscale=1.0,             # 0.5 曾试但 resize 开销抵消收益；1.0 为已验证默认
+)
+
+# ---------- Step 4（P3）：主图干净掩码 A* 与全局动态轴向导航（D006 可回退） ----------
+GLOBAL_ROUTE = dict(
+    enabled=False,               # D006 总闸：Step 4 离线验证阶段保持 False，Step 5 接线后再按需开启
+    grid_px=4,                   # A* 网格步长（px）：4px 保持 17/17 节点单连通且单次规划 <10ms
+    min_clearance_px=3.0,        # 最小贴墙净空（px）：保留 door_mid_w(6.0px)/exit(6.2px) 等窄门通行
+    smooth_clearance_px=8.0,     # 字符串拉直净空门槛（px）：保留走廊居中转弯；D006 回退：0.0=退回 min_clearance_px
+    preferred_clearance_px=14.0, # 走廊居中偏好半径（px）：软惩罚引导路径走走廊中心
+    clearance_weight=1.5,        # 走廊居中软惩罚权重（0.0 = 纯最短路，D006 回退）
+    max_waypoint_spacing_px=36.0,# 路径重采样最大间距（px）
+    snap_radius_px=24.0,         # 起点/终点落墙时的最大就近吸附半径（px），超限诚实失败不穿墙
+    arrive_px=18.0,              # 中间路点到达半径（主图全局坐标 px）
+    # ★ 2026-11-29 Step5/P4：旧 55.0 太粗 —— 真机 3 个箱点在 45~52px 外就判 arrived，
+    #   扫 3 整圈 0 命中。收紧到 24.0（精确目标）。
+    #   D006 回退：把本键改回 55.0 即恢复旧行为。
+    goal_arrive_px=24.0,         # 最终精确目标点到达半径（px）
+    # 普通「路过房间」锚点保留宽松半径：room_loop 只负责走位，不需要压点。
+    goal_arrive_room_px=45.0,
+    # 撤离出口门严格半径：必须在门前真正贴住才按 F，不再 55px 外提前交移动端。
+    exit_arrive_px=20.0,
+    # 最终到达必须同时通过 line_of_sight（防隔墙/隔楼梯栏杆提前误判 arrived）。
+    # D006 回退：False = 只看欧氏距离（旧行为）。
+    goal_los_required=True,
+    # 近距自适应步长：距路点/终点 < step_slowdown_px 时按比例缩短按键时长，防冲过目标。
+    # D006 回退：False = 固定用 step_sec（旧行为）。
+    adaptive_step_enabled=True,
+    step_min_sec=0.28,
+    step_slowdown_px=48.0,
+    # ★ 2026-12-04 Step6 提速②（logs/.../233036.log 量化：直道上一步只跨 1 个路点就
+    #   重新决策，且每拍都按 48px 缩距，长直道被碎成 0.3~0.6s 小步）。
+    #   直道共线净空前瞻：从当前点经 wps[idx] 向后续路点累加直线距离，转角 ≤ turn_deg
+    #   且 line_of_sight 净空通过才跨中间路点，直道用 straight_step_sec 一次走远。
+    #   D006 回退：straight_lookahead_enabled=False 即恢复旧「只看单路点」计算。
+    adaptive_step_straight_lookahead_enabled=True,
+    adaptive_step_turn_deg=28.0,      # 前瞻判定直道共线的最大允许转角（度）
+    straight_step_sec=1.35,           # 跨中间路点的长直道巡航步长（秒；D006 0.0=恒不超 step_sec）
+    straight_step_min_dist_px=75.0,   # 触发 straight_step_sec 所需最小前方直道距离（px）
+    calib_min_px=10.0,           # 开图动态标定最小有效位移（px）
+    probe_clearance_px=6.0,      # 3D 角色胶囊前探与跳点净空要求（px）；D006 回退：0.0=仅查 walkable
+    osc_window=6,                # 往复震荡/原地兜圈滑窗步数；D006 回退：0=关闭震荡检测
+    osc_span_px=16.0,            # 兜圈包络直径阈值（px）
+    reverse_angle_enabled=True,  # D006：夹角反向检测开关（False = 仅用 walk_regress_dist）
+    reverse_angle_deg=120.0,     # HANDOFF ⑰ 544 段实测 97% 精度夹角阈值
+    reverse_min_moved_px=25.0,   # 判定反向所需的最小实测位移（px）
+    reverse_confirm_steps=2,     # 连续反向多少拍触发自愈（防单帧抖动）
+    # ★ 2026-11-29 真机缺陷 C①（logs/local_normal_route_20261129_162443.log）：
+    #   绿1 入口仅 1 步贴墙标定就把 W 解成 ~45° 系统旋转，(300,513)⇄(305,556)
+    #   乒乓 60s；实测夹角 65~85° 永远小于 reverse_angle_deg=120 不触发重标定。
+    #   新增「系统性角度漂移」连击判据：连续 N 步实测方向与预测夹角 ≥ 55°（未到 120°）
+    #   就就地重反解。D006 回退：angle_drift_deg=0.0 关闭本判据；steps=0 亦关闭。
+    angle_drift_deg=55.0,
+    angle_drift_steps=3,
+    walk_regress_dist=90.0,      # 并列距离回退阈值（px）：偏离本路点历史最近距离超限时触发自愈
+    stuck_px=4.0,                # 单拍卡死位移容差（px）
+    stuck_steps=3,               # 连续不动拍数阈值：触发绕障/重规划
+    max_self_heals=6,            # 单段导航最大自愈次数上限（防止无限反向/重标定循环）
+    max_steps=180,               # 单段导航硬步数上限
+    time_budget_sec=570.0,       # 整局导航时间预算（秒）；D006 回退：改回 420.0
+    # ---------- Step 5 / P4 运行时（D006 回退：enabled=False 时全部不生效） ----------
+    open_wait_sec=0.60,          # 按 G 后等地图闸的额外观察窗口
+    view_retry_gap_sec=2.50,     # 全览 toggle 被误切回我的位置后的补切冷却
+    fullview_wait_sec=0.50,      # 点「全览」后等地图稳定的窗口
+    step_sec=1.05,               # 一次 WASD 闭环步的按键保持时长
+    settle_sec=0.25,             # 一次动作后的最小稳定等待
+    cursor_safe_xy=(960, 120),   # 开图/点全览后的安全光标位（脱离右下禁区）
+    # 2026-11-30 120625.log：全览覆盖层偶发只画 UI/玩家盘、不画楼层纹理，
+    # read_location 仍放行 → green1 常图 WASD 乒乓。纹理二次闸命中后关图重开刷新。
+    # D006：fullview_refresh_guard_enabled=False 逐字节回退旧行为。
+    fullview_refresh_guard_enabled=True,
+    fullview_min_room_sum=1000.0,   # 暖棕房间连通域面积总和下限（异常 0；正常 32091+）
+    fullview_min_floor_ratio=0.02,  # 地板掩码占比下限（异常 0.003；正常 0.056+）
+    fullview_guard_max_retries=2,   # 单局最多「关图→重开」次数，防止无限刷图
+    # ★ 2026-12-03 fix_210532（D006 可回退）：刚进楼首开绿0 灰厅迷雾极小
+    #   （room_sum=0、floor≈0.0076），旧阈值误判空图白等 9s 重开；
+    #   >=该值视作正常初始雾不再空重开。0.0 = 沿用旧阈值。
+    fullview_initial_min_floor_ratio=0.0045,
+    # ★ 进楼首次开图前先沿红毯直走并右转面东再开图（D006 False=旧行为）：
+    #   W 1.15s 出南门洞点亮大厅迷雾，+90° 右转正对绿1 门口。
+    indoor_entry_advance_enabled=True,
+    indoor_entry_forward_sec=1.15,   # 进楼绿0前出南门洞点亮大厅迷雾的 W 时长（秒）
+    indoor_entry_turn_deg=90.0,      # 进楼绿0预转朝向角（+90°=右转面东，直指绿1 门口）
+    # 2026-11-25 用户拍板：紫箱（全览淡紫小箱图标）优先；一局最多抓 2 个紫箱，
+    # 再加绿4雕像的缪斯盒 10000。地图每次重开都重扫，不把首帧没揭示的图标判死。
+    purple_chest_priority=True,
+    purple_chest_max=2,
+    # ★ 2026-11-29 周期性全览扫紫箱间隔（秒）：开图行进点亮迷雾时及时截获新显露的紫箱，
+    #   避免玩家圆标停在箱子上遮挡图标。D006 回退：0.0 = 仅每次开图首帧扫一次（旧行为）。
+    chest_scan_interval_sec=1.5,
+    # ★ 2026-11-29 用户红线：忽略红6下方概率宝藏房（及红1下方稀有宝藏房），不纳入紫箱开启范围。
+    #   每项为 f1_master 画布屏蔽矩形 (x1, y1, x2, y2)；D006 回退：() = 不屏蔽。
+    purple_chest_exclude_rects=(
+        (235.0, 175.0, 325.0, 300.0),   # 红6下方概率宝藏房延伸区
+        (295.0, 540.0, 410.0, 650.0),   # 红1下方稀有4箱宝藏房
+    ),
+    muse_priority=True,
+    # 2026-11-25 真机 run9：用户路线为进楼后**先右、逆时针绕一圈**
+    # （底部门 → 右侧绿1/wood/mixed → 顶绿3 → 雕像 → 左侧绿5/绿7 → 出口）。
+    # 雕像放绿3之后，避免 A* 一开局就选左圈、把人卡在左房（statue 单点仍会到达）。
+    loot_targets=("random_chest_green1", "wood_1", "wood_2", "mixed_1", "mixed_2",
+                  "random_chest_green3", "statue", "hidden_room_south",
+                  ("room_green5", (175.0, 200.0)),
+                  ("room_green7", (185.0, 440.0)), "no_chest_green0"),
+    # ★ 2026-11-25 轻量闭环原型（默认关，D006 一键回退）：
+    #   按 loot_targets 的房间锚点逆时针走，到锚点才扫一次紫箱；普通房间不关图不 Q，
+    #   只把扫描命中的紫箱插队；固定槽位（wood/mixed/green7）仍做 Q 收口。
+    room_loop_enabled=False,
+    # 普通锚点只负责“过房间”，15s 到不了就跳；Q 锚点/紫箱才值得多等。
+    room_loop_anchor_timeout_sec=15.0,
+    room_loop_first_anchor_timeout_sec=135.0, # 紫箱巡检进楼首个锚点（穿过两扇门走长走廊）超时保护；0=沿用 anchor 超时（D006）
+    room_loop_q_timeout_sec=90.0,
+    room_loop_chest_timeout_sec=90.0,   # 紫箱插队目标的硬超时
+    room_loop_max_target_retries=2,     # 锚点失败重试上限（门卡死另有主动开门链）
+    room_loop_q_targets=("random_chest_green1", "wood_1", "wood_2",
+                         "mixed_1", "mixed_2", "random_chest_green3"),
+    # ★ 2026-11-27 MVP：先只跑 3 个已知箱子锚点，不再追求完整逆时针一圈。
+    #   这是 D006 可回退开关；False 时仍走上面的完整 loot_targets。
+    simple_route_enabled=False,
+    simple_loot_targets=("random_chest_green1", "wood_1", "wood_2"),
+    # ★ 2026-11-29 用户权威紫箱全路线（以「修改后区域标注图（正确版本）」+ 11 份紫箱样本对齐 f1_master）：
+    #   绿1（3紫箱点）→ 红3/绿2/红4 → 绿3（2紫箱点）→ 绿4（外围+雕像缪斯盒+房内北侧）
+    #   → 过绿4后直接撤离，A* 严格沿 红6→绿5→红7→绿7→红8→红0大门 出楼回准备房「封缄柜」提交。
+    #   默认关（D006），由 work/local_normal_route.py 显式开启。
+    purple_patrol_route_enabled=False,
+    purple_patrol_targets=(
+        ("green1_chest_sw", (341.0, 350.0)),
+        ("green1_chest_nw", (369.0, 277.0)),
+        ("green1_chest_ne", (399.0, 283.0)),
+        ("green2_pass",     (555.0, 225.0)),
+        ("green3_chest_se", (526.0, 170.0)),
+        ("green3_chest_nw", (492.0, 128.0)),
+        ("green4_se",       (370.0, 113.0)),
+        "statue",
+        ("green4_sw",       (318.0, 88.0)),
+        ("green4_north",    (350.0, 48.0)),
+    ),
+    # 位置长时间不变就侧移脱困并重规划；都不动才放弃当前锚点。
+    stuck_replan_sec=4.5,
+    stuck_replan_px=5.0,
+    # ★ 2026-12-01 lead（143153 高烛台/右墙卡死 · D006）：入口右侧竖障碍被
+    #   f1_walkable.png 误判可走，A* 贴右墙钻牛角尖；卡死且受阻偏右时改为
+    #   「往左 a + 往前 w」从中间通道绕行。False=旧 4 象限轮换退避。
+    stuck_prefer_left_forward_enabled=True,
+    stuck_prefer_left_rect=(290, 480, 360, 570),
+    # ★ 2026-12-01 lead（143153 B1 方向感知 · D006）：core/hud.py:803 已判负的
+    #   视野扇形 OCR 不落地；改用 A* 首段相对标定探针 vec_d（角色右方）的侧偏量。
+    # ★ 2026-12-01 202410 真机回退：开局 vec_w/vec_d 多次为 None，且高烛台宽封带
+    #   把 A* 首段变成左外绕；继续默认预转向会强化错误方向。保留机制但默认关闭。
+    pre_turn_on_right_enabled=False,
+    pre_turn_right_deg=20.0,
+    pre_turn_min_side_px=12.0,
+    # ★ 2026-11-29 真机缺陷 C②：0.45s 侧移仅 ~10px，滑不出绿1 房间 y≈334 的
+    #   未建图家具边沿（3 次重规划直撞同一张桌子）。加到 0.85s（约 15~20px）。
+    #   D006 回退：改回 0.45 即恢复旧侧移距离。
+    stuck_side_step_sec=0.85,
+    # 卡死重规划时向 GlobalNavigator 注入的临时家具阻塞圆半径（px）。
+    # D006 回退：0.0 = 不注入（旧行为：set_goal 清空 dynamic_blocked）。
+    stuck_obstacle_radius_px=14.0,
+    # 窄走廊防堵死保护：若注入临时障碍圆后 A* 失败，逐级减半/弹出回退（D006 False=旧行为）。
+    stuck_obstacle_guard_enabled=True,
+    # ★ 2026-12-01 lead（115857 死路退避防循环 · D006）：窄道保护弹出的临时障碍圆若堵的是
+    #   永久死路（深橙斜纹楼梯/虚空），升级为 persistent_blocked 逼 A* 真正绕路（仅当仍有
+    #   可行绕路时保留，否则回退旧清空）。False=完全旧行为（弹出即丢弃、恢复原路）。
+    stuck_deadend_persist_enabled=True,
+    stuck_replan_max=3,
+    # ★ 2026-11-29 真机缺陷（201403.log 20:17:33）：门口脱困 3 次后走出 180px，
+    #   旧代码不清零 _stuck_replans，打完怪恢复导航首拍就误跳过当前房间目标。
+    #   离开本轮卡死原点 >= 该距离（px）即清零 _stuck_replans（避开 10~15px 局部震荡误清）。
+    #   D006 回退：0.0 = 永不按位移清零（旧行为）。
+    stuck_reset_move_px=25.0,
+    # ★ 2026-11-30 真机缺陷（144732.log exit 家具震荡 2.5min）：脱困后退+侧移本身位移
+    #   ≥25px 就把 _stuck_replans 误清零，A* 重规划又撞同一家具，永远到不了 3/3 升级。
+    #   新增「目标进展闸」：位移达标且确实更接近目标（dist 缩短 ≥ progress_px）才算真脱困；
+    #   否则保留计数并续保家具阻塞圆，逼 A* 绕开（橙色 detour）。
+    #   D006 回退：stuck_reset_requires_progress=False 恢复旧版纯位移清零。
+    stuck_reset_requires_progress=True,
+    stuck_reset_progress_px=8.0,
+    # ★ 2026-11-29 真机缺陷（225453.log 22:59:46–23:01:52）：14×11px 家具区来回乒乓 125s，
+    #   单步回弹 10–12px > stuck_replan_px(5.0) 反复把 _stuck_since 清零。
+    #   新增滑动窗口包围盒判据：连续 >= stuck_box_sec 秒跨度 <= stuck_box_px 即判卡死。
+    #   D006 回退：stuck_box_sec=0.0 关闭包围盒判据。
+    stuck_box_sec=10.0,
+    stuck_box_px=20.0,
+    # ---------- 2026-12-02 201209 三层避障升级（Batch 2 · D006 可回退） ----------
+    # 绿1→红2 敞开门扇后方口袋软避让代价区 `(x, y, r, weight)`：只参与 A* 软惩罚与
+    # `_string_pull` 防拉直回穿，**绝不**传给 goal 吸附 / verify_path_clear / 精确端点段，
+    # 让正常通行优先走 `y≈254..262` 门洞中线，同时不破坏 `wood_1 (442,284)` 可达性。
+    # D006 回退：`()` = 无软代价区（旧路径逐字节等价）。
+    door_back_hazard_zones=((444.0, 279.0, 14.0, 12.0),),
+    # 三层避障 `STUCK_3D_ESCAPE`（关图调视角 + 3D 地板/障碍物脱困）总开关；
+    # False = 完全回退旧开图盲退。
+    stuck_3d_escape_enabled=True,
+    # 第 N 次卡死重规划升级进入 `STUCK_3D_ESCAPE`（默认 2：第 1 次保留快退侧移，
+    # 第 2 次关图调视角）。
+    stuck_3d_trigger_replan=2,
+    # 窄道障碍保护清空临时障碍圆时立刻升级 `STUCK_3D_ESCAPE`；False = 旧行为。
+    stuck_3d_narrow_escalate=True,
+    # 跨目标同点防连环空转半径：上一目标因卡死跳过后，下一目标在同点 <= N px 再次
+    # 卡死时第 1 次即升级深度 3D 脱困；0.0 = 关闭。
+    stuck_3d_same_spot_px=24.0,
+    # 单次 `STUCK_3D_ESCAPE` 最多执行 N 次 3D 转向 + 步进探测。
+    stuck_3d_max_probes=3,
+    # 3D 脱困向前步进 `W` 时长（秒）。
+    stuck_3d_step_sec=0.65,
+    # 3D 脱困正前方贴脸遮挡时先按 `S` 后退脱离碰撞盒时长（秒）。
+    stuck_3d_backoff_sec=0.35,
+    # `STUCK_3D_ESCAPE` 单次硬超时（秒）。
+    stuck_3d_timeout_sec=10.0,
+    # 光流步进验证最小位移阈值（160×90 下采样像素）。
+    stuck_3d_min_flow_px=1.2,
+    # 3D 正前扇区低于该通畅分即判贴脸遮挡并自动转向最优扇区。
+    stuck_3d_center_blocked_th=0.34,
+    # 3D 脱困关图后若发现室内门 `[F]` 气泡则顺手开门；False = 不查门。
+    stuck_3d_door_check_enabled=True,
+    # 入口厅的等待房间门也共用 gate 提示；只在入口区域允许按 F，
+    # 深处遇到 gate 仍视为大门，不误按离场。
+    door_gate_press_entry=True,
+    door_entry_gate_y_min=460.0,
+    map_chest_intercept=True,    # 全览大宝箱图标反投影插队
+    map_chest_dedup_px=35.0,     # 全览宝箱与已访问/队列坐标去重半径
+    # ★ 2026-11-30 lead（bug② 紫箱识别到却略过 · D006 可回退，根因见 chest-fix 定界）：
+    #   全览模板把「玩家圆点自身」误匹配成紫箱 → 假箱坐标落玩家身上(距2px) → 24px 粗到达
+    #   零走位判到达 → Q 错误站位空读 → 假坐标写 visited + 35px 去重把真箱永久压掉。
+    map_chest_dot_guard_enabled=True,   # 候选屏幕中心距玩家圆点过近=假阳，跳过（False=旧）
+    map_chest_dot_exclude_px=14.0,      # 圆点排除半径（圆点r≈6+模板半宽）
+    map_chest_min_dist_px=6.0,          # 反投影后距玩家<该值不立即switch，留待下轮复扫
+    # ★ 2026-12-03 002711 修复（D006 可回退）：绿4北真箱 (367.6,39.5) 被 25px 宽吸附拉偏 19.5px
+    #   到隔墙另一侧巡检点 (350.0,48.0)，导致连扫 10 次空 Q；默认 False（改回 True 恢复旧吸附）。
+    map_chest_anchor_snap_enabled=False, # 反投影坐标落巡检锚点附近→吸附到真刷新点（False=关；True=D006 恢复）
+    map_chest_anchor_snap_px=25.0,      # 锚点吸附半径
+    map_chest_arrive_px=8.0,            # 紫箱紧到达半径（0=回退 goal_arrive_px；保证最后2m真走过去）
+    chest_unlooted_retry_enabled=True,  # Q扫视耗尽但未交Loot→不记visited，重插队首一次（False=旧立即丢）
+    chest_q_fail_retry_max=1,           # 未开箱重试上限（0=旧行为）
+    q_sweep_step_back_enabled=True,     # 扫视每段转yaw同时退半步，破贴脸/沙发遮挡（False=纯转）
+    q_sweep_backoff_sec=0.25,           # 扫视退半步按键时长
+    patrol_anchor_q_fallback_enabled=True,  # patrol到*_chest_*锚点且有未looted插队记录→关图Q（False=旧advance）
+    q_empty_snap_enabled=True,          # Q段首次空读强制抓帧 q_empty（补视觉证据；False=不抓）
+    # ★ 2026-11-30 lead（绿3.5 房中房子路线 · D006 可回退，用户 m02796 拍板）：
+    #   181057.log 紫箱 (486.8,114.3) 落在绿3内「地图未标注」的房中房里，静态掩码把
+    #   (518,152)->(492,128) 判 LOS 直通，A* 直接顶到未标注外墙前关图 Q 空扫；
+    #   未开箱重试又在关图态设 NAV_WALK → align:map_not_open 连 3 次退避 6s。
+    #   用户口径：内房编号绿3.5（权威编号图里绿3 只有外轮廓）、**没有可交互门/不按 F**、
+    #   进出只有唯一一个门洞，必须有序进出并防困退出。
+    #   D006：green35_subroute_enabled=False = 旧单目标直达；
+    #         chest_unlooted_reopen_map_enabled=False = 重试仍 NAV_WALK；
+    #         pickup_while_map_open_enabled=False = 地图开着不进 Loot 的旧闸。
+    green35_subroute_enabled=True,
+    # ★ 2026-12-03 fix_210532：绿3.5 参数更新为 210532 真机实测值（南侧玻璃墙 y=120、
+    #   东南门柱 y=111..123 后，房内矩形收至南墙内侧；东门航点对齐游戏原生箭头
+    #   (513.6,105.5) 的偏北真门洞 y=95..110）。
+    #   D006 回退：恢复旧 (454.0,94.0,516.0,126.0)、(522.0,114.0)、14.0。
+    green35_rect=(454.0, 94.0, 514.0, 120.0),  # 判据：反投影箱坐标落此矩形=房中房内（南墙 y=120 内侧）
+    green35_gate_xy=(522.0, 105.0),            # 唯一出入口（东墙竖线真门洞 y=95..110，仅作航点，不触发门交互）
+    green35_gate_arrive_px=10.0,               # 到门航点判到半径（贴住原生箭头再转向，防南墙外提前判到）
+    green35_stuck_sec=45.0,                    # 绿3.5 单航点硬超时（0=沿用 target_timeout_sec）
+    chest_unlooted_reopen_map_enabled=True,    # 未开箱重试若地图已关 → NAV_OPEN 先重开全览
+    pickup_while_map_open_enabled=True,        # 「可拾取」面板开着时即使全览开着也允许进 Loot
+    # ★ 2026-12-01 lead（210342 三问题 · D006）：门逼近无进展中断 + 门附近禁动态落圆。
+    #   门闭环复核每轮重读距门不变仍再逼近、卡死又往门口落临时家具阻塞圆自堵窄通道。
+    #   no_progress_break=True=复核无进展(<door_verify_progress_px)不再重复逼近直接进扫视；
+    #   door_stuck_inject_enabled=False=门相位/近门节点禁落圆。关闭逐项回退旧行为。
+    door_approach_verify_no_progress_break=True,
+    door_verify_progress_px=3.0,
+    door_stuck_inject_enabled=False,
+    door_stuck_near_px=120.0,
+    # ★ 2026-12-01 lead（210342 问题② · D006）：Q 交 Loot 后不立刻把紫箱标 looted=True。
+    #   False=交接 looted=None（不记 visited_chests，留给 Loot 开箱链/巡检重检）；True=旧行为。
+    q_loot_mark_looted_enabled=False,
+    # ★ 2026-12-02 184617（D006 可回退）：Q 交 Loot 后背包价值增量确认紫箱已开 + 去重配额。
+    #   chest_bag_looted_confirm_enabled=False / chest_distinct_quota_enabled=False = 旧行为。
+    chest_bag_looted_confirm_enabled=True,
+    chest_bag_looted_min_delta=1000,
+    # ★ 2026-12-04 215651（D006 可回退）：绿3.5 困房级联修复 + 紫箱增量下限。
+    #   chest_confirm_min_purple_delta：交接增量低于该值不占紫箱配额（防绿3.5 内
+    #   木箱/秘言箱 +1940 串记成紫箱；真紫箱实测 7000~20000）。0.0 = 旧行为
+    #   （只认旧键 chest_bag_looted_min_delta=1000，旧键不动）。
+    chest_confirm_min_purple_delta=5000.0,
+    #   green35_exit_recovery_enabled：green35_exit 卡死先强制重试退出（清动态阻塞圆+
+    #   走唯一出入口），重试耗尽且人仍在房内才放弃；False = 旧直接放弃。
+    green35_exit_recovery_enabled=True,
+    green35_exit_recovery_max=3,     # 强制重试上限
+    #   same_spot_cascade_break_enabled：同点连续跳过 ≥3 个锚点熔断——不再跳过，先清
+    #   动态阻塞圆+强制带转角 3D 逃生一次；False = 旧连环跳过。
+    same_spot_cascade_break_enabled=True,
+    chest_distinct_quota_enabled=True,
+    door_check_radius_px=35.0,   # 室内门卡死检查半径
+    door_check_cd_sec=15.0,      # 室内门检查冷却
+    # ---------- P4 主动开门（2026-11-24 用户真机指正） ----------
+    # 用户原话：全览图能看出路线，但「不知道这里有门得关掉地图交互」。
+    # 旧实现只在 navigator 明确 status=failed 且距图节点 door 35px 时才关图，
+    # run5 实际是先被门挡住、导航仍报 navigating，于是永远走不到检查。
+    # 新链路：全览门图标 / 图节点门 / 连续两拍不动，任一命中就把门当「前置条件」，
+    # 关图 → 朝门短步逼近 → 只在 DoorPromptReader 认出「室内门·未开」时按 F
+    # （绝不按已开/大门）→ 重开全览继续原目标。D006：door_scan_enabled=False 回退。
+    door_scan_enabled=True,
+    door_map_trigger_px=72.0,    # 全览门图标距玩家 ≤ 该画布 px 即提前开（不是撞上才开）
+    door_on_route_px=30.0,       # 门到「玩家→下一路点」线段的垂距 ≤ 它才算挡路（防乱开侧门）
+    door_near_px=120.0,          # 停滞兜底：距 MapGraph 门节点 ≤ 该 px 才尝试
+    door_stall_px=5.0,           # 单拍位移小于它记一次「没动」
+    door_stall_ticks=2,          # 连续两拍没动即触发开门检查（run5 就卡在这里）
+    door_stall_max_dist_px=28.0,  # 停滞兜底找门最大距离 px（防顶花瓶柱被 40px 外远门拉进开门相位；D006 0.0=退回 door_near_px）
+    door_max_count=20,           # 单局最多开 20 次（与 IndoorRoute 上限一致）
+    door_cooldown_sec=8.0,       # 两次主动开门之间的冷却
+    door_skip_cd_sec=20.0,       # 同一扇门试过却没提示 → 20s 内不再试
+    door_retry_after_press_sec=6.0,  # 按过 F 但门仍是竖线 → 6s 后允许重试（不再等 20s）
+    door_skip_radius_px=28.0,    # 同门判定半径（画布 px）
+    inventory_enabled=True,      # 局内底部 1~4 道具槽语义识别（武器/嗅盒/夜视）
+    inventory_read_cd_sec=0.6,   # 道具槽模板匹配最小间隔（地图关闭时）
+    door_approach_steps=3,       # 最少补走步数（门在 1~2px 内也不少于 3 小步）
+    door_approach_step_sec=0.18, # 每小步按住时长：奔跑约 4~5px、走路约 2px，防冲过门
+    door_approach_step_px=4.0,   # 按全览门距动态加步：步数≈ceil(距离/4px)
+    door_approach_max_steps=24,  # 动态步数上限（18s 相位超时内可完成）
+    door_prompt_wait_sec=0.18,   # 每小步后重抓帧读门气泡的间隔
+    # ★ 2026-11-27：盲 F 只允许 **全览图标明确是关门（source=map）** 的门。
+    #   stall 来源只说明“附近有门节点”，全览没图标时门可能本来就开着；再按 F
+    #   会把门关回去，21:40 真机已复现卡死。stall 默认禁盲按，先扫视找提示。
+    door_blind_f_enabled=True,
+    door_blind_f_stall_enabled=False,
+    door_blind_f_wait_sec=0.80,
+    # 无提示时原地扫视 8×45°=360°；门在背面/侧向时提示才会出现。D006 可关。
+    door_sweep_enabled=True,
+    door_sweep_views=8,
+    door_sweep_deg=45.0,
+    door_sweep_settle_sec=0.20,
+    # ★ 2026-11-30 lead（bug① · D006）：门逼近闭环复核 + 扫视转后计时。
+    #   旧逼近是开环（_door_from_xy 固定、步长按走路估），奔跑态/步长偏差会把人
+    #   送过交互窗，扫视 8/8 读不到气泡（seen=None）。door_approach_verify=True：
+    #   小步走完仍无提示 → 重开图重读玩家坐标，重算到门距离，仍 > door_interact_px
+    #   且未超 door_approach_rounds 轮 → 用新起点再逼近一轮；过冲则反向退一步。
+    #   False=步尽直接扫视（旧行为）。door_sweep_settle_after_turn=True：扫视每段
+    #   转向**完成后**再计 settle（旧版用转向前 tick 起点，settle 被转向耗时吃掉≈0）。
+    door_approach_verify=True,
+    door_interact_px=24.0,       # 门交互窗半径：重读后距门 ≤ 该值才算落进窗
+    door_approach_rounds=2,      # 闭环复核再逼近的最大轮数（受 door_phase_timeout_sec 约束）
+    door_sweep_settle_after_turn=True,
+    # ★ 2026-12-04 223804（D006 可回退）：门框角侧滑脱角 + 交互窗外禁盲 F
+    #   + same_spot 改带转角逃生。真机 223804：直线瞄准门图标中心被门框角/门柱
+    #   物理挡住，复核距门恒 36.8px 无进展，扫视 8×45° 也读不到气泡（人仍 > 交互窗），
+    #   盲按 F 必空按，随后 same_spot 默认深退＝用户所见「往回走」。
+    #   door_corner_slide_enabled=False / steps=0 / rounds=0 = 旧行为（无进展直接扫视）。
+    door_corner_slide_enabled=True,
+    door_corner_slide_steps=3,    # 每侧小步数（复用 door_approach_step_sec 与 act/_hold_keys 口径）
+    door_corner_slide_rounds=2,   # 单门侧滑总轮数上限（每轮按侧别翻转先后试两侧，防死循环）
+    #   盲 F 收敛：已有复核距门 `_door_verify_last_dist` 且 > door_interact_px 时禁盲按
+    #   （窗外按 F 必空按，白耗 door_blind_f_wait_sec 并拖到相位超时）。
+    #   无复核距离信息（None）时保持旧盲按行为逐字节不变；False = 旧行为。
+    door_blind_f_require_window=True,
+    #   same_spot 卡死旧默认「深退」在窄房等于往回走；True = 改带固定 ±90° 交替
+    #   转角（非深进），与 215651 强制转角同路径但每次同点卡死都生效；False = 旧深退。
+    same_spot_turn_escape_enabled=True,
+    door_f_wait_sec=0.80,        # 按 F 后等门推开动画
+    door_f_cooldown_sec=1.20,    # 两扇门/两次按 F 的最小间隔（InteractPolicy）
+    door_phase_timeout_sec=18.0, # 单次开门相位硬超时（含 360° 扫视），超时重开图继续
+    q_scan_enabled=True,         # 关图 Q 扫描 3D 搜刮开关
+    q_scan_cd_sec=1.2,           # 两次 Q 扫描最小间隔
+    q_scan_settle_sec=0.65,      # Q 扫描后的稳定等待
+    q_scan_check_sniff=True,     # 嗅盒开启时 Q 无效，先跳过
+    # ★ 2026-11-29 真机：开局按 1 可本局槽 1/2 是嗅盒、真实武器在槽 4。Q 前若检到嗅盒，
+    #   先点一次**已知武器槽**把嗅盒 buff 顶掉，再重检 → 不废掉整房 Q 扫描。
+    #   D006 回退：False = 保持旧行为（遇嗅盒直接跳过本房）。
+    q_unarm_sniff_via_weapon=True,
+    q_skip_vase=True,            # 纯瓷瓶标签不追
+    q_align_dead_px=60.0,        # Q 目标横向对准死区（px）★ 110 时 Q 交接仍太远，F 够不着
+    # ★ 2026-11-28 真机（logs/local_normal_route_20261128_002308.log）：6 次有效转角
+    #   实测 PC 1920×1080 屏幕投影 10.9~17.1 px/deg（中位 15.4）；旧值 35.0 欠调约 2.3×，
+    #   Q_AIM 每拍只转一半角度 ⇒ 相邻帧 dx 几乎不动（178→176 / -159→-159）。
+    #   D006 回退：改回 35.0 即恢复旧比例。
+    q_px_per_deg=15.0,           # 拖动像素/度（2026-11-28 真机标定中位 15.4 px/deg）
+    q_max_turn_deg=35.0,         # Q 单次修正最大转角
+    q_aim_settle_sec=0.25,       # Q_AIM/Q_APPROACH 动作后等画面稳定的重读时间
+                                 # （D006 回退：改 0.65 与旧 q_scan_settle_sec 同行为）
+    q_refresh_sec=3.0,           # Q_APPROACH 推进期间距上次按 Q ≥ 该秒数就重按一次保高亮
+                                 # （D006 回退：0.0 = 不刷新，保持旧行为）
+    # ★ 2026-11-29 真机缺陷 2（logs/local_normal_route_20261129_153647.log L452-458）：
+    #   Q_APPROACH 迈出 step 1/8 后回 Q_WAIT，恰逢 Q 高亮 3s 消退；旧代码直接丢目标切
+    #   Q_SWEEP（90° 转头看走）。新逻辑先查 F 徽章（已贴近可直接交 Loot），否则原地
+    #   保持朝向重按 Q 刷新标签，最多 N 次。
+    #   D006 回退：0 = 高亮消退直接切 Q_SWEEP（旧行为）。
+    q_reacquire_max=1,           # Q 瞄准/接近期间高亮消退后的原地重按 Q 次数上限
+    # ★ 2026-11-29 真机缺陷（225453.log 22:58:51–54）：Q_WAIT/Q_AIM 期间 F 徽章已清晰可见
+    #   （score=0.812..0.835），旧代码仅在 Q_APPROACH 才查徽章，转视角时法杖遮住 F 致弃箱。
+    #   True = Q_WAIT/Q_AIM 一见有效 F 徽章立即交 Loot；D006 回退：False = 仅 Q_APPROACH 查。
+    q_badge_early_loot=True,
+    # ★ 2026-12-04 150928（Q 紫箱文字优先级 · D006 可回退）：GlobalRoute 追 map_chest_*
+    #   全览紫箱时，Q 扫描/徽章交接只认 priority>=3 的 big_chest 紫字；priority=2
+    #   普通容器（「有些陈旧的木箱」等）不得截胡、不得占紫箱配额（第 3 局曾因此
+    #   把木箱误确认成紫箱、转身丢掉左后方真紫箱）。
+    #   D006 回退：q_map_chest_require_big_chest=False = 恢复旧 pri>=2 放行；
+    #   q_chest_handoff_require_big_chest=False = 恢复旧副目标/交接判定与早交。
+    q_map_chest_require_big_chest=True,   # 追 map_chest_* 时 Q 锁目标须 pri>=3（紫字）
+    q_chest_handoff_require_big_chest=True,  # 纵深防御：pri<3 按副目标交接，不占紫箱配额
+    # ★ 2026-12-03 批次1A：Q 搜刮价值/侧房件数闸（D006 回退：q_loot_item_min_value=0
+    #   或 q_side_item_max_per_room=0 = 关闭顺手捡，仅追 priority>=2 容器/大箱）。
+    q_loot_item_min_value=5000,        # 单件价值严格 > 此值才追（2026-12-04 用户拍板 5000+；D006：0=关闭 / 2000=旧阈值）
+    q_side_item_max_per_room=2,        # 单房散落物交接/放弃上限（0=关闭）
+    q_side_item_approach_max_steps=3,  # 散落物最大接近步数（防隔墙死磕）
+    q_approach_sec=0.80,         # Q 目标前进一步按住时长
+    q_approach_max_steps=8,      # Q 目标接近最大步数（110px 死区时要更多步才进交互距离）
+    q_sweep_deg=90.0,            # 房内扫视单段角度
+    q_sweep_views=4,             # 房内 360° 扫视段数
+    # ★ 2026-12-03 175228（Q 俯仰视角瞄准/扫视 · D006 可回退；下一批由
+    #   core/global_route.py 消费）：Q_APPROACH/Q_AIM 用 PC 3D 锁鼠纵向拖拽
+    #   压低/抬高视角，让 110px 外的目标从画面底部进入准心；Q_SWEEP 每段
+    #   交替俯仰扫视补扫地面/高处。关闭 = 只做水平转向（旧行为）。
+    q_pitch_aim_enabled=True,       # Q 瞄准时允许纵向拖拽调俯仰
+    q_pitch_dead_px=110.0,          # 目标纵向偏差 ≤ 此值视为已对准，不再调俯仰
+    q_pitch_px_per_deg=15.0,        # 纵向拖拽 px ↔ 俯仰角度换算系数
+    q_max_pitch_deg=18.0,           # 单次俯仰修正幅度上限（度，防过冲）
+    q_pitch_aim_max_steps=3,        # 单个目标俯仰修正最大步数
+    q_sweep_pitch_enabled=True,     # Q_SWEEP 每段交替俯仰（补扫地面/高处）
+    q_sweep_pitch_down_deg=22.0,    # 扫视下压角度（度）
+    q_sweep_pitch_up_deg=14.0,      # 扫视上抬角度（度）
+    # ★ 2026-11-28 真机：旧的交替摇头（+90/-90/+90/-90）实际只覆盖左右各 90°，
+    #   完全没扫左侧与背后的 180°。True = 始终同向连转，4 段正好覆盖真 360°。
+    #   D006 回退：False 即恢复旧的交替摇头行为。
+    q_sweep_unidirectional=True,
+    room_loot_budget_sec=45.0,   # 单房搜刮预算；25s 只够 Q 对准，走不到目标就切房
+    # 2026-11-25 真机：绿色随机箱目标中心常停在 50~76px 外（旧 goal_arrive_px=20 永不 arrived，
+    # 每局目标全被 target_timeout 拖死）。Step5/P4（2026-11-29）已收紧到 24px 并加视线校验；
+    # 若真机仍出现「进不了 24px」，D006 可把上面 goal_arrive_px 改回 55.0。
+    max_target_retries=3,        # 单目标失败上限
+    target_timeout_sec=180.0,    # 单目标导航超时（秒）；0=关闭（D006）；真机首目标需约 176s
+    locate_fallback_sec=6.0,     # 连续定位失败退回安全兜底的冷却
+    locate_prior_enabled=True,   # 早局迷雾只揭示 1~4 间房时，用已知起点/上一拍位置消歧
+    locate_prior_radius_px=100.0,# 先验信任半径；室内一步约 20~40px，100 覆盖一步且不吞远峰
+    # 2026-11-25：早局黑雾下 MapAlign 只报 prior_mismatch/low_score 时，用全览盘心
+    # + 固定平移量做 5~10px 粗定位；只连续兜底 N 次，成功后立即回精确坐标。
+    screen_prior_fallback_enabled=True,
+    screen_prior_fallback_max=5,
+    screen_prior_cache_sec=3.0,
+    # ---------- 走动/奔跑状态识别（2026-11-24 用户补充机制） ----------
+    # 用户原话：走路不耗体力；跑动/跳跃耗体力；体力 0 后不能跑/跳，只能走；
+    # 人物旁有黄色体力弧，满时自动隐藏。速度差可作为主判据，体力弧作旁证。
+    move_state_enabled=True,     # False = 不计算、不打印（D006 回退）
+    walk_max_px_s=14.0,          # ≤ 该画布 px/s 判「走路」（跑5 run5 实测约 11 px/1.05s）
+    run_min_px_s=16.0,           # ≥ 该画布 px/s 判「奔跑」；中间带记 unknown
+    run_retry_enabled=True,      # 走路稳定时补点一次右键切奔跑（run6 室内全程走路）
+    run_retry_after_walk_sec=2.5,# 连续判走路多久才补右键（防地图标记抖动误点）
+    run_retry_cd_sec=5.0,        # 两次补右键的最小间隔
+    # ★ 2026-11-30 lead（bug① · D006）：门相位禁切奔跑。逼近门时若中途补右键切奔跑，
+    #   走→跑速度突变叠加进开环步长 → 落点偏离交互窗。True=DOOR_OPEN/门逼近/扫视
+    #   相位一律不补右键（False=旧行为）。
+    run_retry_phase_guard=True,
+    run_state_window=3,          # 最近 N 拍速度中位数才用于「走路稳定」判据
+    # ★ 2026-12-04 Step6 提速①（logs/.../233036.log 量化：同一次按键的墙钟 dt 里含
+    #   OCR/决策耗时，把 24~28 px/s 的奔跑稀释成 9~11 px/s 判成走路，run_retry 反复补右键
+    #   反切；0.28s 碎步更算出 3~5 px/s 假低速）。
+    #   改用「实际 WASD 按键时长」算速，并给速度窗口加按键时长下限与新鲜度上限。
+    #   D006 回退：move_state_use_hold_sec=False 即恢复旧墙钟 dt 口径。
+    move_state_use_hold_sec=True,
+    move_state_min_hold_sec=0.45,        # 纳入速度窗口的最小按键时长（秒，滤 0.28s 碎步）
+    move_state_hold_walk_max_px_s=16.5,  # 按键时速走路判定上限（233036 实测走路中位 13.2~14.0 px/s）
+    move_state_hold_run_min_px_s=20.0,   # 按键时速奔跑判定下限（233036 实测奔跑中位 24.4~28.7 px/s）
+    run_retry_max_stale_sec=6.0,         # 补右键前走路证据最大新鲜度（秒；D006 0.0=不检查过期）
+    # ★ 2026-12-04 Step6 P0（104517.log 实证）：金盘 0 候选时视图判别丢失 + 墙钟速度被
+    #   OCR/决策耗时稀释成假低速，run_retry 反复补右键把奔跑反切回走路，叠加定位失败
+    #   形成 18 轮原地死循环。以下 5 键均为 D006 可回退开关，False/0 即恢复旧行为。
+    run_icon_guard_enabled=True,      # 关图读左下角跑步图标（暖黄=奔跑/灰蓝=走路）作权威门禁防反切（D006 False=仅速度判）
+    map_player_debridge_enabled=True, # MapReader 金盘 0 候选落带时 3x3 开运算剥离 1~2px 黄色门线桥接（D006 False=旧行为）
+    locate_fail_nudge_enabled=True,   # 连续定位退避后原地不动时关图小步脱盲，防 18 轮原地死循环（D006 False=旧行为）
+    locate_fail_nudge_after=2,        # 连续进入 FALLBACK_COOLDOWN 多少轮后发脱盲小步
+    locate_fail_nudge_sec=0.45,       # 脱盲小步按住单键时长（秒，轮换 w/d/s/a）
+    stamina_reader_enabled=True, # 读体力弧（满时隐藏 ⇒ present=False 视为满）
+    stamina_low_ratio=0.15,      # 弧像素 / full_px 低于它记「体力低」，仅告警不改动作
+    # ★ 2026-11-28 真机缺陷 1（logs/local_normal_route_20261128_002308.log L340/L503-517）：
+    #   Q 对准/扫视/门相位里画面本来就几乎不动（徽章高亮 4s 帧差 < th_frac），
+    #   Explore 的 4.0s 画面僵死看门狗会把正确的 Q/门动作打断成 L1/L2 转向。
+    #   True = 这些 P4 交互相位豁免旧画面僵死看门狗（只清窗口，不发动作）。
+    #   D006 回退：False = 旧行为（看门狗照常打断）。
+    stall_exempt_interactive=True,
+    # ★ 2026-11-28 真机缺陷 4：`_attach_entry_walker` 曾把室外 EntryNode 向量
+    #   (36.0,-9.0) 带进室内，与室内真实朝向差 >90°，进楼后 70s 连撞 3 次卡死。
+    #   严守红线 4（`INDOOR_ROUTE.calib_reuse_entry_vector=False`）：默认禁止继承。
+    #   D006 回退：True = 恢复继承（旧行为）。
+    reuse_entry_walker=False,
+    evac_via_astar=True,         # 达标后先 A* 到 exit
+    evac_on_timeout=True,        # 时间预算到期自动转撤离
+    # ★ 2026-12-02 184617（D006 可回退）：阈值撤离须先确认开满两只紫箱；剩余预算不足才放行。
+    #   evac_require_two_chests_enabled=False = 旧行为（阈值到即撤）。
+    evac_require_two_chests_enabled=True,
+    # ★ 2026-12-03 批次1A：阈值撤离须缪斯确认 + 环检确认紫箱（D006 回退：两项均置 False）。
+    evac_require_muse_enabled=True,
+    room_loop_evac_require_confirmed_chests=True,
+    evac_defer_min_remaining_budget_sec=90.0,
+    # ★ 2026-12-03 批次1A（D006 回退：raid_countdown_evac_enabled=False 整键闸关闭=旧预算判据）：
+    #   真实对局倒计时撤离闸（顶部「倒计时 mm:ss」→ 剩余秒，比本地预算计时权威）。
+    #   ≤3:30（210s）且背包达标立即撤离；≤2:45（165s）硬保底撤离。
+    raid_countdown_evac_enabled=True,
+    raid_countdown_poll_sec=15.0,
+    raid_countdown_threshold_evac_sec=210.0,
+    raid_countdown_hard_evac_sec=165.0,
+    # ★ 2026-12-04 174549 第2局漏紫箱（配额补猎 · D006 可回退）：锚点队列耗尽且紫箱配额
+    #   未满时，按紫箱巡检锚点补猎 ≤N 房 Q 扫（复用 map_chest_* 到点→Q 与配额确认），
+    #   不在检测器上猜「半遮图标」阈值。False = 逐字节回退旧 loot_done 直撤。
+    chest_quota_hunt_enabled=True,          # 锚点尽且紫箱配额未满 → 按巡检锚点补猎 Q 扫；False=逐字节回退旧 loot_done 直撤
+    chest_quota_hunt_min_remain_sec=240.0,  # 对局倒计时剩余低于此值不补猎（保撤离）
+    chest_quota_hunt_budget_sec=90.0,       # 单次补猎总预算（自启动起），到期清剩余补猎目标转撤离
+    chest_quota_hunt_max_rooms=4,           # 单次补猎最多房数
+    # ★ 2026-12-04 194501 复盘双修复＋同区提速闸（D006 可回退；三开关 False 逐字节旧行为）：
+    #   ① 紫箱交接同坐标去重：Q 交 Loot 后邻箱徽章与已确认箱同坐标（≤map_chest_dedup_px）
+    #      不记配额（防 Loot 链邻木箱 +2000 串记 3/2）；不影响 Loot 开箱本身。
+    #   ② 撤离期倒计时时间压：剩余 < evac_time_pressure_remain_sec 时卡死「未变窗」缩短、
+    #      重规划/开门尝试上限收紧，防 R3 雕像房区振荡吃光时间窗。
+    #   ③ 全局温和提速：非撤离期也把「未变窗 ≤3.0s / 重规划 ≤2 / 开门 ≤2」。
+    chest_handoff_dedup_enabled=True,      # 交接确认同坐标去重：与 _visited_chests 任一点距≤map_chest_dedup_px 不记配额（防 Loot 链邻木箱串记）；False=旧行为
+    evac_time_pressure_enabled=True,       # 撤离期倒计时剩余<evac_time_pressure_remain_sec 时卡死/开门升级提速；False=旧节奏
+    evac_time_pressure_remain_sec=240.0,   # 进入撤离时间压的剩余秒阈值
+    evac_pressure_stuck_sec=2.5,           # 时间压下「位置未变」判定窗（旧 4.5）
+    # 时间压下重规划上限（旧 3）；超限经 `_skip_target` → 撤离期 `_handle_evac_stuck`
+    #   （清动态阻塞圆 + 多向脱困/N 轮重标定），并非直接 STUCK_3D_ESCAPE。
+    evac_pressure_replan_max=1,
+    evac_pressure_door_max=1,              # 时间压下开门相位尝试上限（旧 door_max_count）
+    stuck_tuning_enabled=True,             # 全局温和提速：未变窗 min(stuck_replan_sec,3.0)、重规划上限 min(stuck_replan_max,2)、开门上限 min(door_max_count,2)；False=旧值
+    # ★ 2026-12-04 210844 单局提速批（D006 可回退；False 逐字节恢复旧行为）：
+    #   ① 室外返程 90s 全程走路态（vec_w=(-17,0)/0.6s≈28px/s）：EXIT_OUTDOOR_WALK 起点
+    #      重断言奔跑态（复用入局「补右键切奔跑」核心＝按右键一次＋日志；室外无左下角
+    #      跑步图标，跳过图标 ROI 判定，直接断言一次）。
+    #   ② 撤离乒乓 75s+：wp11/26 处 (182,356)↔(206,348) s/w 交替，dist 恒 225~235px，
+    #      位置看门狗「有位移」不触发、box_span(≤20px) 因跨度 24~30px 不触发。
+    #      净进展看门狗：窗内净接近 < 下限且累计相邻位移 > 40px → 视同卡死走重规划/升级链。
+    #   ③ stall 开门空转 ×2（各约 9s）：stall 只是「附近有门节点」纯假设，进门相位前要求
+    #      全览最近读数有路线前方「关门」图标（复用 map 分支同一 helper/读数源）。
+    outdoor_run_reassert_enabled=True,      # EXIT_OUTDOOR_WALK 起点重断言奔跑态（复用入局补右键 helper）；False=旧走路返程
+    stuck_net_progress_enabled=True,        # 净进展乒乓看门狗：窗口内净接近<阈值且累计位移>门槛 → 视同卡死走重规划/升级链；False=旧仅位置/box 判定
+    stuck_net_progress_sec=12.0,           # 净进展观察窗
+    stuck_net_progress_px=15.0,            # 窗内净接近下限（小于即判乒乓）
+    door_stall_require_icon_enabled=True,   # stall 分支进门相位前要求最近全览读数有路线前方关门图标（复用 map 分支图标判定）；False=旧纯假设
+    evac_open_gate=True,         # 撤离期允许开大门
+    # ---------- PC 出口门→室外返程→Submit 闭环（2026-11-29 Step5/P4） ----------
+    # 主人确认的真机流程：走到 exit 门处按 F 出楼 → 开图确认已到室外（无「导航至出口」按钮
+    # 且地图上有玩家圆形标记）→ 沿 y=508 直线走到最左侧准备房间（x 1270→660）→
+    # 玩家圆形标记消失（player=None）后关图 → 交 Submit（一键提交 + 按 L）。
+    # ⚠️ 准备房间打开地图时**同样是室外图**，唯一区别是「玩家圆形标记消失」；
+    #    所以必须用 player 标记做判据，绝不能只凭「无导航按钮」就盲走。
+    # D006 总回退：False = 完全恢复旧版 NAV_CLOSE → MapNav / Extract 交接。
+    pc_exit_return_enabled=True,
+    # ★ 2026-11-29 真机缺陷（201403.log 20:19:39）：PC 撤离在 wood_2 家具卡死第 2 轮交旧移动端
+    #   MapNav→Evacuate，结果跟雷达箭头(bearing=-129°)撞窗角空转 83s 且无视身后红怪。
+    #   PC 模式下撤离卡死改为有界多轮强脱困（清动态障碍 + 多向位移/关图转身重标定）继续 A* 走 exit，
+    #   绝不回退旧移动端雷达链。D006 回退：evac_pc_no_legacy_handoff=False 恢复旧版第 2 轮交 MapNav/Extract。
+    evac_pc_no_legacy_handoff=True,
+    evac_pc_stuck_max_rounds=6,
+    # ★ 2026-11-30 主人真机指正（144732.log + 手画路线图）：exit 段自研 A* 贪短路直撞
+    #   中央家具口袋（红线），正确走法是绕西侧走廊（橙线）。游戏「导航至出口」按钮
+    #   (1820,222) 室内即可点（run4#308 实测），点完地上出脚印 + 雷达箭头/眼睛指引，
+    #   游戏自算碰撞-free 路径。新增 EVAC_NATIVE 相位：撤离开图检出按钮→点击→关图→
+    #   跟雷达箭头/眼睛伺服走到门口→交既有 EXIT_DOOR 链；超时/信号丢失回退 A*（Fix A 保底）。
+    #   D006 回退：evac_native_nav_enabled=False 恢复纯 A* 走 exit（旧行为）。
+    # ★ 2026-12-02 220447 真机复盘：原生「导航至出口」把角色带进右侧死路卡死，
+    #   **默认关闭**改回纯 A* 走 exit；改回 True 即恢复原生导航（D006 可回退）。
+    evac_native_nav_enabled=False,
+    evac_native_turn_deg=28.0,      # 伺服每拍最大转角（度），cmd∈[-1,1]×该值
+    evac_native_step_sec=0.45,      # 伺服每拍 W 前移时长（秒）
+    evac_native_timeout_sec=30.0,   # 原生导航硬超时→回退 A*
+    evac_native_signal_grace_sec=3.0,  # 箭头/眼睛双丢失宽限（秒）→判到达或回退
+    evac_native_arrive_door_px=40.0,   # 距 exit 节点 ≤ 该值且信号丢失→判到门口交 EXIT_DOOR
+    # ★ 2026-12-03 批次1A（D006 回退：chest_native_nav_enabled=False = 旧 A* 追锚点）：
+    #   「点击宝箱原生导航」兜底：追 `map_chest_*` 卡死重规划达 N 次 → 点图导航走游戏自算路径。
+    chest_native_nav_enabled=True,
+    chest_native_trigger_replans=2,
+    chest_native_turn_deg=28.0,
+    chest_native_step_sec=0.45,
+    chest_native_timeout_sec=22.0,
+    chest_native_signal_grace_sec=2.0,
+    # ★ 2026-12-03 fix_210532（D006 回退：chest_native_footprint_enabled=False = 旧眼/箭头伺服）：
+    #   CHEST_NATIVE 进入后低头 +26° 俯视地板，检测游戏原生白色脚印串慢步跟随
+    #   （窄门洞不冲过头）；视野无脚印时原地水平扫链，扫满 360° 无链转信号丢失宽限。
+    chest_native_footprint_enabled=True,      # 启用低头俯视+地板脚印慢步视觉伺服（False=旧眼/箭头模式）
+    chest_native_pitch_down_deg=26.0,         # 进入 CHEST_NATIVE 低头俯角（度，退出所有路径强制抬头回正；0.0=不低头）
+    chest_native_footprint_step_sec=0.28,     # 跟脚印慢步单步 W 时长（秒，窄门洞不冲过头）
+    chest_native_footprint_turn_deg=22.0,     # 跟脚印水平纠偏最大单拍转角（度）
+    chest_native_footprint_scan_deg=40.0,     # 视野暂无脚印时低头原地水平寻链单拍转角（度）
+    chest_native_footprint_max_scans=9,       # 原地寻链最大拍数（9×40°=360° 扫完无链后转入信号丢失宽限）
+    # ★ 2026-11-30 lead（bug④ 自堵通道 · D006 可回退）：撤离段卡死重规划是否落临时家具阻塞圆。
+    #   现象：旧逻辑往「朝向 exit 前方」落圆，圆(247,482)堵死东侧唯一通道、圆(170,510)堵死
+    #   西侧窄条，进展闸又续保这些圆 → 脚本自己把橙线两条绕路全堵死 → 永久震荡。
+    #   exit 几何已知静态（死路口袋已由 deadend_block_rects 封），撤离段无需动态落圆；
+    #   卡死仍做后退+侧移脱困，只是不再落圆自堵。False=撤离段落圆禁用（新行为）；
+    #   True=恢复旧落圆（D006 回退）。非撤离段不受影响。
+    evac_stuck_inject_enabled=False,
+    exit_door_timeout_sec=25.0,   # 出口门相位硬超时（含小步逼近 + 8×45° 扫视）
+    exit_door_wait_sec=2.0,       # 按 F 后等门进度环出现/消失的最长时间
+    exit_door_max_retries=2,      # 超时后重开室内图重走 exit 的次数上限
+    # ★ 2026-11-29 真机缺陷 1（logs/local_normal_route_20261129_153647.log）：
+    #   `f1_walkable.png` 出口凹槽南墙在 y≈574~576，但 `f1_nodes.json` 的 exit 节点被
+    #   吸附在 (296,562)；旧逻辑朝节点逼近，人已在 y=568 时 dy<0 反而往北走回 y=547。
+    #   改为朝南墙固定点做「硬保证 dy≥12px 严格向南」的贴门小步序列（±10px 贴墙微调）。
+    # ★ 2026-12-04 fix_140751（真机 logs/local_normal_route_20261204_140751.log）：
+    #   旧 (292,575) 偏东 7px，角色被 exit_arrive_px=20 带到右侧墙角 x=297..306 提前判到达，
+    #   贴南墙顶住门柱/侧墙重试 5 轮耗时 1m50s；真正棕色大门中心在 f1_nodes.json
+    #   raw_canvas_xy=(285.0,561.5)，角色站 (289,571) 正对棕门 1 秒即出 F 提示。
+    #   D006 回退：(292.0, 575.0) 即旧贴门点。
+    exit_door_wall_xy=(285.0, 574.0),  # 室内红 0 南墙撤离大门贴门目标点（画布坐标）
+    exit_door_approach_steps=8,   # 南向贴门逼近最大小步数
+    exit_door_approach_sec=0.35,  # 每小步按键时长（秒）
+    # ★ 2026-12-04 fix_140751（D006 可回退 · 出口门中心对齐）：
+    #   ① `f1_walkable.png` 把红0 出口深色图标 (275..291, 553..573) 误判不可走 `#`，
+    #      exit 节点被挤到偏东 (296,562)，A* 终点/到达半径都落在门柱右侧墙角。
+    #   本段清带仅在生产 `GlobalRouteController.graph` 内存掩码恢复红0 出口红毯
+    #   （不改 maps/emo_novice/* 资产）；`()` = 回退旧掩码（D006）。
+    exit_door_clear_rects=((274, 552, 293, 573),),
+    exit_door_center_align_enabled=True,   # False = 逐字节回退旧 exit 节点与 exit_arrive_px=20
+    exit_door_center_xy=(285.0, 560.0),    # 正对棕色大门红毯正中目标点（画布坐标）
+    exit_door_center_arrive_px=10.0,       # 收紧到达半径防门两侧墙角提前判到达；0.0 退回 exit_arrive_px
+    # ★ 真机 25s 超时内只走了几步：旧 `_exit_prompts` 每拍无条件访问 p.submit/p.settle
+    #   （惰性全屏 OCR，CPU 上共 ~2.3s/拍）。未按 F 前每拍只读毫秒级 p.door。
+    #   D006 回退：False = 恢复每拍完整 `_exit_prompts` 全屏 OCR（旧行为）。
+    exit_door_fast_door_read=True,
+    exit_door_ocr_interval_sec=6.0,  # 快读模式下每隔该秒数复查一次 submit/settle 兜底
+                                     # （按 F 后每拍照常查）
+    # ★ 2026-12-04 Step6 提速③（logs/.../233036.log 量化：8×45° 扫视耗尽后旧逻辑仍
+    #   干等到 exit_door_timeout_sec=25s 才重试，单次白等 10~16s；按 F 等进度环期间
+    #   每拍全量 _exit_prompts 又拖慢节流）。
+    #   D006 回退：retry_after_sweep_enabled=False / fast_ring_poll_enabled=False 即旧行为。
+    exit_door_retry_after_sweep_enabled=True,  # 逼近+8次扫视耗尽后短宽限即重试，不干等 25s
+    exit_door_post_sweep_grace_sec=0.5,        # 第8次扫视完毕后复读末帧的最短宽限（秒）
+    exit_door_fast_ring_poll_enabled=True,     # 按F等进度环期间仍按 ocr_interval 节流只快读 p.door
+    exit_outdoor_waypoints_base=((1270, 508), (1130, 508), (1050, 508),
+                                 (940, 508), (740, 508), (660, 508)),
+    exit_outdoor_arrive_px=28.0,  # 室外返程单点到达半径（base 画布 px）
+    exit_outdoor_max_steps=80,    # 室外返程硬步数上限
+    exit_outdoor_max_sec=90.0,    # 室外返程硬超时（秒）
+    exit_outdoor_room_x_max=900.0,  # base x ≤ 该值 = 已进入左侧准备房间接近区
+    exit_outdoor_gone_confirm=2,  # 玩家圆形标记连续消失多少帧才确认已进房间
+    exit_submit_wait_sec=12.0,    # 关图后等 Submit 按钮出现的最长时间
+    # ★ 2026-12-04 Step6 提速③（logs/.../233036.log 量化：室外左长廊旧逻辑恒用 0.6s
+    #   碎步，每 0.6s 一次全图决策，~1000px 直道白耗 15s+）。
+    #   室外开阔直道用 1.2s 巡航，近门区/大幅 y 纠偏仍回 0.6s 精细步长。
+    #   D006 回退：exit_outdoor_step_sec=0.6 即恢复旧碎步。
+    exit_outdoor_step_sec=1.2,        # 室外开阔直道巡航步长（秒；D006 0.6=旧碎步）
+    exit_outdoor_near_step_sec=0.6,   # 室外左侧近门区/大幅y纠偏时的精细步长（秒）
+    # ★ 2026-12-04 fix_140751（D006 可回退）：本局 x=686 刚过传送门边沿即 blobs=0
+    #   「已进准备房间」关图，角色离「封缄柜/修缮箱」浮标触发半径还差 ~1 步。
+    #   EXIT_OUTDOOR_WALK 确认进准备房间关图后，顺门内朝向补走 w 该时长，进入浮标
+    #   触发区并远离身后蓝门（防 L3 +180°+长距前进把人反推出室外草丛）。
+    #   `0.0` = 关闭（旧行为）。
+    exit_outdoor_enter_extra_sec=0.45,
+    # ★ 2026-11-29 真机缺陷 A（logs/local_normal_route_20261129_162443.log 16:30:41）：
+    #   刚出楼第一拍室外图读到 found=True/panel=False/player=None，旧逻辑直接判
+    #   “已在准备房间”跳过室外返程。先扩宽 ROI 覆盖右墙大门（x≈1538 超 MAP_PANEL 右界 1520）
+    #   补扫玩家标记，再点一次右下「我的位置」复读。
+    #   D006 回退：exit_outdoor_wide_roi_enabled=False 走原 _read_map_frame；
+    #              exit_outdoor_myloc_retry=False 不点「我的位置」。
+    exit_outdoor_wide_roi_enabled=True,
+    exit_outdoor_map_roi=(470, 60, 1660, 900),
+    exit_outdoor_sat_min=95,
+    exit_outdoor_val_min=130,
+    exit_outdoor_myloc_retry=True,
+    # ---------- 准备房间识别（开图无玩家圆点）与「封缄柜」交互（D006 可回退） ----------
+    exit_prep_safebox_enabled=True,
+    exit_safebox_sweep_max=8,
+    exit_safebox_align_px=120.0,
+    exit_safebox_approach_steps=8,
+    exit_safebox_f_retries=2,
+    # ★ 2026-12-04 fix_140751（D006 可回退）：本局 `_step_prep_safebox` 原地转 8×45°
+    #   不移步即永久放弃，第 1 轮复核又未复位 `_prep_safebox_done` 白等 12s。
+    #   48s 给「扫视 → 右前移步重试 → 再扫视」留足余量；`35.0` = 旧超时。
+    exit_safebox_timeout_sec=48.0,
+    # 8 拍扫视未见「封缄柜」时的最大重试轮数；`0` = 回退单轮（旧行为）。
+    exit_safebox_retry_max=2,
+    # 重试前朝右前封缄柜方向 `w+d` / 室内正前 `w` 移步时长（绝不按 `s` 退向蓝门）。
+    exit_safebox_retry_nudge_sec=0.55,
+    # 第 1 次重试若 `motion` 支持 `pitch_deg` 则轻抬镜头防低头截断浮标；`0.0` = 关闭。
+    exit_safebox_retry_pitch_deg=-10.0,
+    # ---------- 开图大地图红色异象监测（D006 可回退） ----------
+    map_threat_enabled=True,
+    map_threat_roi=(600, 120, 1520, 900),
+    map_threat_dist_px=95.0,
+    map_threat_false_cd_sec=8.0,  # 关图后小雷达无威胁（隔墙红标）时抑制复触（秒；0=关闭）
+    # ★ 2026-12-01 lead（210342 问题③ · D006）：大地图红标假阳闸。align:map_not_open 的
+    #   3D 帧/读不到玩家时旧逻辑把最大红 blob 当 best_dist=0.0 → 无怪却反复强出刀。
+    #   require_map_open=须真实地图闸开；require_player=须 found+fullview+player.center；
+    #   min_dist_px=过滤距玩家≤该值的红 UI/自身红标。关闭（False/False/0.0）逐项回退。
+    map_threat_require_map_open=True,
+    map_threat_require_player=True,
+    map_threat_min_dist_px=4.0,
+    # ---------- 绿7 栏杆静态不可走带（2026-11-30 agent-6 改动A · D006 可回退） ----------
+    # 现象：A* 反复把路点落在 y≈357/358，玩家在 x≈150–188 直顶物理栏杆过不去；
+    #   f1_walkable.png 把该带判可走（「场景栏杆地图不画」），掩码未表达栏杆/楼层高差。
+    # 语义：在 MapGraph.distanceTransform 之前把矩形内像素置 0（净空同步生效）。
+    #   元素=(x1,y1,x2,y2) 画布像素闭区间；() 或键缺失=不叠加任何带（旧行为一字节不变）。
+    # 初值标定：用户原意「封 y359–362 横带、留 x122–141 台阶缺口」经离线 plan() 实测，
+    #   缺口处净空 1–2px < min_clearance_px(3.0) 不可穿越，整段封死会逼出 1465px 绕路；
+    #   故按任务兜底收敛为「只封玩家实际卡死的一小段」(150,359,210,362)（覆盖 x150–188），
+    #   plan() 绿7侧→exit 仍可行（len≈297px、0 穿墙）。真机一局后只需调本键、不改码。
+    # ★ 2026-12-03（201113 红7/绿7/红8 真墙校正 · D006 回退 `()`）：按 f1_master.png
+    #   逐像素对齐的真实墙体 5 条；保留绿7 北真门洞 x=193..203 与南真门洞 x=163..173，
+    #   彻底封死红7/绿7 与红8 之间的实心竖墙（f1_walkable 漏判、零门洞）。
+    rail_block_rects=(
+        (150, 359, 192, 364),  # 绿7 北墙西段（红7/绿7 隔墙；留出唯一真门洞 x=193..203）
+        (204, 353, 214, 364),  # 绿7 北墙东段 + 拐角花瓶柱
+        (210, 332, 214, 433),  # 红7/绿7 与红8 之间实心竖墙（零门洞；留 y=434..444 真门洞保 17 节点可达）
+        (150, 480, 162, 484),  # 绿7 南墙西段（留出真出口门洞 x=163..173）
+        (174, 480, 214, 484),  # 绿7 南墙东段
+    ),
+    # ★ 2026-11-30 lead（bug④ 路线对不上 · D006 可回退）：中央「死路」口袋静态不可走带。
+    #   现象：f1_walkable.png 把出口北侧中央口袋（x≈184–244, y≈430–480）判可走，但其南缘
+    #   接 y484–514 墙带（x184–240 墙）=死路；A* 贪短路插进口袋（用户图中红线），到南缘
+    #   (237,469) 撞墙卡死。用户权威橙线=绕西侧窄走廊（x156–180）南下过墙带再东折到 exit。
+    #   这里把死路口袋在内存掩码置 0（不改资产），逼 A* 从任意起点走西侧橙线。
+    #   离线 plan() 实测：green4_north→exit 由 east(x258) 改 west(x173)、0 穿墙、len≈853px。
+    #   元素=(x1,y1,x2,y2) 画布闭区间；() 或键缺失=不叠加（旧行为，D006 回退）。
+    # ★ 2026-12-01 lead（115857 紫箱死路 · D006）：绿3 中央房顶左侧深橙斜纹梯形死路
+    #   （楼梯/虚空过渡，f1_walkable.png 误判可走）。玩家 (383,276) 往 green3_chest_nw
+    #   东北向擦过斜纹右下角 (395,272) 物理卡死、退避注入圆被窄道保护弹出循环。封带
+    #   (328,242,400,276) 后离线 plan() 实测路径南折 y286 绕过、0 穿墙、仍可达紫箱。
+    # ★ 2026-12-01 lead（143153 高烛台 · D006，202410 真机回退）：入口右侧深灰竖矩形
+    #   障碍曾被离线 (300,545)→exit 验证为左折绕行；但 202410 真机开局
+    #   (284,503)/(299.7,491) 被宽封带逼成全图左外绕、路线跑反，因此默认不再封该区域，
+    #   只保留入口受阻偏右时的局部 a+w 退避。
+    # ★ 2026-12-02 lead（180138 左下棕房家具绕行 · D006 可回退）：180138 实测竖棕房 x=153..212、
+    #   东墙白线 x=210..213 紧接东死路口袋 x=214..244。旧 (184,430,244,480) 西伸 30px 堵死房内
+    #   东走廊 x=188..209；改为 (210,430,244,484)：x1 贴东墙并封住 y=481..482 漏口，走廊归还。
+    #   西半物理家具 x=158..187/y=449..452（180138 卡 227 tick；202410 须东移 x=189..194 才过）
+    #   由 (153,446,187,456) 封住，A* 干净绕行 x≈194..202，经西南门洞 x≈170/y=482 出。
+    #   D006 回退：恢复 ((184,430,244,480),(328,242,400,276))，或整键置 ()。
+    # ★ 2026-12-03（201113 红8 死路口袋下移 15px · D006）：首条改 (210,445,244,484)，
+    #   只封红8 真死路口袋，留出绿7↔红8 唯一真门洞 y=434..444 保 door_mid_w 17 节点双向可达。
+    deadend_block_rects=((210, 445, 244, 484), (153, 446, 187, 456), (328, 242, 400, 276)),
+    # ★ 2026-12-03 批次1A（D006 回退：整键置 ()）：隐藏房墙体不可走带，
+    #   由 MapGraph.load() 与 rail_block_rects/deadend_block_rects 同掩码叠加。
+    hidden_room_wall_rects=(
+        (336, 28, 338, 66),
+        (304, 62, 338, 66),
+        (359, 28, 361, 66),
+        (359, 62, 393, 66),
+        # ★ 2026-12-03 fix_210532：按 210532 真机实测重配绿3.5 南侧玻璃墙与东南实心门柱
+        #   （前 4 条绿4 倒 U 墙完全不动）：(484,124) 仍在玻璃窗外，真门洞放开 y=95..110。
+        (455, 120, 516, 123),   # 绿3.5 南侧玻璃墙（210532 实测 (484,124) 仍在玻璃窗外）
+        (512, 111, 516, 123),   # 绿3.5 东南侧实心门柱（放开偏北真门洞 y=95..110，对齐原生箭头 (513.6,105.5)）
+    ),
+    # ★ 2026-12-01 lead（143153 高烛台 · D006 作用域纠偏）：封带不并入全局
+    #   deadend_block_rects：默认 MapGraph.load() 被离线仿真/性能/PC 导航验证套件
+    #   共用，挂进去会改变旧 47 条钉子的几何基线（全量 selftest 3 失败）。改由
+    #   GlobalRouteController.graph 显式合并 high_candelabra_block_rects，只作用生产。
+    # ★ 2026-12-01 202410 真机回退：生产开局同样被宽封带逼成左外绕，默认空元组；
+    #   显式填回 ((318,488,348,560),) 可恢复旧实验封带（D006 可回退）。
+    high_candelabra_block_rects=(),
+    # ---------- PC 紫箱模板 + 雕像精靠与环检 + 门/巡检细节（2026-11-30 D006 可回退） ----------
+    map_bigchest_pc_enabled=True, # fullview 加扫 PC `[|O|]` 大箱模板（False=仅旧模板）
+    map_bigchest_pc_lit_enabled=True, # fullview 并行加扫亮区高对比 [|O|] 模板，救完全点亮房漏检（False=仅暗雾边单模板）
+    map_bigchest_pc_lit_threshold=0.56, # 亮区模板阈值（5 局实测半蒙雾真箱 0.603、背景最高假阳 0.491；0.72=回退严阈值）
+    statue_arrive_px=8.0,         # statue 雕像精靠到达半径（2026-11-30 agent-6 改动C：16→8；改回 16.0 即回退；0=沿用 goal_arrive_px）
+    statue_pc_ring_enabled=True,  # PC 雕像启用 [F] 浮标上方金色进度环判据（False=仅旧门环）
+    statue_sweep_enabled=True,    # 雕像未见浮标时先按 45° 扫寻（False=直接盲按 F）
+    # 改动C：statue 精靠点从节点中心 N=(349.5,80.2) 平移到权威正确停位 R=(347.5,76.9)。
+    #   offset=(-2.0,-3.3) 即 R-N；False=完全沿用节点中心（旧行为，D006 回退）。
+    statue_approach_offset=(-2.0, -3.3),
+    statue_approach_offset_enabled=True,
+    # 改动C：按 F 诊断（纯观测，不新增任何 act/key_tap/turn_deg）。True=打 [F] 打分日志
+    #   + 按 F 前后各抓一帧 + wait_ring 金环最大占比汇总；False=零新增日志/抓帧/读取，
+    #   逐字节等同现状（D006 回退键）。
+    statue_f_diag_enabled=True,
+    # ★ 2026-12-02 184617：雕像 [F] 浮标 ROI 左移到左中区域（实拍 185149 浮标 @(214,381)）。
+    #   D006 回退：statue_badge_roi=(0.22, 0.22, 0.78, 0.75)；
+    #   statue_bag_delta_confirm_enabled=False = 仅看外圈（旧行为）。
+    statue_badge_roi=(0.08, 0.18, 0.80, 0.76),
+    statue_bag_delta_confirm_enabled=True,
+    statue_bag_delta_min=5000,
+    door_blind_skip_sec=20.0,     # 无门提示盲按 F 后的跳过冷却（0=沿用 door_retry_after_press_sec）
+    purple_patrol_arrive_px=22.0, # 紫箱巡检普通航点到点半径（0=沿用 goal_arrive_room_px）
+    # ---------- 实时诊断抓帧（桌面真机跑时供 Agent 侧 read_file 看画面） ----------
+    # 默认关（D006）；由 work/local_normal_route.py 显式打开并按时间戳建目录。
+    live_snap_enabled=False,
+    live_snap_dir="",
+    live_snap_interval_sec=10.0,
+    live_snap_max_files=120,
+)
+
+# ---------- 干净主图 / 路线证据重建（离线，D006 可回退） ----------
+MASTER_MAP = dict(
+    include_right_half=True,       # False = 旧残缺 153 点左半路线
+    snap_to_walkable=True,         # False = 不做净空吸附（仅对照，不能过节点验收）
+    min_clearance_px=6.0,
+    route_step_px=30.0,
+)
+
+# ---------- 室内路线导航（2026-10-02 新增，主人画的路线上线）----------
+# ★ 需求源头（主人真机原话）：「现在卡在大厅一直在这绕路，**完全没有一点路线规划**」
+#   +「我之前给过你我亲手画的路线图，**照那个走**，要既能识别地图又能识别建筑死胡同」
+#
+# 实现：`core/indoor_route.py` 把三个现成资产拼起来 ——
+#   · 路线 = `logs/route_guide/v2_waypoints.json`（主人手绘 153 点闭环）
+#   · 可走面 = `core/indoormap.py`（死胡同/墙/栅栏识别，路点非法就吸附或跳过）
+#   · 闭环走位 = `core/node_nav.MapWalker`（开图读玩家纠偏，已真机跑通）
+#
+# 灰度纪律（D006）：
+#   · `enabled=False` ⇒ `IndoorRoute.tick` 立刻返回 False，落到原来的 NavBrain/盲扫
+#     （**行为一字不变**，这是回退口子）。
+#   · `loop=True`（默认）⇒ 绕完一圈从头再来（主人："先跑通绕整圈"）。
+#   · `arrive_px=55` 比 NODE_NAV 的 40 宽松：153 点不需每个都精确压中。
+INDOOR_ROUTE = dict(    # ⚠️⚠️ **2026-10-02 04:0x 降级为默认关** —— 原因见 HANDOFF「A6 / 室内路线」：
+    #   逻辑层已验证正确（离线验算 `plan_keys` 给的键方向对：目标在左下 → `['s','d']`），
+    #   但**执行层方向反了**：真机实测角色朝**远离目标**的方向走
+    #   （玩家 x `1098→1177→1248`，而目标 x=1028）⇒ 余距**越来越大**、
+    #   每点判卡死跳过（40 次/局）、走不完一圈。
+    #   怀疑：`EntryNode` 的标定向量是**室外地图**坐标系，室内复用同一向量但
+    #   视图朝向/坐标系不同 ⇒ **需主人配合做"室内按 W 看玩家往哪走"的定标**。
+    #   ✅ **改回 True 即可重新启用**（判据/前瞻/卡死/死胡同都已就位，只差方向定标）。
+    # ⚠️ **默认关**：方向问题未定标（见 HANDOFF「A6」/ 本班总结）。
+    #   改回 True 即启用（判据/前瞻/卡死/死胡同/**室内标定**都已就位）。
+    #   ★ 2026-10-02 D 班**临时开**（真机验证"自动切全览"，HANDOFF D 班⑥）：
+    #     验证完按 D006 处置（确认保留或改回 False）。
+    enabled=True,
+    loop=True,
+    arrive_px=55.0,
+    max_miss=4,
+    open_wait=0.55,
+    # ★★ 2026-10-02（真机实锤：走完整圈但 `Loot` **0 次**、背包 0）：
+    #   每 N 个路点**关图一拍看一眼世界** —— 地图是不透明覆盖层，开着图时
+    #   `ctx.badge()`（世界锚定 F 徽章）检测不到 ⇒ `should_engage → Loot` 永不成立。
+    #   代价：每 6 点多一次开关图（~1s）。`0` = 从不关图（旧行为，D006 回退）。
+    # ★ 前瞻点数（pure pursuit）：目标 = 前方第 lookahead 个路点。
+    #   离线推演（tools/simulate_indoor_route.py）：点距中位 21px、
+    #   每步脉冲 ~39px ⇒ **一步跨过 2.2 个点** ⇒ lookahead 必须 >2.2，取 4。
+    #   1 = 退化成逐个点（旧行为，D006 可回退）。
+    # ⚠️ 离线推演（标定向量下）显示 lookahead=1 反而反转最少（34 次 vs 298）
+    #   —— 密集点距下逐个点已是合理设计；先回 1，等真机诊断再定。
+    lookahead=1,
+    # ★★ 2026-10-02（方向反了的正解）：**进室内后重新标定一次方向**
+    #   （EntryNode 的标定在室外做，室内地图坐标系可能不同）。
+    #   全自动三拍（读P0→按W→读P1→按D→读P2），失败则沿用旧向量。
+    #   False = 跳过标定（旧行为，D006）。
+    calib=True,
+    calib_min_px=6.0,
+    calib_angle_tol_deg=25.0,
+    # ★★★★ 2026-10-03 凌晨（Q 班·**执行层真因**）：室内标定的**向量幅值下限**。
+    #   真机实锤（`logs/_p1b.stdout.log` 01:26:33~35）：室内标定跑在 **view=myloc**
+    #   （相机跟随）里 —— 玩家标记钉死在屏幕中心（D 班 205 帧实锤），角色在走标记也不动
+    #   ⇒ 标定量到的"位移"是**重绘抖动**：W=(6,-8)（幅值 **10**），
+    #     而健康值 ≈**39**（同局 EntryNode 室外标定 (39,-8)；历史 (38,-4)/(36,8)）。
+    #   垃圾向量进 planner ⇒ 选键全错 ⇒ 角色朝**反方向**走
+    #   （点 17：目标在左上 (885,497)、角色向 +x 走 53px，余距 255→291 越走越远；
+    #     点 15/18/19 干脆零位移）⇒ 路线卡死在 29/153。
+    #   修法（两道防线，都在 `core/indoor_route.py::_calib_tick`）：
+    #     ① **先切视图再标定**：读图发现 view ≠ expect_view ⇒ 先点「全览」再标
+    #        （myloc 下标定无意义）；切换预算用尽 ⇒ 放弃标定沿用 EntryNode 向量；
+    #     ② **幅值下限**（本键）：两键任一幅值 < 15px ⇒ 判污染，有界重标一次，
+    #        再失败就放弃 —— `resolve_vectors` 自带的 min_px=6 挡不住"抖动 10"，
+    #        且它"只有 D 够长 ⇒ 用 left_of(D) 造 W"的兜底会把半个垃圾也当真。
+    #   取 15：健康值 (~38) 的 40%、抖动值 (10) 的 1.5 倍，两侧都留余量。
+    # ★★★★★ 2026-10-04（本班**死结真因**）：**标定探针按住时长** ★★★★★
+    #   室内标定 **141 次全部失败（0 成功）**，而室外 EntryNode 标定健康（中位 37px）。
+    #   离线审计（`logs/*.log` 141 个）实测位移分布：
+    #     室外（`walker.pulse(..., calib_probe_sec=0.60)` **阻塞按住 0.6s**）：
+    #       W 中位 **37px**，98% 达 15px 门槛  ✅
+    #     室内（`_calib_tick` 只 `motion.move()` 后**立刻 return**）：
+    #       W 中位 **0px**，**100% 低于 15px**，成功 **0/141**  ❌
+    #   ⇒ 真因：`_calib_tick` 的按 W 时长 = **一个主循环 tick**（`LOOP_TICK=0.04`
+    #     + 一帧处理 ≈ 0.05~0.1s），只有室外探针的 **1/6~1/12** ⇒ 位移 0~2px
+    #     ⇒ **永远过不了 `calib_min_vec_px=15`** ⇒ 5 次全废 ⇒ 室内路线走不起来。
+    #   ⚠️ 这是「**配置加了但没读**」坑的**第 4 例**：本键在 `ENTRY_NODE` 段早有，
+    #     但 `INDOOR_ROUTE` 段**没有**、`IndoorRoute.__init__` 也**没读** ⇒ 静默失效。
+    #   ⚠️ 日志里「疑似玩家标记未跟手（视图/重绘滞后）」是**误诊** —— 真因是探针太短。
+    #   ⇒ 前两班在**幅值**上打转（`min/max(W,D)` 改来改去）注定无解：
+    #      位移 0px 不是"阈值定错"，是"压根没按够时间"。**量纲错了，阈值怎么调都错。**
+    # ★★★★★ 2026-10-04 晚班·续（真机四方向 + 时长-位移曲线实锤）：**室内比室外慢 6 倍** ★★★★★
+    #   探针时长接对线后，真机仍量不到位移 ⇒ 再查发现 `0.60` 是按**室外**速度定的
+    #   （室外 38px/0.6s = 63px/s）⇒ 室内照抄必然不够。真机实测（同位置按 W，fullview）：
+    #     · 四方向诊断：W/A/S/D 各按 0.6s **都能走、方向正交**，但**等距 8px**
+    #       ⇒ **不是撞墙**（撞墙会有方向走不动）；
+    #     · 时长-位移曲线：0.30s→6px ｜ 0.60s→7px ｜ **1.20s→16px** ｜ **2.40s→25px**
+    #       ⇒ 室内速度 ≈ **10.4 px/s**（室外 63px/s 的 **1/6**），且**不是量化饱和**
+    #         （位移能涨到 25px）⇒ **加长探针即解**，不必改判据。
+    #   取 2.0s：线性外推 ≈ **22px**，稳过 `calib_min_vec_px=15`。1.2s 的 16px 太临界
+    #   （数据点 0.30→0.60s 只涨 1px，说明有抖动/量化，得留余量）。
+    #   ⚠️ `ENTRY_NODE.calib_probe_sec` **保持 0.60**（室外快、0.6s 已量 38px）——
+    #      这正是 config **分段独立**的价值：室内外速度差 6 倍，**不许共用一个值**。
+    # ★ 真机复验再校（2026-10-04 20:2x）：2.0s 实测位移 **14~16px**，卡在 15px 门槛边缘
+    #   ⇒ 重试 4 次才成功 1 次（`W=14px D=14px` 连续三次不达标，第 5 次 16.2px 才过），
+    #   且 D 夹角 154° 被判污染、只能靠正交推导 ⇒ **向量质量不高**。
+    #   ⇒ 再加长到 **3.0s**（实测速度 7px/s ⇒ 预期 ≈21px，一次过 + 向量更准）。
+    #   ⚠️ **不动 `calib_min_vec_px`（门槛）** —— 量纲问题就修量纲，别重蹈前两班
+    #      在幅值阈值上打转的覆辙。
+    calib_probe_sec=3.00,     # ★ 室内探针按住时长（秒）；室内慢 6 倍 ⇒ 比室外(0.60)长
+    calib_min_vec_px=15.0,
+    # ★★★ 2026-10-03（依 `_p14` 真机数据，主人"专心破死结"）：**污染判据改成"两键都太小"** ★★★
+    #   实测：脱困候选 s→a→d→s，其中**按 d 之后** W=11px（**真位移**）、D=3px。
+    #   旧判据 `min(W,D) < 15` 把它**整批判污染** ⇒ 丢掉可用的单边向量，
+    #   之后按 s 又退回 W=1px ⇒ 5 次全废、IndoorRoute 走不起来（死结没解开）。
+    #   `resolve_vectors` **本来就有**「只测到 W ⇒ D=right_of(W)」的正交兜底（③④），
+    #   只是 `min_px` 传 15 把 8~15 这段可用区间挡掉了。
+    #   ⚠️⚠️ **默认值保持 15（=旧行为），别调低**（2026-10-03 实测教训）：
+    #      原依据写着「抖动值 ≈10px」，而 `_p14` 的**真位移只有 11px**（按 d 脱困后）
+    #      ⇒ **抖动 10 与真位移 11 几乎重叠，单靠幅值分不开**。我一度想设成 8，
+    #      钉子当场红 5 条（幅值 10 的抖动被当真向量）⇒ 已改回。
+    #      要破"标定过不了"的死结，别在幅值上做文章，去用**重复性/脱困键序**。
+    calib_min_accept_px=15.0,
+    # ★★★ 2026-10-03（主人拍板"要修，按你的建议来"）：**绝不沿用室外向量** ★★★
+    #   真因（`logs/_p9.stdout.log` 17:31:4x）：进楼后室内标定失败 ⇒ 旧行为**沿用
+    #   EntryNode 的室外向量** ⇒ `vec_d=(-10,+36)` 说按 d 走**下偏左**、实测位移却是
+    #   **(+22,+16) 右下** ⇒ 走反 ⇒ 点 1~14 全部"卡住→跳过"。
+    #   `core/node_nav.py:170` 早记着「W = 相机前方，不是地图固定轴」—— 进楼后相机
+    #   朝向已变，室外向量**结构性**不适用，不是偶发误差。
+    #   修法（两层）：
+    #     ① **给足重试 + 等待**（主要收益）：`calib_retry_max` 次、每次间隔
+    #        `calib_retry_wait_sec`，给地图重绘/玩家标记跟手留时间
+    #        （`_p9` 就是 4 秒内连试 2 次都撞在重绘滞后上，2 次就放弃太急）；
+    #        2026-10-03 `_p12` 又把默认调到 **5**：脱困候选 s/a/d 三个，3 次重试
+    #        **轮不到 d**，而实测 W 随脱困 0→1→11px 在涨 ⇒ 多给几轮很可能就过阈值。
+    #     ② **用尽后不沿用**（兜底）：`calib_reuse_entry_vector=False` ⇒ 判"方向不明"，
+    #        **停住不乱走**、交还上层重新定位（乱走比不走更糟）。
+    #   ⚠️ **可回退**（D006）：`calib_reuse_entry_vector=True` ⇒ 逐字节旧行为
+    #      （失败就沿用 EntryNode 向量）。
+    calib_retry_max=5,
+    calib_retry_wait_sec=1.5,
+    calib_reuse_entry_vector=False,
+    # ★★★ 2026-10-03（主人"做脱困试步"）：**标定前先脱困** ★★★
+    #   真因（`logs/_p11.stdout.log` 19:20:1x）：进楼后三次标定 **W=0px**、D=2~9px
+    #   ⇒ 按键生效但 **W 方向前方被挡**（现场帧 `_p11_frames/frame_00052.png`：
+    #   角色在走廊、**前方一片黑暗**）。⇒ 死结「标定需要位移 → 位移需要脱困
+    #   → 脱困需要方向 → 方向需要标定」。
+    #   修法：重试**不是干等**，先按 S/A/D 挪开（脱困试步）再标；标定一旦成功就
+    #   证明脱困了；全试过仍不行才走"不沿用+停住"的兜底。
+    #   ⚠️ **可回退**（D006）：`calib_unstick_enabled=False` ⇒ 回到"干等 1.5s"旧行为。
+    calib_unstick_enabled=True,
+    #   ★ 键序：**侧移优先**（2026-10-03 `_p14` 实测）—— 贴墙时**侧移最能滑开**：
+    #     按 `d`（侧移）之后 W=11px（最好）｜按 `s`（后退）之后 W=1px（最差）。
+    #     旧序 (s,a,d) 把最有效的 d 排在第 3，轮到它之前就耗尽了重试次数。
+    calib_unstick_keys=("d", "a", "s"),
+    #   保持时长：脱困要**真的挪开**，只发一拍常常不够
+    #   （`logs/_p12` 实测：W 从 0 只涨到 11px，仍低于 15px 阈值）。
+    calib_unstick_hold_sec=0.35,
+    # ★★★★★ 2026-10-04 晚班·续：**按自由行程定走位时长**（脱困只走 15% 的修法）★★★★★
+    #   真机实锤（`logs/_q5` / `_x1`）：`free_rays` 量到**自由行程 140px**，但脱困只按
+    #   固定 0.35s ⇒ 实走 21.6px（**15%**）⇒ 挪不出死角 ⇒ 点 84~92「坐标冻结」
+    #   （`走位=动` 但玩家坐标 (1044,708) 不动 = **局部撞墙**）。
+    #   ⇒ `find_open_direction` 现在**把 `dist` 带回**，走位时长 = `dist / 速度`（封顶）。
+    #   ⚠️ `calib_unstick_speed_px_s` 是 **dist→时长**的换算速度（**不是**标定探针速度）：
+    #      取行走速度的保守估计 60px/s（室外实测 63px/s）。140px ⇒ 2.33s，被上限截到 2.0s。
+    #   ⚠️ **可回退**（D006）：`calib_unstick_dist_sec=False` ⇒ 用固定 `calib_unstick_hold_sec`
+    #      （0.35s 旧行为，只走 15%）。
+    calib_unstick_dist_sec=True,       # ★ 按自由行程 dist 定走位时长（False=固定 hold_sec 旧行为）
+    calib_unstick_speed_px_s=60.0,     # ★ dist→时长 的换算速度（px/s，行走速度保守估计）
+    calib_unstick_hold_cap_sec=2.0,    # ★ 走位时长**上限**（秒）—— 别为一条窄道走十几秒
+    #   ★★★ 脱困**要含转身**（2026-10-03 依 `_p15` 真机帧 `frame_00018`）★★★
+    #   画面实锤：角色**正面贴着一面墙**（面前全是护墙板、看不到房间）⇒ 按 W 直接撞墙、
+    #   位移 0（`W=0px` 的真根源）。旧脱困**只平移（WASD）** —— 贴着墙平移当然脱不开。
+    #   ⇒ 先**转身面向开阔**再挪。交替左右转（免得转进另一个死角）。
+    #   ⚠️ **可回退**：设 0 ⇒ 不转身（回到只平移的旧行为）。
+    calib_unstick_turn_deg=180.0,
+    #   ★★★★ 主脱困 = **边走边跳（w + space）**（2026-10-03 主人拍板）★★★★
+    #   主人原话：「你可以加跳跃，边走边跳（w+space）这样脱困概率大很多」。
+    #   为什么比平移强：**跳跃能越过低矮障碍/台阶/门槛** —— 贴墙时平移被挡死，
+    #   跳一下往往就过去了（正是"卡在刚进室内的那个房间"的形态）。
+    #   ⚠️ **可回退**：`calib_unstick_jump=False` ⇒ 退回"平移脱困"（D006）。
+    calib_unstick_jump=True,
+    calib_unstick_jump_key="space",
+    #   ★★★ 2026-10-04（主人拍板）：**脱困加「地图定位找开阔方向」** ★★★
+    #   真因（logs/_q3 frame_00017）：角色进楼后落在**死角**（四周被墙包住），
+    #   盲试脱困全废：平移 ❌ ｜+转身60° ❌ ｜+转身180° ❌ ｜+w+space 走+跳 ❌（跳不过墙）
+    #   ⇒ 盲试出不去，得**用地图判断哪边开阔**，朝那边走。
+    #   ⚠️ 主人红线「打开地图时不能移动视角」⇒ 地图定位**开图只看不动**、看完关图再走。
+    #   ⚠️ 失败/出错 ⇒ 落回**盲试**（原行为），不硬走。
+    #   ⚠️ **可回退**（D006）：calib_unstick_maplocate=False ⇒ 回到纯盲试。
+    calib_unstick_maplocate=True,
+    #   ★ 脱困后**缓冲**（2026-10-04 真机 `_q5`）：让地图重绘/玩家标记跟上再标定。
+    #   实测：地图定位脱困**成功了**（找到最开阔方向 210°、自由行程 140px，按 a+跳），
+    #   但下一步标定报「连续读不到玩家」—— 关图/移动后立刻标定，地图还没渲染好。
+    calib_unstick_settle_sec=1.0,
+    # ★★★ 2026-10-03（主人："先把路线优化到位"）：**从最近路点接上** ★★★
+    #   真因（`logs/_p9.stdout.log` 的 `余 155px` 反推 + `logs/route_guide/v2_waypoints.json`）：
+    #     进楼落点 base≈(1120,664)，而**路点 1=(1071,811) 在落点下方 147px**；
+    #     落点 y=664 其实对应**路点 10=(951,661)** 的高度。固定从路点 1 起步
+    #     ⇒ 被要求"回头往下走"，方向矛盾 ⇒ 在第一个区域来回跳点
+    #     （主人观察：「开局还是在室内第一个区域窜来窜去」）。
+    #   153 点是**闭环**（`core/indoor_route.py` 文件头），从哪进都通
+    #     ⇒ 首次定位就从**离落点最近的路点**接上，跳过已在身后的点。
+    #   ⚠️ **可回退**（D006）：`auto_start_nearest=False` ⇒ 逐字节旧行为（固定从路点 1）。
+    auto_start_nearest=True,
+    # ★★★ 2026-10-03 凌晨（Q 班）：**卡住先绕障，别急着跳点**。
+    #   真机实锤（`logs/_p2.stdout.log` 76 次卡住）：**每个路点卡 1 次**（点 1~72 各一次、
+    #   无集中热点）⇒ 不是某处有物理障碍，而是**系统性每点一卡**（角色贴墙/贴栅栏就停）。
+    #   而旧"卡住→跳点"的代价链 = `release()`（松键+**关图**）→ 重开图 → 切全览
+    #   ≈ **5~8s/点** ⇒ 72 个点把一局的大半时间耗在跳点开销上（余距中位 304px）。
+    #   ⇒ 卡住时先用 `indoormap.detour_point`（**早已实现却从未接线**）挑一个
+    #      "朝目标一侧自由行程最大"的绕行点，在 `detour_sec` 内**替代**路点作为走位目标：
+    #      · 绕成了 → 原路点继续去（**不跳点**）；
+    #      · 绕障期间再卡 → 不叠绕（防套娃），走跳点老路；
+    #      · 挑不出绕行点（三面堵）→ 走跳点老路。
+    #   ⚠️ 绕障期间到达判定**不生效**（绕行点不是路点，到了不许推进 idx）。
+    #   ⚠️ `detour_on=False` ⇒ 旧行为（直接跳点，D006 回退）。
+    #   ★★ 2026-10-03 03:1x **实测证伪，默认改为 False**（代码保留）：
+    #     对照（同地图同向量，`logs/_p3.stdout.log` vs `_p2.stdout.log`）：
+    #       detour_on=True  ⇒ 绕障 39~59 次/局、卡住跳过 13~22、最大路点 **21~22**
+    #       detour_on=False ⇒ 卡住跳过 84 次、        最大路点 **73**
+    #     ⇒ 绕障**更差**。原因：绕行点由 `detour_point(mask,…)` 挑选，而 mask 在
+    #       relative 口径下把**未探明区当可走** ⇒ `free_rays` 量出的"自由行程"
+    #       包含大量物理上走不通的未探明区 ⇒ 绕行点常落在**走不到的地方**
+    #       ⇒ 2.5s 绕障 + 走回 + 再卡，比直接跳点**更慢**。
+    #     ⇒ 要让绕障生效，先得让 mask 分得开"未探明走廊"与"未探明墙"
+    #       （与 `WALK_V_CEIL_REL` 段的同族色问题同源）。在那之前保持 False。
+    detour_on=False,
+    detour_sec=2.5,          # 一次绕障最多走多久（秒）；到期回正常路点
+    # ★★★★ 2026-10-03 凌晨（Q 班·**第二道修法**）：**试步解卡**（优先于一切 mask 推理）。
+    #   证据链：卡住归因（`tools/diag_stuck_attribution.py`，76 次事件）——
+    #     贴路点(<30px) **64%** ｜ mask 可走但物理被挡 **36%** ｜ 误判不可走 **0%**
+    #   ⇒ 判据修复后卡住全是**物理贴墙**，而 mask 分不开"未探明走廊/墙"（同族色已证，
+    #      mask 绕障已证伪见上）⇒ 唯一可靠的信号是**实测位移**。
+    #   机制：卡住时按 `node_nav.escape_candidates`（EntryNode 已真机验证的序列：
+    #     原方向→目标侧切→反侧→**沿来路后退**）逐个**试步 0.6s**，每步**复读玩家标记**
+    #     量真实位移，动了 ≥8px ⇒ 解卡（键停在该组合，下拍重规划）；全不动 ⇒ 跳点老路。
+    #   真机先例：`_p3` 02:46:59 `绕障奏效：d 移动 38px → 回到走位`。
+    #   ⚠️ 有界：最多 `unstick_max_try` 个候选 × `unstick_step_sec`；试步阻塞主循环（可接受）。
+    #   ⚠️ `unstick_on=False` ⇒ 旧行为（直接跳点，D006 回退）。
+    unstick_on=True,
+    # ★★★★★ 2026-10-04 晚班·续二：**试步时长也要按室内速度**（同 `calib_probe_sec` 的坑）★★★★★
+    #   真机实锤（`logs/_y1.log`）：点 107~140 一路「试步 3 个候选均未动（**最大 6px**）→ 跳点」，
+    #   但 6px **不是没动**，是**不够 8px 门槛**：
+    #     `unstick_step_sec=0.6s` × 室内速度 7~10.4 px/s = **4.2~6.2px** < `unstick_moved_px=8`
+    #   ⇒ **永远判「未动」** ⇒ 逐点跳，跳 13 个点才走完一圈（点 107~140 整段废掉）。
+    #   ⚠️ 这是**第 4 处量纲**，与 `calib_probe_sec` 完全同型（探针 0.6s→7px 卡 15px 门槛）。
+    #   ⚠️ 原注释写「与 EntryNode `escape_step_sec` 同量级」—— **错**：那是**室外**（63px/s），
+    #      室内只有它的 1/6~1/9，**不许共用一个值**（同 `calib_probe_sec` 的教训）。
+    #   取 2.0s：室内 7~10.4 px/s ⇒ 试步 14~20px，稳过 8px 门槛（1.14s 只是临界）。
+    #   有界不变：3 候选 × 2.0s = 6.0s，仍在可接受范围。
+    #   ⚠️ **不动 `unstick_moved_px`（门槛）** —— 量纲问题就修量纲，别重蹈幅值覆辙。
+    unstick_step_sec=2.0,    # ★ 每个候选的试步时长（秒）；室内慢 6~9 倍 ⇒ 比室外(0.6)长
+    unstick_moved_px=8.0,    # 试步后位移 ≥ 它才算"动了"（EntryNode escape_moved_px 同值）
+    unstick_max_try=3,       # 最多试几个候选
+    # ★★★★★ 2026-10-04 晚班·续四：**真死角要转身**（平移出不去）★★★★★
+    #   真机实锤（`logs/_w2.log` 点 98~105）：试步「均未动（**最大 0px**）」——
+    #   与「6px 卡门槛」不同，是**物理围死**：`escape_candidates` 全是**平移键**，
+    #   角色**面向墙**时平移全被挡 ⇒ 怎么试都 0px ⇒ 只能跳点。
+    #   ⇒ 平移耗尽后**转身再走**（面向墙时转身才走得动）。
+    #   ⚠️ 安全：脱困时**地图已关** ⇒ 不违反「打开地图时不能移动视角」红线。
+    #   ⚠️ **可回退**（D006）：`unstick_turn_deg=0` ⇒ 不转身（只平移旧行为）。
+    unstick_turn_deg=180.0,  # ★ 真死角脱困的转身角度（0=不转身）
+    # ★★★★★ 2026-10-05 凌晨：**连续卡住 ⇒ 批量跳点**（省逐点开销）★★★★★
+    #   真机实锤（`logs/_w4.log` 点 99~105）：一段**物理障碍**（8 个点走不过去），
+    #   逐点跳 = 8 次 × ~15s（卡住判据 + release + 重开图 + 切全览）≈ **2 分钟**耗在跳点上。
+    #   ⇒ 连续跳过 `skip_batch_streak` 次后，一次跳 `1 + skip_batch_extra` 个点。
+    #   ⚠️ **可回退**（D006）：`skip_batch_extra=0` ⇒ 逐点跳（旧行为）。
+    #   ⚠️ 只对**连续卡住**生效（`_skip_streak` 达标才批量），偶发单点卡仍逐点跳。
+    skip_batch_streak=3,     # 连续跳过多少次后开始批量跳
+    skip_batch_extra=2,      # 批量跳时额外跳过几个点（共跳 1+extra 个）
+    peek_every=6,
+    # ★★ 2026-10-02（route3 实锤：卡在点 42 二十多秒、倒计时耗尽「迷失」）：
+    #   **单点停留上限**（秒）—— 超时即跳过该点 + 交还控制权。
+    #   ⚠️ **调参踩过**：先试 12s ⇒ 太短！正常走一个点本就要 3~12s
+    #     （含开关图/纠偏/僵死自救），结果**正常的点也被跳过**（route4 实测
+    #     32 次超时、点推进反而变慢）。⇒ 放宽到 **30s 只做兜底**；
+    #     主判据仍是"连续零位移"（`max_stuck`）。
+    #   `0` = 关掉（旧行为，D006）。
+    wp_timeout=30.0,
+    #   ★★★★ 2026-10-21 凌晨（Bug D，_s38 实锤）：**余距发散检测**。_s38 标定向量
+    #     语义颠倒（垃圾读数过了 76°±25 正交容差），玩家按 d+w 余距 191→382px 翻倍，
+    #     位移一直在发生 ⇒ 零位移/冻结/推进确认全盲，一路跳点 12 个直到迷失。
+    #     dwell ≥ walk_regress_dwell(6s) 且余距比进点基准涨超 walk_regress_dist(120px)
+    #     ⇒ 判走位系统性反向 ⇒ 清向量强制三拍重标定 + 并入卡住管线（跳点照常）。
+    #     ⚠️ **可回退**（D006）：`walk_regress_dist=0` ⇒ 关闭检测（旧行为）。
+    walk_regress_dist=120.0,
+    walk_regress_dwell=6.0,
+    #   ★★★★★ 2026-10-22 夜班：**夹角反向观察**（**只记日志、不触发动作**）。
+    #     背景：`HANDOFF ⑰` 用 544 段实测出「夹角 ≥120° 且 moved≥25px」精度 **97%**，
+    #     但**漏检 20 段真实存在**，且 `⑱` 证明「干净样本组 = 0 段」（每局都带视图
+    #     假阳污染）⇒ 结论**不足以直接上线**。
+    #     ⇒ 本班只把「若启用会触发几次、什么形态」记进日志，
+    #       让下一班/主人用真机数据决定是否上线（避开"没取证就改阈值"的老坑）。
+    #     纪律：只用**已有**的 `_pos_hist` 算方向（不新增读图/阻塞），
+    #       绝不改 `_regressed`/`_calib_done`/`_wp_dist0`/`idx`，同点最多记一次。
+    #     ⚠️ **可回退**（D006）：`angle_observe=False` ⇒ 连算都不算。
+    angle_observe=True,
+    angle_observe_deg=120.0,        # 触发阈值（⑰ 的最优折中，精度 97%）
+    angle_observe_min_px=25.0,      # 位移门槛（低于此夹角是噪声，⑰ 已验证）
+    angle_observe_min_dwell=6.0,    # 只在 dwell≥此值时才算（不每拍算）
+    #   ★★★★ 2026-10-21（方案 B，主人拍板）：**不可达路点拉黑**——卡住跳点时
+    #     拉黑吸附目标；进点时同片 ±wp_block_px 的点在窗口内直接跳过（不进
+    #     绕障/门F/试步管线）。栏杆/楼层高差地图不可见（P2 判定），只能拉黑兜底。
+    #     跨局保留（地图固有障碍）。语义照抄 nav.py 的拉黑（90s/惰性过期/上限淘汰）。
+    #     ⚠️ **可回退**（D006）：`wp_block_sec=0` ⇒ 关闭（旧行为：冷却 8s 回头再撞）。
+    wp_block_sec=90.0,
+    wp_block_px=40.0,
+    wp_block_max=8,
+    #   ★★★★★ 2026-10-22 夜班（_s46/_s48 两局 22 次事件实锤·**拉黑变自证预言**）：
+    #     旧代码把「目标在拉黑区」写进 `_stuck_now`，即**黑名单本身当成卡住的证据**
+    #     —— 一拍都不用走就判卡，且因 `wp_block_px=40` 而 153 点相邻间距
+    #     **中位 21.2px / 最大 30.0px（152/152 段 ≤ 40px，`v2_waypoints.json` 实测）**，
+    #     拉黑一个点 ⇒ **邻居全在同一圆内** ⇒ 跳过去立刻又"卡住" ⇒ 再拉黑下一片。
+    #     铁证（零例外）：
+    #       · _s48：20 次「卡住」中 **14 次 `dwell=0s / 零位移=0 拍`**（刚进点、
+    #         一步没走），这 14 次与「拉黑区命中」点号 **14/14 完全一致**；
+    #       · _s46：12 次中 8 次立即判卡，与拉黑命中 **8/8 完全一致**；
+    #       · 5 分 20 秒连跳 20 点（16s/点）→ `迷失` 结算。
+    #     ⇒ `wp_block_triggers_stuck=False`（默认）：拉黑**只短路**绕障/试步的昂贵
+    #       开销，**不再单独构成卡住判据** —— 该走的路仍然要走，真卡住才跳。
+    #     ⚠️ **可回退**（D006）：`True` ⇒ 旧行为（在黑名单就立即判卡）。
+    wp_block_triggers_stuck=False,
+    #   ★ 同上：**连续跳过兜底触发时，黑名单一并作废**。那条兜底的语义是
+    #     「连跳这么多 = 判据/定位系统性坏了」，而黑名单正是**由那些判据产出的**
+    #     ——带着它冷却 8s 再继续，等于用坏判据的下游产物继续判（_s48 实测：
+    #     18:44:35 触发过一次，之后仍从点 61 连跳到 76 直到迷失）。
+    #     ⚠️ **可回退**（D006）：`False` ⇒ 旧行为（保留黑名单）。
+    wp_block_chain_reset=True,
+    # ★★★★★ 2026-10-16（_s4/_s5 两局实锤）：**同一点「跨事件累计停留」上限**（秒）★★★★★
+    #   真机实锤：点 128 磨 **8+ 分钟**到局末 —— `wp_timeout` 的 dwell（`_wp_t0` 起算）
+    #   被 Loot/试步/绕障/开图事件**反复重置**（日志 dwell 在 5~9s 循环），
+    #   而每秒 1~3px 的微动又让「零位移 5 拍」判据不断清零 ⇒ **两个判据都够不着，
+    #   卡点无出口**。绿4 就在点 128 之后的紧邻区段（红4→绿4），这个卡点
+    #   = 产出主力（缪斯盒子）的**唯一阻塞点**。
+    #   ⇒ 按路点 idx **跨事件累计**停留秒，超限**强制跳过**该点（有界出口）。
+    #   ⚠️ 与 `wp_timeout`（单次挂点计时）语义不同：本项**不被事件重置**。
+    #   ⚠️ **可回退**（D006）：`wp_dwell_max=0` ⇒ 恒不触发（旧行为）。
+    wp_dwell_max=60.0,
+    # ★★★★★ 2026-10-19（_s19 实锤·「迷失」整局报废的根因）：**卡门 → F 开门** ★★★★★
+    #   现场：点 20~26 一带被「黄色竖线」门挡死（素材实锤：直=未开启、斜=已开启；
+    #   **推开一次永久保持开启**），零位移/dwell 两个判据轮番触发、试步全废，
+    #   720s 倒计时耗完 → 「迷失」结算，带出价值 0。
+    #   ⚠️ 门交互**必须关掉地图**才可交互（主人 21:06 实锤）；且进对局是
+    #      「无鼠标模式」，UI tap 全被吞，但**键盘事件不受影响**（主人 21:27
+    #      点破 ~ 键同理）⇒ F 用 `ctx.inp.key_tap("f")`，与雕像/跳跃同型。
+    #   ⚠️ 同一路点只试一次（`_door_tried` 防死循环）；F 后仍卡 ⇒ 落回
+    #      试步/跳点老路。误按风险低：面前是门→开门，是箱子→拾取，是雕像→
+    #      交互（T3 本来就要），什么都没有→F 无效一拍。
+    #   ⚠️ **可回退**（D006）：`door_f_on=False` ⇒ 旧行为（直接试步/跳点）。
+    door_f_on=True,
+    #   按 F 后留多少秒给推门动画（角色开门后下一拍重评，门开了自然走过去）。
+    door_f_wait=1.2,
+    # ★★★★ 2026-10-19 深夜（③主动开门·主人拍板"提前主动开门"）：**门状态扫描**。
+    #   全览图读「黄色竖线」：直(轴对齐)=未开启、斜(≈45°)=已开启，判据链见
+    #   `core/door_state.py`（面积窗+细长度+主轴角度，实测两样本零虚警）。
+    #   本阶段**只扫描+日志**（情报层，不改走位）：日志报「门@坐标Δ(相对玩家偏移)」，
+    #   为下一步「路线接近关门 → 先绕去开门」取真机数据。
+    #   ⚠️ 全览图随玩家平移（同门跨帧坐标差 ~106px）⇒ 跨帧可比的是相对偏移。
+    #   ⚠️ **可回退**（D006）：`door_scan_on=False` ⇒ 完全不扫（零开销）。
+    door_scan_on=True,
+    #   ★ 2026-10-20 凌晨（_s24 实锤·节流错配）：语义改为**日志节流**——
+    #   read_doors ~2ms ⇒ 每拍都扫（缓存必须新鲜喂主动开门），同门集合
+    #   超过本秒数才再打日志；门集合变化（新门/开门翻转）立即报。
+    door_scan_every=3.0,
+    # ★★★★ 2026-10-20 凌晨（③第二步）：**接近关门 → 主动 F**。
+    #   _s22/_s23 实锤：点 133~151 门阵两局共 14 次卡门 F，每门多耗 ~10s
+    #   卡住判据，两局都 720s 超时迷失在 151/153。门标记地图上远距可见
+    #   （_s23：900px 外检出关门）⇒ 扫描缓存关门 Δ（平移不变量），
+    #   玩家进入 `door_open_px` 带内直接「关图+F」，不等卡死。
+    #   ⚠️ 误触发无害：门推开永久开（主人实锤）；已开门被 open 滤掉。
+    #   ⚠️ 防抖：6s 冷却 + 每局 20 次上限；F 失败冷却后再试，卡住分支兜底。
+    #   ⚠️ **可回退**（D006）：`door_open_on=False` ⇒ 完全不触发（纯扫描日志）。
+    door_open_on=True,
+    #   触发带（地图 px，门-玩家距离）：取 60 ≈ arrive_px(55) 同级——
+    #   走位进入到达带但被门挡住的时刻，正是 F 的有效距离（_s22 卡门实锤）。
+    door_open_px=60.0,
+    #   主动开门冷却秒（F 后等推门动画+重开图，6s ≈ 4 拍）。
+    door_open_cooldown=6.0,
+    #   每局主动开门次数上限（真实门阵 ≈10 扇/圈，20 留双倍裕量）。
+    door_open_max_count=20,
+    # ★★★★ 2026-10-20 傍晚（T3 主人知识·_s32「4 按全废」破案）：**气泡门控 + 朝向走位**。
+    #   主人明确：F 开门要「**面朝门的方向**，能交互时会出现一个**开门提示气泡**」。
+    #   _s32 实锤完全吻合：4 次主动开门 dist 49~53px（与 _s25 有效案例 48px 几乎
+    #   相同）却 0 开 —— 当时玩家朝北走位、门在正东（Δ(48..52,0)），裸按 F 时
+    #   **背对门** ⇒ 没有气泡 ⇒ F 无效一拍。
+    #   ⇒ 主动开门改为：关图 → 等 HUD 稳定 → 读 `DoorPromptReader`（固定屏位
+    #     手形/门形三模板，hud.py 现成资产）→ **气泡在且可按（gate/indoor_shut）
+    #     才按 F**；无气泡就**朝门 Δ 方向走一小步**（`walker.plan(dx,dy)` 选键，
+    #     把角色转向门）再读，有界重试；
+    #   ⚠️ `indoor_opened`（已开门字形）**绝不按**（会把门关回去，2026-09-28 实锤）。
+    #   ⚠️ 到步数上限仍无气泡 ⇒ 诚实放弃本轮（冷却挡重试风暴），**绝不裸按 F**
+    #     （那是 _s32 已证伪的行为）。
+    #   ⚠️ **可回退**（D006）：`door_bubble_gate=False` ⇒ 恢复裸按 F 旧行为。
+    door_bubble_gate=True,
+    #   关图后先等 HUD 稳定的秒数（门F稳定帧同款教训：0.35s 仍 hud_present=False）。
+    door_bubble_settle_sec=0.6,
+    #   「无气泡 → 朝门走一小步再读」的最大步数（有界；6 步 ≈ 2~3s）。
+    door_bubble_tries=6,
+    #   每步朝门走位的时长（目的只是**把角色转向门**，不求走到位——距离已在带内）。
+    door_face_step_sec=0.35,
+    #   ★ 2026-10-20 深夜（门卡点取证·frame_00110/118 离线重放实锤）：六步循环
+    #     的读取前提 hud_present 在关图动画/地图层残留期间恒 False（hud_ref 掉到
+    #     27~34，局内 185+）⇒ s36 两次 giveup **一次气泡都没读过**。hud 未就绪的
+    #     步不盲走，等此秒数重抓（每步另加取证日志 hud/ref/气泡）。
+    #     ⚠️ **可回退**（D006）：`door_bubble_hud_wait_sec=0` ⇒ 旧行为（照走步、无日志）。
+    door_bubble_hud_wait_sec=0.35,
+    #   ★ 2026-10-21 凌晨（_s37 取证日志上线即破案）：等待步**不消耗读数预算**——
+    #     点 43 的六步里 5 步耗在关图动画上（hud_ref 116→90→114 渐变）只剩 1 次真读。
+    #     本键 = 等待步独立上限（×hud_wait ≈ 3.5s），防关图动画异常时死等。
+    #     ⚠️ **可回退**（D006）：`door_bubble_wait_tries=0` ⇒ 等待即放弃（近似旧行为）。
+    door_bubble_wait_tries=10,
+    #   ★★★★ 2026-10-21 凌晨（Bug D 根因闭环，_s38/s39/s41 三局同型）：标定 view 闸
+    #     的钉位复核——p0 读图若 view 报 fullview 但盘心钉死 myloc 特征位 (1086,539)
+    #     ±8px ⇒ 判 myloc 假阳，先切全览再探针。堵住"脱困关图后重标轮在 myloc 软
+    #     跟随坐标系探针 ⇒ 镜像垃圾向量（W≈(-32,20) 三胞胎）⇒ 走位系统性反向"的洞。
+    #     ⚠️ **可回退**（D006）：`calib_pin_check=False` ⇒ 信裸 view()（旧行为）。
+    calib_pin_check=True,
+    #   ★★★★ 2026-10-21（方案③，主人拍板）：**标定后闭环验证**——resolve 通过后
+    #     按 w 一拍读实际位移，与 vec_w 夹角 >60° ⇒ 语义颠倒（_s38 形态）⇒ 作废重标；
+    #     位移 <6px（验证点被挡/读数无效）也重标。上限走 calib_retry_max。
+    #     ⚠️ **可回退**（D006）：`calib_verify=False` ⇒ 直接收向量（旧行为）。
+    calib_verify=True,
+    #   ★★★★★ 2026-10-22 夜班（真机 4 局 4/4 实锤·**标定被"没开成图"误判失败**）：
+    #     现场（`_n1`/`_n4`/`_n5`/`_n6` **四局完全同型**）：
+    #       `执行: 导航：开地图(g)` → 1~2s 后 `室内标定未通过（连续读不到玩家）`
+    #       → 紧跟 `[Nav] 开图后 0.8s 内没等到地图闸 → 本拍作废`
+    #     ⇒ 那一拍读到的是**关图状态的画面**（地图还没开出来），却被计进
+    #       `max_miss_calib`；`max_miss=4` 很快触顶 ⇒ 判标定失败
+    #       ⇒ `_calib_blocked=True` ⇒ **整局室内路线永久停摆**（HANDOFF ⑮）。
+    #     代价量化：4 局都在开局 2.5~4 分钟失败，之后 8~10 分钟**路点读数为 0**，
+    #       最大点号卡在 32~34（本班 6 局全部止步于此）。
+    #     ⇒ True = 读图 `found=False`（地图层不在）时**不计 miss、不判失败**，
+    #       等下一拍 —— 语义上"还没开始读" ≠ "读到了但没有盘心"。
+    #     ⚠️ **可回退**（D006）：False ⇒ 旧行为（把"没开成图"算成"读不到玩家"）。
+    calib_miss_skip_map_closed=True,
+    # ★★★★ 2026-10-20 下午（_s31 实锤·策略反转）：切视图**默认先 ~ 呼鼠标**。
+    #   无鼠标模式下「点全览」裸 tap 恒被吞（结算页/全览按钮/每局切图 4 处实锤）
+    #   ⇒ 视图永远停在缩小态 ⇒ 门标记（20px²）/雕像识别/走位坐标全废——
+    #   _s31 frame_00097：玩家就站在雕像旁（左下露出暖色世界画面），
+    #   但地图缩到最小、一切判据失效。
+    #   ~ 是 toggle：鼠标已呼出时按 ~ 会收起 ⇒ tap 失败 ⇒ 下拍再 ~ 呼出，
+    #   最坏两拍收敛，好过「从不 ~」的永不收敛。
+    #   ⚠️ **可回退**（D006）：`view_switch_tilde=False` ⇒ 恢复裸 tap 旧行为。
+    view_switch_tilde=True,
+    # ★★★★ 2026-10-20 晚班（_s33 双 bug·视图假阳复核）：view() 面积带判的是
+    #   「缩放」不是「视图模式」（hud.MAP_PLAYER_BANDS 2026-10-02 记账）——
+    #   myloc 继承全览缩小倍率时 view() **假阳报 fullview** ⇒ myloc 读数喂全览
+    #   路点（_s33：玩家读数钉 (1086,539/540)、门扫描 7 次判读 Δ 全错且全在
+    #   x≤185 的左缘 3D 误报、盲 F 7 次 0 开）。单帧 UI 锚已证伪（两视图 UI 外壳
+    #   同布局）⇒ 用「钉死 vs 游走」跨帧语义复核（hud.ViewPinGate + VIEW_PIN）：
+    #   myloc 盘心钉死 (1086,539)±8px / 小盘拍间位移 ≤10px 连续 ≥3 拍 ⇒ 判 myloc，
+    #   触发既有切全览路径 + 门扫描 gate 拒绝（垃圾坐标不如没坐标）。
+    #   误伤面：真 fullview 静止在钉位投影点 ⇒ 幂等重切一次图，无实质代价。
+    #   ⚠️ **可回退**（D006）：`view_pin_gate=False` ⇒ 不复核（假阳旧行为）。
+    view_pin_gate=True,
+    #   钉死特征位与半径（205 帧实证 myloc 盘心恒 (1086,540)；10-02 B 态 87px @(1086,539)）。
+    view_pin_xy=(1086, 539),
+    view_pin_radius_px=8.0,
+    #   层2 静止窗阈值：拍间位移 ≤ 此值算"没动"（_s33 myloc 平滑漂移帧 4~9px）。
+    view_pin_drift_px=10.0,
+    #   ★ 2026-10-20 晚（_s34 实锤补丁）：层2 钉位带——段内每个盘心必须在钉位
+    #     邻域 band_px 内。全览缩放下角色 1 拍位移仅 1~5px（≤drift）但盘心距
+    #     钉位 100~200px ⇒ 没有此带，真 fullview 跑图会被层2 误判成 myloc
+    #     （_s34 21:32:55 假警告 → 乱重切把视图 toggle 乱）。
+    #     ⚠️ **可回退**（D006）：调大即近似关闭此约束。
+    view_pin_band_px=24.0,
+    #   ★★★★★ 2026-10-22 夜班（**只记账不改行为**的观察计数器）：
+    #     `⑰/⑱` 量化出「视图假阳污染无处不在」，但**从来没有过一句直接计数**：
+    #     到底每局有多少拍是「盘心落在钉位、却仍被当合法坐标用于走位」？
+    #     没有这个数，既无法评估「视图假阳修法」值多少精力，也无法验证修完后
+    #     是否真的降下来。
+    #     ⇒ True = 每拍检查盘心是否落钉位 ±radius 并计数（**纯诊断，零行为变化**：
+    #       不改判定、不 return、不动 view），每 20 次记一行日志、
+    #       计数留在 `IndoorRoute._pin_observe_n`。
+    #     ⚠️ **可回退**（D006）：False ⇒ 连计数都不做。
+    view_pin_observe=True,
+    #   ★★★★★ 2026-11-23（_s46/_s48 盲区修复）：切图/开图后的首拍常没有位移指令，
+    #     旧 ViewPinGate 因 moving=False 不表态，钉死位会被当合法 fullview 坐标。
+    #     新增第三层「静帧确认」：盘心连续 N 帧仍在 myloc 特征钉 ±radius 内才纠正
+    #     为 myloc；前两帧仍是歧义态，不做单帧硬拒绝。离开钉位/丢盘心即重新计数。
+    #     ⚠️ 可回退（D006）：0 ⇒ 关闭静帧确认，恢复旧行为。
+    view_pin_static_min_run=3,
+    # ★★ 2026-10-20 晚（_s34 复盘·冷却假说）：全览按钮疑似有 ~2s 点击冷却——
+    #   生效案例（21:32:02/21:32:54）前都有 ≥2s 无点击窗口；密集重试
+    #   （v1 矩阵阵步间 1~1.5s、_s33 十九连败每 1~1.5s）全被吞。切全览重试
+    #   距上次点击不足此秒数先补等再点。
+    #   ⚠️ **可回退**（D006）：`view_switch_gap=0` ⇒ 恢复密集重试旧行为。
+    view_switch_gap=2.5,
+    # ★★ 2026-10-20 晚（Bug A 真机取证轮 v1+v2·**已回 False**）：
+    #   v1（_s34）8 步全零；v2（_s35）冷却假说**证伪**（距上次 tap 41.2s 的干净
+    #   单击仍 btn=0.00，而同轮生产路径 2/2 生效）⇒ 矩阵环境与生产环境的生效
+    #   条件差异未定谳，矩阵不再跑。生产侧修复以 view_switch_gap 保留。
+    #   ⚠️ D006：默认关；真机复验时可临时开（帧落 logs/_s35_diag/）。
+    viewbtn_diag_on=False,
+    # ★★★★ 2026-10-16 深夜（绿4 可达性实验）：**起步点覆盖**（1-based 点号；0=关闭）。
+    #   _s12 实验结论：start_at=135 首局即推进 135→147（落点距点 135 仅 60px）
+    #   —— 实验成功且**顺带破案**：auto_start_nearest 原来用 mask 坐标对全览
+    #   路点算距离（坐标系错配）→ 8 局被错拨到点 84。已修正为全览口径。
+    # ★★★★ 2026-10-19（叠图定案）：绿4 = 点 31~51（雕像房，21 点全在 bbox 内）。
+    #   _s14 实验（start_at=35）：落点距 35 实际 542px（非直线估的 380），路上有
+    #   **未探开区** ⇒ 全览读不到玩家标记（疑似全览分页「1|2」页签：角色所在页
+    #   未显示）⇒ IndoorRoute 4 拍放弃 → 与 Nav 零靶冷却打架死循环开关图。
+    #   ⇒ start_at 回 0 走正常路径（接 133 自然北上）；直达雕像房需先解决
+    #     「跨未探开区走位 + 全览分页」两个前提，另立实验。
+    #   ⚠️ 需要直达某区段时开（0=关闭走 auto_start_nearest，D006）。
+    #   ★★ 2026-10-20 下午（T3 直达实验·重试）：start_at=31（雕像房起点）。
+    #     _s14 撞的墙（跨未探开区全览读不到玩家 → 4拍放弃死循环）在之后已修了
+    #     5 层：强切全览（_miss_view_fix）、~ 呼鼠标升级、自愈复位、门F稳定帧
+    #     识别挂起。⇒ 重试直达雕像房验证 T3（绿4 识别 + 流程 01+04）。
+    #     ⚠️ 实验值：失败（4拍放弃仍死循环/进不了雕像交互）就回 0。
+    #   ★★ 2026-10-20 傍晚（T3 主人知识落图·配准定案）：主人标注图（倒的蓝色凹=
+    #     隐藏房间范围、蓝圆=雕像范围、「要进入房间就是往雕像北部走」）经
+    #     .tmp_t3_measure3.py 双补丁互证配准（score 0.983/0.994，平移差 0.3px）
+    #     进 v2 路点坐标系：**雕像圆心 v2=(1132.5,317.2) 半径≈13**；隐藏房范围
+    #     **(1086,236)-(1180,333)**；入口在**南侧 x≈1119-1146**（y≈333 一线）。
+    #     路点 35/36/42 本就贴到雕像（距 8~33px）⇒ **31~51 段的 NE 爬升就是
+    #     「往雕像北部走」本尊** —— _s32 进不了房的真因不是路点错，是**入口
+    #     门没开**（裸 F 背对门无气泡）⇒ 由 door_bubble_gate 修复，路点不动。
+    start_at=31,
+    # ★★★ 2026-10-02（下午班，**离线复核得出**）：**路线口径 = 全览视图**
+    #   依据：153 点抠自 `路线指引V2.png`，该帧经 `hud.MapReader.view()` 判为
+    #     **fullview**（本班探针 `logs/_night_probe_player_const.txt`：fullview 21 张
+    #     散布 523×532px；myloc 仅 1 张、恒 (1086,540)）。
+    #   ⚠️ 而真机 route5/route6 的室内逐拍读数**大量钉在 (1086,539)/(1086,540)**
+    #     —— 与那个 myloc 样本中心**逐像素相同** ⇒ 怀疑那几局**口径混用**，
+    #     这才是"走位方向反了"的真候选（而不是"室外标定向量拿到室内"）。
+    #   本项只驱动**告警与日志**，**不改走位行为**（原因见 `core/indoor_route.py`
+    #     `__init__` 的注释：未知视图下的正确处置尚未证实，贸然停摆比现状更差）。
+    #   `expect_view=None` ⇒ 关掉告警（D006 回退口，行为一字不变）。
+    expect_view="fullview",
+    # ★★★★ 2026-10-02 C 班（真机抓帧 `logs/calib_20261002` 实锤）：**视图不一致时自动切全览**
+    #   本班主人配合抓了 205 张室内地图帧，把"B 班只告警不纠正"升级成"纠正"：
+    #     · 205 帧 **100% 是 myloc**（一次都没切过全览）；
+    #     · 玩家标记**钉死** (1086,540)（115 帧就这一个值，角色明明在走）⇒
+    #       「我的位置」= **相机跟随滚动视图**，屏幕坐标 ≠ 全览绝对坐标
+    #       （对照：全览帧玩家坐标 1071,761 / 1204,849 / 1225,533 各不相同）；
+    #     · 且 myloc 帧的地图内容**会滚动**（相位相关 −183.6px，resp 0.564），
+    #       全览帧**不滚**（部分揭示 vs 完整全览的平移恒 (0,0)，resp 0.17~0.22）。
+    #   ⇒ 结论：路点（全览口径）喂给 myloc 读数 = **跨坐标系**，走位必然乱。
+    #     **修法 = 开图后点「全览」按钮**（`MAP_UI["fullview"]`，
+    #     该坐标项目早已标定，只是从没人把它接进室内路线）。
+    #     ⚠️ 2026-10-02 真机双向实测：落点必须是**图标** (1656,975)，文字中心点不动。
+    #   行为：进路线首拍发现 view≠fullview ⇒ 告警一次 + 点「全览」→ 本拍作废
+    #     （return True 占用）→ 下拍重读；**有界** `view_switch_max_try` 次，
+    #     用尽仍不是全览 ⇒ 诚实记日志、沿用当前读数走（绝不死循环点按钮）。
+    #   ⚠️ **可回退**（D006）：`view_switch=False` ⇒ 逐字节回到"只告警不点击"。
+    view_switch=True,
+    view_switch_max_try=3,     # 切视图最多点几次（有界，防把按钮点成死循环）
+    view_switch_wait=0.6,      # 点完等画面重绘（秒；与 nav.py 的 view_wait 同量级）
+    # ★★★★ 2026-10-21（主人拍板）：**遇怪直接打**（怪不会自己走，规避死等无意义
+    #   ——_s48 点 76 停滞自救首触发即此教训）。打怪自动化提取自 assist.py（项目
+    #   最初完成的打怪自动化）→ `core/fight.py`：切武器（槽 1）→ 视场锥闭环对准
+    #   → 技能 R 贴近闸 → 出刀，一回合阻塞 ~2-6s，下一拍重评 threats。
+    #   保底道具：被遗忘的信仰（武器，槽 1）+ 谎言之眼（夜视仪，Alt 独立键）。
+    #   ⚠️ 开关在 `FIGHT["on"]`（见下节）；这里只留语义锚点，避免两处重复定义。
+    #   ⚠️ **可回退**（D006）：`FIGHT["on"]=False` ⇒ 回到规避+停滞兜底旧行为。
+    # ★★★★ 2026-10-02 P0-2 真机复跑（`logs/_p0_live1.stdout.log` 22:33:53 / 22:35:47）实锤：
+    #   **「路点计数器到 153」≠「真的走完一圈」** —— 存在一条"站着吞点"路径，
+    #   与真因 C（判据冻结）**同型**：卡死保护被到达事件不断清零。
+    #
+    #   证据（量化脚本 `tools/diag_route_lap_quality.py`，可复现）：
+    #     · 60 次 `✔ 点到` 里，按"两次推进之间的玩家位移"分档 —— **0 次**真实移动过；
+    #     · 玩家坐标只覆盖 **7 个 20px 网格**（x 跨度 28px、y 跨度 70px）；
+    #     · 最长"坐标冻结" **6.9s** 而 `零位移` 计数恒 1（被每拍清零）；
+    #     · `点 21 → 64` 一次跳 43 个点。
+    #   机制（两条叠加，任一单独都不致命）：
+    #     ① 153 点**相邻间距中位 21.2px、100% < `arrive_px`(55)**
+    #        ⇒ "到点"判定半径大于点距 ⇒ 到达事件**极廉价**；
+    #     ② 吸附/不可达分支把目标挪到**玩家附近**（实拍"点 64 不可走 → 吸附"
+    #        后 `余 29px`）⇒ 从此每拍 `dist ≤ arrive_px` ⇒ 每拍吞 4 个点（`lookahead=1`
+    #        时也吞 1 个）⇒ 7 秒吞掉 43 个点，而角色一步没走。
+    #     ⇒ 叠加后：`✔ 点到` → `_no_move=0` / `_wp_t0=now` ⇒ **卡死计数永远涨不上去**
+    #        ⇒ 下一拍又"到点" ⇒ 与真因 C 一模一样：**判据被自己重置**。
+    #   修法（**推进确认**，与 `EnterGate` 的"先确认再交还"同一思路）：
+    #     到达一个路点必须满足：**自上次确认推进以来，坐标真的移动过**
+    #     （位移 ≥ `arrive_px × advance_confirm_min_ratio`）。
+    #     · 不满足 ⇒ 判为"站着吞点"：**不推进**（什么都不重置）。此时既有判据会自动兜住 ——
+    #       `_wp_t0` 不动 ⇒ `dwell` 按墙钟继续走 ⇒ `wp_timeout` 会到；
+    #       `_no_move` 交给卡死段（只在 `冻结 ≥ redraw_sec` 时累加）⇒ `max_stuck` 会到。
+    #     · 保留 `arrive_px` 不动（改它会影响真实走位的收敛判定）。
+    #   ⚠️ 刻意**不**给"停留够久就放行"的口子：那是卡死时的泄漏口（每 1.5s 放行一次
+    #      ⇒ 153 点 ≈4 分钟照样被"站着吞完"），而真走不到的点本来就由
+    #      `max_stuck`/`wp_timeout` 跳过（有界 + 有日志）。少一条放行 = 少一条泄漏。
+    #   ⚠️ **可回退**（D006）：`advance_confirm=False` ⇒ 旧行为（只要 dist ≤ arrive_px 就推进）。
+    advance_confirm=True,
+    advance_confirm_min_ratio=0.5,   # 位移 ≥ `arrive_px`×它 才算"真的动过"（默认 27.5px）
+    #   为什么 0.5：路点相邻间距中位 21.2px（必须明显大于它，否则正常走路被判"没动"；
+    #   正常一步 ≈39px）而 `arrive_px`=55（必须明显小于它，否则"到达带内绕小圈"也算数）。
+    # ★★★★ 2026-10-02 P0-2 第二条（**独立防护**）：**连续跳过必须有界**。
+    #   为什么"推进确认"不够：推进 idx 还有**第二条路** ——
+    #     `不可达（死胡同/全被挡）→ 跳过`（真机 22:35:42~47 连跳 19 个点：
+    #     点 45→63 全部"不可达"）。那条路径**不经过"到达"判据**，
+    #     所以推进确认管不住它；而它同样能把 153 点"刷完"（制造又一圈假象）。
+    #   修法：**连续**跳过（含卡住跳过）累计到 `max_skip_streak` ⇒ 认定"地图判据/定位
+    #     出了系统性问题" ⇒ 停止接管、交还控制权给上层（`_skip_cooldown_sec` 冷却后
+    #     再从**当前点**继续，不重置进展）。真实推进过的点会把计数清零。
+    #   ⚠️ `max_skip_streak=0` ⇒ 关掉（旧行为，D006 可回退）。
+    max_skip_streak=12,
+    skip_cooldown_sec=8.0,   # 连续跳过超限后冷却多久再接管（秒）——留给上层重新定位
+)
+
+# ---------- 打怪自动化参数（`core/fight.py`，与 tools/assist.py 同源常量）----------
+# ★ 2026-10-21（主人拍板）：**遇怪直接打**——打怪自动化提取自
+#   `tools/assist.py::AssistedRunner`（项目最初完成的打怪自动化，F4 独立工具未接
+#   状态机）→ `core/fight.py`。常量与 assist.py **字面一致**（改要两边），标定数据
+#   见其注释。开关 = `FIGHT["on"]`（`Explore.enter` 读它）。
+FIGHT = dict(
+    on=True,               # 2026-11-25 用户要求：怪物会追着打，P4 遇怪必须迎战；--fight off 可回退
+    attack_pt=(960, 500),  # 出刀落点（assist.ATTACK_PT 同款：屏幕中央避 UI）
+    aim_tol_deg=12.0,      # 对准容差（assist.AIM_TOL_DEG）
+    aim_max_steps=4,       # 闭环最多段数（assist.AIM_MAX_STEPS）
+    skill_r=60.0,          # 技能 R 贴近闸（assist 实测"开太早=对空气放格挡"）
+    skill_cd=12.0,         # 技能冷却（真机标定不足，先保守）
+    attack_r_px=60.0,      # 2026-11-25 run7：雷达半径 74/75/89 出刀全空，25/23/16 才中
+                           # → 半径 > 此值只瞄准/等待怪物贴近，不出刀。回退=改回 120
+    p4_trigger_px=120.0,   # 雷达威胁距圆盘 ≤ 此值，P4 暂停走路迎战
+    p4_cooldown_sec=3.0,   # 两次打怪回合之间的最小间隔
+    p4_force_attack=True,   # 瞄准信号失败但怪已贴近 → 朝屏幕中央强制出刀（先保命，再重试）
+    p4_interrupt_map=True,  # 全览开着时检测到近身威胁 → 先关图再迎战（False 回退为不打断导航）
+    # ★ 2026-11-30 agent-6（改动B · D006 可回退）：大地图贴身红标保命出刀。
+    #   现象：开图检出贴身红标 dist=6.7px，关图后小雷达不报 → _end_fight_pending 误清
+    #   + 写 8s 抑制 → 从未出刀，怪贴身持续掉血。根因：map_red 与小雷达是两套独立源。
+    #   True=小雷达空但 map_red 贴身(dist≤阈)时不误清，构造兜底威胁直接强出刀；
+    #   False=完全恢复旧行为（pending 分支只重读小雷达、丢弃 map-red 命中）。
+    p4_force_on_map_red=True,
+    p4_map_red_close_px=22.0,  # 贴身阈（与 _detect_map_threat 既有 best_dist>22 抑制阈一致）
+    # ★ 2026-12-01 lead（210342 问题③ · D006）：关图后小雷达无威胁时大地图贴身红标兜底
+    #   强出刀是否须小雷达二次复证。★ 2026-12-03 164903 实锤后**默认翻为 False**：
+    #   `_detect_map_threat` 已有 require_map_open + require_player + min_dist_px=4.0 三道
+    #   硬闸封死 210342 的 dist=0.0 3D 假阳；再强制复证反而让 164903 雕像房「红标被金色
+    #   玩家圆盘盖住半边 → 小雷达返 None」的贴身怪（dist=15.8/7.1）一刀不出、原地重开图
+    #   被秒杀。D006 回退：置 True 恢复「必须小雷达二次复证」。
+    p4_force_on_map_red_require_radar=False,
+    # ★ 2026-11-30 lead（bug③ · D006 可回退）：怪徘徊不冲脸时主动接近，不再无限罚站。
+    #   现象（155010 真机）：怪稳定 r≈74~79>attack_r(60) 在出刀半径外徘徊，fight_threat
+    #   wait 分支直接 return 不动，FSM 又无 pending 超时 → 干等 1.5 分钟不掉血也不出刀。
+    #   True=等待超过 approach_idle_sec 后朝怪方位主动前移有界步数（怪逃跑/超步数/超时则停）；
+    #   False=完全恢复旧行为（r>attack_r 只等不接近）。fight_giveup_sec 为迎战锁总超时，
+    #   超限交还导航（_end_fight_pending），避免怪永远徘徊导致整局卡死。
+    approach_when_idle_enabled=True,
+    approach_idle_sec=6.0,     # 干等多少秒后开始主动接近
+    approach_step_sec=0.4,     # 每次接近前移时长
+    approach_max_steps=10,     # 接近步数上限（有界，防追出地图）
+    approach_max_r=160.0,      # 怪半径超过此值视为太远/逃跑，不接近
+    fight_giveup_sec=25.0,     # 迎战锁总超时 → 交还导航（0=关闭超时回退旧行为）
+    # ★ 2026-12-03 164903（门后/隔墙怪防无限空挥 · D006 可回退）：
+    #   连续 N 刀 hit 雷达半径均 >= fight_blocked_min_r 且极差 <= fight_blocked_r_span
+    #   ⇒ 判隔门/隔墙空挥提前退出（0=关闭）；迎战因超时/空挥放弃后抑制重进打怪
+    #   fight_giveup_suppress_sec 秒（0=旧行为零冷却），但怪真贴脸 <= emergency_r 仍立刻反击。
+    fight_blocked_giveup_hits=4,
+    fight_blocked_min_r=38.0,
+    fight_blocked_r_span=8.0,
+    fight_giveup_suppress_sec=12.0,
+    fight_giveup_emergency_r_px=28.0,
+    # ★ 2026-12-03 175228（PC 原地左键出刀防视角上抬 · D006 可回退）：
+    #   3D 锁鼠态下旧 `inp.tap(*attack_pt)` 会把光标从当前锁定位置绝对移到
+    #   attack_pt(960,500)，相对屏幕中心 y=540 每次抬视角 40px。True=改用
+    #   PcInput.left_click() 原地左键（不移动光标）；False=回退旧 inp.tap 行为
+    #   （MuMu/后台 PostMessage 无 left_click 时亦自动回退 tap）。
+    pc_inplace_attack_click=True,
+    # ★ 2026-12-03 175228（大地图贴身红标盲挥封顶 · D006 可回退）：
+    #   关图后小雷达无怪、仅大地图贴身红标兜底强出刀时，每轮迎战最多盲挥次数，
+    #   防怪已死/是道具红标时无限空挥到 fight_giveup_sec=25s 超时。0=不封顶（旧行为）。
+    map_red_blind_max_hits=2,
+    # ★ 2026-12-03（201113 打怪前开门 · D006 可回退）：遇怪且同时识别到未开启室内门
+    #   `indoor_shut` 时先按 F 开门再迎战（严禁碰 `indoor_opened`）；False 回退旧行为。
+    open_shut_door_before_fight_enabled=True,
+    #   打怪前开门的最小冷却秒数（防连按 F）。
+    fight_open_door_cd_sec=4.0,
+    #   按 F 推开门后的短暂等待秒数（留给室内门基础推开动画）。
+    fight_open_door_settle_sec=0.45,
+)
+
+# ---------- 降险参数 ----------
+# 依据「小橘」调查结论：它活得久的一大原因是**产出极低**（只刷骰子，不直接变现）。
+# 加页手记产出墨迹（可换外观/时装→可变现）→ 收益密度越高越像打金工作室 → 上限压低。
+# ★ 2026-10-03 15:2x：**主人拍板放宽 12 → 24 局/天**（原话：「为了测试更多样本，
+#   我放宽限制，配额放宽到24局/天」）。回退 = 改回 12（D006）。
+#   ⚠️ 注意 `SESSION_REST_MIN=95`（连续 95 分钟强制休息）**未动** —— 主人只放开了局数。
+DAILY_ROUND_LIMIT = 30              # 每日硬上限（2026-10-03 主人二次拍板 24→30，为今晚真机验证留样本）
+SESSION_REST_MIN = 95               # 连续运行多少分钟强制休息
+MISTAKE_RATE_BASE = 0.03            # 基础失误率（QTE 故意失手等）
+FATIGUE_HALF_LIFE_MIN = 55          # 疲劳半衰期
+MAX_SPEED_SLOWDOWN = 1.6            # 疲劳后最多变慢到 1.6 倍
+POINT_JITTER_PX = 3                 # 点按落点抖动（>8px 会点歪 UI）
+ROUTE_ROTATE_ROUNDS = 3             # 每 N 局换一次路线
+
+# ---------- 新手感（关键：降低"行为自相似性"）----------
+# 小橘的启示：它抓不到，不是因为随机化，而是因为**没有可拟合的算法结构**。
+# 我们要完成任务，无法照抄"撞墙"，但可以在"做得好"里注入"新手的不完美"。
+# 目标：让行为分布看起来像"一个操作一般的人"，而不是"一个永远最优的程序"。
+NOVICE = dict(
+    enabled=True,
+    # 跟线时偶尔偏离/走过头（概率, 偏离幅度 px, 持续帧数）
+    line_overshoot_prob=0.06,       # 每 ~1.7 秒有一次"修正不及时"
+    line_overshoot_px=(25, 70),
+    line_pause_prob=0.03,           # 偶尔停下来"看方向"
+    line_pause_sec=(0.25, 0.9),
+    # 视野扫描：真人会左右看，不会一直死盯正前方
+    look_around_prob=0.05,
+    look_around_px=(40, 140),
+    # 拾取/交互的"手滑"
+    misclick_prob=0.02,             # 点偏，需要补一次
+    # 反应延迟与刺激强度的相关性（越危险越快）——均匀分布本身是机器特征
+    reactive_scale=(0.5, 1.4),
+)
+
+# ---------- 视觉阈值 ----------
+# ✅ 指引线判据（2026-09-27 实测，用 F9 无损 PNG 标定）
+#    有**两条**线，都是「智者技能」产生的，对应不同箱子：
+#      gold（大宝箱）：H∈[12,32]  & S≥110  & V≥170     实测色相 ≈17
+#      blue（小木箱）：H∈[80,135] & S∈[60,110] & V≥150 实测色相 ≈94~95（淡青，不是高饱和）
+#    统一几何：细度 = 面积/最长边 ≤ 20（角色人形 ~50+）｜最长边 ≥80
+#    ⚠️ 金色线包围盒是**横宽**的（如 147x69）→ 不能用"纵向为主"筛，必须用细度。
+#    ⚠️ 线会贴屏幕**最底部**（实测 y 983–1046）→ ROI 下界必须放到 0.97。
+#    ⚠️ 右侧有一条**位置固定的 UI**（`(1763,180,18,80)`，占 route_0928 blue 检出 89.7%）
+#       → ROI 右界收到 0.88w（cx 空档 0.85–0.90，真线最高边缘 0.797w）。见 vision.GUIDE_ROI_X。
+#    ⚠️ 早期"S≤100 & V≥210"判据已**废弃**：run3 全帧命中 54.3%（角色白帽白衣撞判据，
+#       且蓝线 V 只有 157~212 被门槛挡在门外）。保留教训，勿复用。
+#    实现见 core/vision.py::trace_guide_line(kind="gold"|"blue")
+GUIDE_LINE = dict(
+    gold=dict(hue=(12, 32), sat_min=110, val_min=170),
+    blue=dict(hue=(80, 135), sat_min=60, sat_max=110, val_min=150),
+    roi_y=(0.05, 0.97), roi_x=(0.03, 0.88), open_k=13, max_thick=20.0, min_long=80,
+)
+GUIDE_SERVO = dict(dead_zone=0.03, gain=1.0, pid=(0.9, 0.12, 0.22))
+# 指引线信号的**计数式去抖**（见 core/vision.py::Debounce 的完整依据）。
+# ⚠️ 窗口的单位是**帧** ⇒ 必须钉住主循环频率：`LOOP_TICK=0.04` 只是下限，
+#    实测 in-match 每 tick ≈ 44–45ms（`tools/probe_tick_rate.py`，`guides` 检测占大头）
+#    ⇒ **≈22.5Hz，1 帧 ≈ 44ms**。以后若大幅改了每 tick 的感知成本，帧数要按秒重算。
+#   · on_k=2  → 滤掉"单帧闪现"（2026-09-27 那段 300 帧样本里 19/33 个"有线段"只有 1 帧）。
+#   · off_k=40 → 闪断时"还在跟"的宽限期 ≈ **1.8s**。2026-09-27 的旧值 5（≈0.2s）
+#                 在真机上**仍横跳** → 走路一顿一顿，故重标。
+#
+#   ★ 2026-09-28 重标的实测依据（`tools/probe_guide_gaps.py` 扫整局录制帧
+#     `shots/route_0928`，2094 帧 ×≈0.5s，有线 57%）：
+#       「无线」间隙 = 34 个 ≤0.75s ｜ 3 个 ≤1.0s ｜ 7 个 1.0–1.5s ｜ 7 个 1.5–3.0s
+#                     ｜ 2 个 3.0–5.0s ｜ 3 个 5–10s ｜ 12 个 >10s（真消失，最长 76.5s）
+#     ⇒ 累计：≤1.0s 占 54% ｜≤1.5s 占 64% ｜≤3.0s 占 74% ｜>10s 占 17%。
+#     ⇒ **分布连续、没有干净空档**（最浅的谷在 3–5s 档，只有 2 个样本撑着）
+#       → 宽度是**取舍**，已上报主人拍板：取 40 帧（≈1.8s），跨掉 ≤1.5s 那档，
+#         又把闭眼直走的距离压在 ≈1m（步速 ~0.6m/s）。
+#     ⚠️ 代价：闪断期间 `FollowLine` 走"保持按键"分支 → 沿最后朝向继续直走
+#        （`motion.turn()` 是一次性拖动脉冲，不是持续键 ⇒ 不会原地打转）。
+#        **别随手往大调** —— 调到 3–5s 那种值就变成"线没了还闷头走 2m"，撞墙/过目标。
+GUIDE_DEBOUNCE = dict(on_k=2, off_k=40)
+
+# 体力弧（角色旁，黄色/灰蓝色细弧；2026-09-27 主人确认为体力条，不是生命条）
+# 实测 ROI 来自 `core/hud.py` 顶部：x[1018..1033] y[711..789] 附近，形心 (1027,753)。
+# 这里放宽成 1000..1060 / 690..812 兜住跑动时弧的上下端；白色/灰蓝均低饱和高亮。
+# 判据：V>=v_min 且 S<=s_max 的像素数。满体力时弧自动隐藏 ⇒ present=False 视为满。
+# `full_px` 由 4 张 `pngshots/p1_door` 跑动帧实测 623~692 px 取 700。
+BAR_STAMINA = dict(box=(1000, 690, 1060, 812), v_min=170, s_max=80,
+                   full_px=700, present_px=80, ref_size=(1920, 1080))
+BAR_LOAD = dict(box=(0, 0, 1, 1), hue_lo=0, hue_hi=1)
+
+# ---------- HUD 读数（实测标定，见 core/hud.py）----------
+# Q 扫描底部价值窄带：MuMu 实测最窄档 (830,825,1000,880)（54.4 ms，27/27 命中）。
+# PC 实测 '总价值：' 标签盒 (843,832,952,874)，数字 '5000' 盒 (1008,832,1080,870)；
+# 旧 x2=1000 会把 PC 数字截断（只读到前半段）。故 PC 放宽到 1150。
+# D006 回退：改回 (830, 825, 1000, 880) 即旧 MuMu 窄带行为。
+Q_SCAN_VALUE_BAND = (830, 825, 1150, 880)
+BACKPACK_VALUE_BOX = (498, 970, 662, 1050)   # 背包价值 💧 数字区（中心 ≈549,1010）
+# PC 背包键标 'Tab' 实测盒 (543,1042,590,1072)：仅记录，暂不改框坐标（避免影响 MuMu 既有基线）。
+BACKPACK_VALUE_CENTER = (549, 1010)
+# ✅ 主人确认：「TAB 背包的价值会变，用这个判断」——这是撤离判据的正解。
+#    实测取值序列(run3)：0 → 5000 → 15000 → 32000 → 47000
+#    ⚠️ 顶部「探索目标 💧 x/15000」是**已提交量**（没提交就不变），不能当实时判据。
+#    ⚠️ 数值为 0 时 OCR 读不稳 → 用 hud.BackpackReader.read_value_stable() 多帧取 max。
+# 背包价值达到即撤离。
+# ★★ 2026-09-29 主人指定：「**保证产出大于对局要求（没记错是大于 15000）**」。
+#   对局要求 = 顶部「探索目标 x/**15000**」的分母（提交清单上也写「还需 💧0」）。
+#   取 **16000**：比 15000 高 1000（约一件低价值辞章），保证「**大于**」而不是"刚好卡线"。
+#   ⚠️ 30000 是更早的保守值（当时撤离链还完全没验过）；现在按主人的对局要求下调。
+#   ⚠️ **判据只看背包**（`hud.BackpackReader`）—— 顶部那个计数是**队伍已提交量**（含队友），
+#      用它当判据会让队友的进度冒充自己的产出（主人 2026-09-29 当面纠正）。
+EXTRACT_VALUE_THRESHOLD = 16000
+
+# ---------- 地图界面（撤离链路的入口）----------
+# ✅ 2026-09-27 实测（run4#308 OCR + evac2 的 s01/s03 两次独立采集，坐标吻合到 1px）
+#    撤离流程：
+#      ① G 开地图
+#      ② 若地图不是全览状态，点「全览」**图标**(1656,975)
+#      ③ **检测「导航至出口」图标是否存在** → 存在则点 (1820,222) → 地上出现**脚印**
+#         （不存在 = 当前不该导航，例如人已在建筑外；**不要盲点**）
+#      ④ 跟随脚印 / 雷达箭头走到撤离点 → 提交
+#    ⚠️⚠️ **两个按钮的「存在性」是变化的，绝不能硬编码点击顺序** —— 必须运行时检测：
+#       ・主人实测（ground truth）：**人在建筑物外面时，地图上没有「导航至出口」**
+#         （evac2/s01 就是在外面临时开的，因为已经在外面了，不需要"导航至出口"）
+#       ・run4 帧 #308（室内探索）：**「导航至出口」与「全览」同时存在**
+#         → 所以上一轮我写的"两者互斥"是**错的**，我自己的数据早就否证了它。
+#       ・evac2/s03 有「导航至出口」但没读到「全览」→ 疑与地图缩放状态有关（**未验证，不猜**）
+#       → 自动化做法：G 开地图后**先检测目标按钮是否存在**（图标模板 / OCR），存在才点；
+#         不存在就说明当前状态不对（例如已在外面 / 未进入可导航区域），不要盲点。
+#    ✅ 已确认可用：「导航至出口」坐标本身稳定 —— run4#308 (1820,162) 与 evac2/s03
+#       (1820,163) 两次独立采集吻合到 1px。**点图标，不点文字。**
+MAP_UI = dict(
+    open_key="G",
+    # ★★ 2026-10-02 真机**双向实测**改值（`tools/probe_view_btn.py --cycle 2`，证据见该脚本）：
+    #   · 旧值落在**文字**上 ⇒ 连点 3 次不生效（`logs/run_viewfix3.log:254-260`）；
+    #   · 实测几何：全览 图标 y950-1001(中心 **975**)、文字 y1019-1048(中心 1033)，x 中心 1656；
+    #     我的位置 图标 y950-1011(中心 **980**)、文字 y1020-1049(中心 1034)，x 中心 1820；
+    #   · 点**图标** (1657,975) ⇒ 一次切到全览；两图标交替点 2 轮，A/B 两态
+    #     **逐像素幂等可复现**（点全览→A、点我的位置→B，互不串扰）⇒ **两图标都在热区上**。
+    #   ⇒ 规律同「导航至出口」：**点图标，不点文字**。
+    fullview=(1656, 975),           # ★「全览」**图标**中心（局部视图下才有）
+    nav_to_exit=(1820, 163),        # 「导航至出口」**文字**中心（框 1763,151-1877,175）
+    nav_to_exit_btn=(1820, 222),    # ★★同一按钮的**门形圆形图标**中心 —— **点这个**
+    my_location=(1820, 980),        # ★「我的位置」**图标**中心（实测 y950-1011 中心 980）
+    esc=(1814, 127),                # 右上 ESC（框 1791,112-1838,142）
+    nav_hint=(1148, 1010),          # 「点击地图并导航」提示文字（非按钮）
+    # 左侧图例（仅用于校验"地图已打开"）
+    legend=dict(饮料桶=(460, 712), 秘言箱=(460, 775), 容器=(446, 839),
+                异象=(446, 904), 出口=(444, 968)),
+)
+
+# ---------- 「导航至出口」按钮存在性检测 ----------
+# ✅ 2026-09-27 落地。实现在 core/hud.py::MapPanelReader（含完整阈值证据链与已知边界）。
+#    模板 templates/nav_to_exit.png（86x68，从 evac2/s03 裁）。
+#    全量 2876 帧分数分布：正样本最低 0.758、负样本最高 0.474、**0.50~0.75 完全空档**
+#    → 阈值 0.60。**改阈值前先回看 hud.MAP_NAV_BUTTON 的注释。**
+#    ⚠️ 与 MAP_UI.nav_to_exit_btn 的分工：前者决定「能不能点」，后者是「点在哪儿」。
+MAP_NAV_BUTTON_BOX = (1764, 174, 1882, 274)   # 搜索区（模板框 ±16px）
+MAP_NAV_BUTTON_THRESHOLD = 0.60
+
+# ---------- 地图读数 MapReader（2026-09-28 18:0x 落地）----------
+# ⚠️ **阈值不在这里** —— 全在 `core/hud.py::MapReader` 那几个常量上（带完整证据链）：
+#    MAP_OPEN_GATE（空档 0.675 → 0.60）/ MAP_BIGCHEST（空档 0.35 → 0.70）/
+#    MAP_PLAYER_BAND / MAP_ROOM_BAND。**改阈值前先回看那里的注释，别凭感觉调。**
+#    ⚠️ 朝向（视野扇形）**没落地**（两条候选路都验证失败）—— 见 `hud.MapReader` docstring。
+
+# ---------- 打开地图的**屏幕按钮** ----------
+# ✅ 2026-09-27 定位（**主人指认 + 实测复算，两次吻合到 1px**）：
+#    主人原话：「打开地图按钮不是在左上角雷达图下面吗？」
+#    → 就在那里。实测白色小图标质心：
+#         pngshots/evac1/s03_011911.png → (46, 315)
+#         pngshots/evac2/s05_013043.png → (46, 316)
+#      外观：圆角方块 + 白色「G」字母（键位提示图标）。
+#      `core/hud.py::RadarArrowReader` 的排除框 (18,285,72,342) 正是为它留的。
+#
+# ⚠️⚠️ **仍有一个未验证点，别当成已经能用**：
+#      图标在屏幕上 ≠ 点它能开地图。两种可能：
+#        ① 游戏自带的按钮（可点）→ 点 (46,315) 就能开地图 ✅
+#        ② MuMu 的**键位提示浮层**（纯提示，不可点）→ 得找 MuMu 键位方案里 G 的映射落点
+#      从外观（半透明圆角块 + 字母）看**更像 ②**，但游戏自带"按键提示"也很常见。
+#      **必须实测一次**：开一局后点 (46,315)，看地图是否打开。
+#      验证入口：`tools/input_probe.py`（或 main.py run --stage dry_run 后观察）。
+#    → 实测通过后才把 tasks/states.py 的 READY["open_map"] 置 True。
+MAP_OPEN_BTN = (46, 315)
+
+# 转向指令映射：servo 输出 [-1,1] → 拖动像素。
+# 120px × `MOTION["deg_per_px"]`(0.092) ≈ **11°/tick** —— 跟线时的每拍修正量。
+# ⚠️ 这是**手感值**，不是标定值：真正标定过的是"像素↔角度"那个增益（见上），
+#    这一个是"一拍最多修多少度"的策略参数，偏大偏小只会影响跟线的收敛速度/抖动。
+TURN_PX_PER_CMD = 120
+
+# 结算界面「继续」的**兜底**落点（只在 OCR 没给出文字框时用）。
+# ★ 首选是**按 OCR 框点击**：`hud.SettleReader.read()["anchors"]` ——
+#   「点击继续」的按钮中心实测**恒为 (965,954)**（now/f2/settle_b 三帧同坐标，成败两式一致），
+#   「点击任意区域继续」在 (962,1028)。见 `tasks/states.py::Settle._continue_pt`。
+# ⚠️ 本值取屏幕中央：**只对「点击任意区域继续」那种"点哪都算"的页有效**，
+#   对「点击继续」（具体按钮）**点不动** —— 2026-09-29 实证。
+SETTLE_CONTINUE_PT = (960, 540)
+
+# ★ 2026-10-16（真机 _s4/_s5 实锤）：结算后「获得新记忆」弹窗的「确认记录」按钮
+#   **兜底**落点（OCR 没给出文字框时用；实测两帧按钮中心 ≈ (958,963)）。
+#   首选是按 OCR 框点击：`hud.SettleReader.read()["memory_anchor"]`。
+#   ⚠️ 同屏还有「今日不再显示」勾选框（≈(620,884)）—— 不点它（真机点过一次
+#      没勾上，坐标未经二次验证），每局多花 3 秒点一次确认，可靠性优先。
+SETTLE_MEMORY_CONFIRM_PT = (958, 963)
+
+# ---------- 主动寻路参数 ----------
+# Explore._do_search 用：线丢了就扫描→前进→重试
+# 帧率基准：≈22.5Hz, 1帧≈44ms
+EXPLORE_SEARCH = dict(
+    turn_px=180,         # 每次转向的像素（≈16.6°，够扫一大片）
+    turn_hold=5,         # 每步转向之间的等待帧数（≈0.22s）
+    max_turns=10,        # 扫满 ≈165° 后仍无线 → 前进
+    move_ticks=45,       # 前进时长（≈2s，约1.2m）
+    max_cycles=3,        # 扫→走→扫→走 循环次数
+    rest_ticks=112,      # 三圈都找不到线→休息≈5s
+    # ★ 2026-09-29 真机加：卡住脱离后的**冷却帧数**。
+    #   踩过的坑：`_stuck_check` 原本没有冷却 —— 画面**完全静止**时（帧差 0.1~0.2，
+    #   例如刚好卡在加载/结算/贴死墙角），会变成"每 2 帧判一次卡住 → 转 90° → 还是卡
+    #   → 再转"，**1 秒内转两次、无限刷**（真机日志实锤），把主循环和 IPC 都拖死。
+    stuck_cd=40,         # 转完等 ≈1.8s 再允许下一次判定
+)
+
+# ---------- Explore：**刚出准备房间时先直走**（2026-09-30 主人 ground truth）----------
+# ★★★ 主人原话：
+#   「其实**进建筑物的路很好走，直接一路按 W 直走就能到**，不过**地图是从左到右的**」
+#   真机反证（本班 00:16~00:19 那局）：`寻路扫描` **44 次** vs `寻路前进` **3 次** ——
+#   脚本绝大部分时间在**原地转圈**（`turn_px=180` ≈ 16.6°/次），把"刚出准备房间时
+#   本来正确的朝向"**转没了** ⇒ 一路都走不到建筑物。**是它自己转坏的。**
+#   ⇒ 刚进 `Explore` 先**直走**这个秒数（这一段**不扫描、不转向**）。
+#   ⚠️ 只在"没线没怪"时直走：有指引线交给 `FollowLine`（线指向箱子/门）、有怪先规避。
+#   ⚠️ **可回退**：`initial_walk_sec=0` → 旧行为一个字节不变（D006）。
+# ★★ 2026-10-01（A2 裁决，主人真机反馈"室外的路走得一顿一顿"）：
+#    `initial_walk_once=True` ⇒ **一局只直走一次**（标记挂 `ctx.initial_walk_done`，
+#    `Prepare.enter()` 复位）。旧行为 = 每次 `Explore.enter()` 都重开 6 秒窗口，
+#    真机实测一局被执行 **132 次**（`logs/run_gpu_test.log`）——每次从 FollowLine/Loot
+#    切回都把角色拽回"按 W"，这就是"一顿一顿"的直接来源。
+#    ⚠️ **可回退**：`initial_walk_once=False` → 旧行为一字不变（D006）。
+EXPLORE = dict(
+    initial_walk_sec=6.0,   # 进 Explore 后先按 W 直走这么久（≈能穿过整备房间到建筑物）
+    initial_walk_once=True, # 一局只直走一次（A2，2026-10-01）
+    # ★★★★ 2026-10-20 深夜（Bug C，_s35 实锤）：规避停滞兜底。旧规避只有原地转
+    #   （无位移），威胁时室内路线让位 ⇒ 没人发 WASD；turn 又被开着的地图界面吞掉
+    #   ⇒ r/bearing 恒定 7.8 分钟（22:17:35~22:25:18 恒 -104°/104px），僵死看门狗
+    #   被「地图开着」豁免 ⇒ 死循环到怪自己走散、随后迷失。
+    #   规避持续 ≥ stall_sec 且窗首尾 radius 差 ≤ stall_r_px（= 相对距离没变过）
+    #   ⇒ 发远离怪方向的 WASD 位移脉冲（1.2s，必松键）。
+    #   ⚠️ **可回退**（D006）：`threat_evade_stall_sec=0` ⇒ 旧行为（只转身，无兜底）。
+    threat_evade_stall_sec=8.0,
+    threat_evade_stall_r_px=8.0,
+)
+
+# ---------- 结算页（`tasks.states.Settle`）----------
+# ★★ 2026-09-30 真机实锤（两次，代价都是**整局时间**）：
+#   结算页会**自己超时回到备战大厅**，而 `Settle.update` 在"读不到结算判据"时只有
+#   `return None` ⇒ **永久停留**（本班 23:53 卡 5 分钟、00:58 那局零转移）。
+#   ⇒ 加出口判据：连续 N 次读不到结算 + 读到大厅「开始推演」→ 交还 `Prepare`。
+#   ⚠️ **不能只凭"读不到结算"就走**：结算动画/加载期也会读不到，那时跳走会错过点「继续」。
+#   ⚠️ **可回退**：`exit_to_lobby=False` → 旧行为一个字节不变（D006）。
+SETTLE = dict(
+    exit_to_lobby=True,
+    # ★★ 2026-09-30 **误判兜底**（`Settle` 既读不到结算、也不在大厅时怎么脱身）。
+    #   ⚠️⚠️ **诚实标注：这条兜底暂无真机证据**（本班如实纠正）——
+    #     上一班留下的注释称"真机实锤 01:0x（HUD 亮点 378 / 倒计时 6:33）"，
+    #     但**全项目找不到任何 `01:0x` 的日志**（`logs/run.log` 末条时间戳是 00:47:27），
+    #     故那三行证据**不成立**，已按"预防性兜底"重新定性。
+    #   有真证据的是**出口判据**本身（`exit_to_lobby`，23:53~23:58 实测困死 300s）：
+    #     游戏自己超时回了备战大厅，脚本仍停在 `Settle`（`settle.found=False` 恒成立）
+    #     ⇒ `exit_to_lobby` 那条"连续 2 拍读不到结算 + 读到大厅 → 交还 Prepare"已能兜住。
+    #   本条只补**更刁的残余情形**：既不是结算、**又不**在大厅（加载/未知界面）⇒ 不能走
+    #     `Prepare`（不在大厅时点「开始推演」等于乱点）⇒ 交还 `Explore` 自行重判。
+    #   ⚠️ `0` = 关闭兜底（旧行为，D006）。
+    #   ⚠️ 首次真机触发时必须回来补证据，或按实测调整；**别把"预防性"写成"已实证"**。
+    max_sec=30.0,
+)
+
+# ---------- 画面「僵死」看门狗（`core/watchdog.StallWatchdog`）----------
+# ★ 2026-09-29 主人 ground truth 加：「进入等待房间开始的时候卡在门的边缘，
+#   在那个角度进不去。加一个卡死检测，如果当前画面**超过 N 秒没有变化**，
+#   就进入下一步或者说**重新感知画面进行调整**。」
+# ⚠️ 与 `EXPLORE_SEARCH.stuck_cd` / `Explore._stuck_check` 的区别（**互补**）：
+#   那个是**帧间**差（相邻两帧 < 2.5）→ 灵但脆，一点点抖动就失效；
+#   这个是**时间窗**（对窗口起点那帧比，连续 dead_sec 秒没变才算）→ 钝但稳，
+#   专治「顶着门框按 W：画面几乎不动、但正好抖过 2.5」这种死角。
+# 帧率基准 ≈22.5Hz（1 帧 ≈44ms）。
+STALL = dict(
+    enabled=True,
+    dead_sec=4.0,        # 画面连续这么久"没变" → 判僵死（按主人"超过 N 秒"的说法取 4s）
+    # ★★ 2026-09-29 真机标定后**换了度规**（原 `th=2.2` 灰度均值差 —— **实测失效**）：
+    #   真机跑 420s、角色贴墙/植被 6 分钟，看门狗**一次都没触发**。离线复算：
+    #   脚本已退出、**一根键都没按**（画面真的静止）时，灰度均值差仍有 **3.98~6.19**
+    #   （树叶摆动 + 待机动画 + 镜头微晃）⇒ 2.2 这个阈值**恒判"在动"**，判据等于没接线。
+    #   实采对照（`tools/stall_baseline_probe.py`，同一机位）：
+    #     · 灰度均值差     ：静止 3.98~6.19 ｜ 前进 4.45~10.37 → **重叠，分不开**
+    #     · 像素差>40 占比 ：分得开（见下表）
+    #   ⚠️ 量的时候必须按**看门狗的真协议** —— 参照帧不是"上一帧"，而是
+    #     **"最后一帧有变化"的那一帧**，会在 `dead_sec` 内**老化**（噪声随时间累积）。
+    #     按相邻帧量会**高估**空档（第一版就是这么栽的：`th_frac=0.040` 在相邻帧上看着很宽松，
+    #     真协议回放却正好卡在 0.041 → 依旧不触发）。
+    #     老化实测（第 0 帧为参照，0.7s/帧）：
+    #       滞后(s)    0.7    1.4    2.1    2.8    3.5    4.2    4.9
+    #       静止       .0205  .0088  .0267  .0244  .0374  .0365  .0407
+    #       前进       .0889  .0856  .1090  .1051  .1097  .0954  .1110
+    #     ⇒ 死区内静止 ≤ **0.0365**、前进 ≥ **0.0856** ⇒ **空档 (0.0365, 0.0856]**
+    #   ⇒ 判据 = 「**像素差 > diff_px 的占比 ≥ th_frac** = 画面在动」。
+    #     取 `diff_px=40 / th_frac=0.060`（空档中部：比静止上限高 64%、比前进下限低 30%）。
+    th_frac=0.060,       # 「大变化像素」占比阈值（0~1）—— 越小越敏感（越易判"在动"）
+    diff_px=40.0,        # 多大的灰度差算一个"大变化像素"（0~255）
+    #   ⚠️ **已知盲区**：「顶着墙/门框原地蹭」抓不到 —— 那时镜头照样晃、画面照样在动
+    #      （实测按住 W 顶着墙也有 0.047~0.089）⇒ 本度规判"在动"。
+    #      要抓"按着 W 却没位移"得用**位移/进展判据**（地图玩家标记坐标 / 背包价值长时间不涨）。
+    cool_sec=2.5,        # 两级自救之间的冷却（防疯狂刷）
+    clear_sec=5.0,       # 连续动这么久 → 阶梯清零（说明真脱困了，下次从 L1 重来）
+    max_level=3,         # 阶梯上限：L1 退开 / L2 掉头 / L3 重感知
+    # ★★ 2026-09-29 新增「推进锁」（卡死记忆）—— 修"救出来→立刻撞回去"的死循环。
+    #   真机实锤（`logs/run.log` 17:56:53~17:57:10）：看门狗 L1/L2/L3 **全触发了**，
+    #   可 `FollowLine` 每次一拿回控制权就朝**同一根指引线**继续按 W → 又顶回同一堵墙；
+    #   那段帧差**恒 0.05**（角色零位移）⇒ 分级自救被下一次"前进"立刻抵消。
+    #   ⇒ 阶梯到这一级就认定"真卡住"（不是误判）→ **禁止一切"前进"**，直到
+    #     "真的走起来"（阶梯被 `clear_sec` 或 `reset()` 清零）为止。
+    #     生效点：`FollowLine`（不跟线，交还 Explore 重决策）+ `Explore` 的寻路
+    #     MOVE 相位（不发前进，回到 SCAN/开图重选方向）。
+    #   ⚠️ **可回退开关**：`lock_level=0` → 恒不锁 = **旧行为，一个字节都不变**（D006）。
+    #   ⚠️ 为什么是 2 而不是 1：L1 只是"退开半步"，很可能是**误判**（画面恰好静止 4s）；
+    #     到 L2 才是"转 90° 换角度也救不回来"＝真卡住。
+    lock_level=2,
+    # ★★ 2026-09-29 夜场 C 班真机实锤：**锁必须有时长上限，否则会自锁死**。
+    #   证据（`logs/run.log` 23:29~23:31，`--from Explore` 那一局）：
+    #     `寻路前进` **0 次** / `寻路扫描` 32 次 / `僵死` 16 次 —— 前进被本锁**全程拦死**；
+    #     而**转向与前进的通道都是好的**（同局受控实验：minitouch 拖动 400px →
+    #     边缘带变化 55~63%；**按住 W + 拖动** → 62.76%）。
+    #   ⇒ 病根是**语义自相矛盾**：解锁条件写着"阶梯清零 = 真的走起来"，
+    #     可它自己**禁止前进** ⇒ 走不起来 ⇒ 阶梯永不清零 ⇒ **永久锁死**（自锁）。
+    #   ⇒ 加**最长锁定时长**：锁满这么久仍在锁 → **强制放行一次**（清阶梯、重新观察）。
+    #     20s 的依据：L1→L2→L3 三级自救 + 冷却全跑完约 10s；20s 还没脱困，
+    #     说明"光靠转向（退开/转90°/掉头180°）已经救不出来了"，再锁只会把整局耗死。
+    #   ⚠️ **可回退**：`lock_max_sec=0` → 永不超时 = **旧行为一个字节不变**（D006）。
+    lock_max_sec=20.0,
+    # ★★ 2026-09-29 夜场 C 班（**主人指定的修法**）：L3 的转角**单调同向累积**。
+    #   真机实锤（`--from Explore` 150s）：僵死 **17 次**、产出 0 ——
+    #   原来**每次 L3 都掉头 180°**，连续触发时**互相抵消**：
+    #     掉头 180° → 前进 2.5s → 松键 → 静止 4s → 又判僵死 → **再掉头 180°**（转回原朝向）
+    #     ⇒ **净位移 ≈ 0**（原地打转）。这正是前任在 `Explore._stuck_turn_dir` 注释里
+    #     记过的**乒乓球**老毛病（当时修了 Explore 的卡住脱离；**看门狗 L3 是同一形态**）。
+    #   ⇒ `(180.0, 90.0)` = **首次掉头 180°，之后每次固定同向 90°**
+    #     （3 次 = 270°、4 次 = 360° ⇒ 净旋转真的累积，一定扫得出死角）。
+    #   ⚠️ `l3_turn_seq=()` → 恒 180°（**旧行为一个字节不变**，D006 可回退）。
+    l3_turn_seq=(180.0, 90.0),
+    l3_turn_dir=1.0,       # 固定**同向**（+1=右转）；别设成交替，那正是要修的乒乓球
+    # ★★★★ 2026-10-02（真机实锤 `logs/run_viewfix4.log` 第 7 局）：**地图开着时豁免本看门狗**。
+    #
+    #   为什么必须加（这是本判据的**结构性盲区**，不是偶发误判）：
+    #     本判据量**全屏帧差**，隐含前提"角色移动 ⇒ 画面大幅变化"。而：
+    #       · **地图界面是全覆盖层**；室内路线又**跨拍保持地图开着**（设计如此，
+    #         否则 153 个点光开关图就把整局耗光）；
+    #       · 全览视图下地图**固定不滚**，角色走动时**只有玩家标记动几个像素**
+    #         ⇒ 帧差实测 **0.00~0.05** < `th_frac=0.060` ⇒ **必然**判"僵死"。
+    #     真机后果（该局 **16 次触发全是这个**）：
+    #       19:40:07~09 玩家 (1091,701)→(1071,713) 正常推进（余距 84→62px）
+    #       19:40:09    [僵死] 帧差 0.01 → L2 **转 90° + 后退一大步**
+    #       19:40:12    玩家 (1355,748)（余距 **327px**，跳变 270px）
+    #       ⇒ 自救把角色**带偏**，反过来毁掉室内路线正在走的位；随后室内路线判"卡住"
+    #         →`release()` 关图→重开→`view()` 假阳不报 ⇒ **自我维持的死循环**。
+    #     对照：本局 `Explore._stuck_check`（**帧间**差判据）触发 **0 次**
+    #       ⇒ 看门狗是**唯一**误判源。
+    #
+    #   实现：`_Base.stall_step` 在"本来就要触发自救"那一拍才查地图闸
+    #     （`nav.map_is_open()`，模板匹配 4.4ms/次）⇒ 正常走路那 200+ 拍**一分钱不花**；
+    #     只在闸**明确读到 True** 时豁免（`None`=读不出来 ⇒ **照旧自救**，宁可误判也别漏真卡死）。
+    #     豁免用 `wd.exempt()`：清窗口**与阶梯**（假阳堆出的阶梯会把前进锁死），
+    #     但**保留** `fires`/`l3_count`/`pushes_blocked` 这些复盘要用的累计量。
+    #
+    #   ⚠️ **可回退**（D006）：`False` ⇒ 一个字节都不变（照旧在地图开着时触发自救）。
+    exempt_when_map_open=True,
+)
+
+# ---------- 撤离链（Extract → MapNav → Evacuate）----------
+# ★★ 2026-09-29 夜场 B 班之后**新修**（真机实锤 `logs/run.log` 17:26:49~17:27:41）。
+#
+# 症状（主人原话）：「**撤离链会打圈，永远走不到提交**」—— 五轮都是：
+#     Explore(背包 20000 ≥ 16000) → Extract(开图) → MapNav(点导航) → Evacuate
+#     → **1~2 拍后**「眼睛与箭头都消失了」→ Explore → 立刻又被达标判据弹回 Extract …
+#
+# 两份硬证据（同一局）：
+#   ① `17:26:59 → 17:27:01`：Evacuate 只活了 **2 拍**（日志 `t=2`）就判"信号全没了"；
+#      `17:27:35 → 17:27:38` 又一次 **`t=1`**。
+#   ② 可同一局的 `17:27:05~17:27:29`（≈24s）里，**同样两个信号连续稳定存在**、
+#      箭头 bearing 一路 -140°→-1° 平滑收敛 ⇒ 说明 ①那两次不是"到终点"，
+#      而是**短暂丢失**（转向/遮挡/HUD 读数抖动）。
+#   ⇒ 真正的错不在"丢失就停"，而在**丢了 1 拍就交还 Explore**（`Evacuate` 原来无条件
+#     `return "Explore"`），而 `Explore` 的达标判据**每拍都在**、立刻弹回 Extract ⇒
+#     白开合一圈地图（实测 5~7s/圈），**永远走不到 Submit**。
+#
+# 修法 = 两条互补、都挂在本块总闸后面：
+#   · `signal_grace_sec`：信号消失要**连续**这么久才认（期间留在 Evacuate 里停住等它回来）；
+#   · `remember`：`MapNav` **点成过**导航按钮 = 本局"正在撤离"（记在 `ctx.evacuating`）⇒
+#     `Explore` 不再重开地图（否则回来就被弹回 Extract）；信号一回来**直接回 Evacuate**。
+#   ⚠️ **可回退**：`enabled=False` → 两条都不生效 = **旧行为，一个字节都不变**（D006）。
+#   ⚠️ 兜底：撤离记忆会让 Explore 一直不重开图，若导航其实失效（人走岔了）会**卡死**，
+#      所以有 `remember_retry_sec` —— 超过这么久没走到提交 → 清记忆、重开图重试一次。
+EVAC = dict(
+    enabled=True,             # 总闸（False → 旧行为：信号一丢就走、达标就重开图）
+    # 信号（眼睛/箭头）消失后**连续**多久无信号才交还 Explore（秒）。
+    # ★ 为什么不是 0：真机 t=1/t=2 那种**短暂丢失**占多数（同局另有 24s 连续稳定段）。
+    # ★ 为什么不是几十秒：真到终点时全局 `poll_settle`（结算界面）与本状态的
+    #   settle/submit 判据会接手，宽限太久只会白等；4s ≈ 主循环 90 拍，够跨过一次转向。
+    signal_grace_sec=4.0,
+    # Explore 记住"导航按钮点成过" → 不重开地图（掐掉「达标 → Extract」弹回环）。
+    remember=True,
+    # 撤离记忆兜底：点成导航后超过这么久还没走到 Submit → 清记忆、允许重开图重试。
+    # ★ 90s：正常撤离链（开图+走过去+提交）远小于它，但"人走岔/导航失效"能被它救回来。
+    remember_retry_sec=90.0,
+)
+
+# ---------- 可交互物（门 / 箱子）：按 F 开箱开门 ----------
+# 判据实现在 core/interact.py（含完整依据链），这里只放**时序参数**。
+# ★ 两类触发方式**故意不同**（最容易改错的一处）：
+#     门  = **边沿**：按一次 → 提示不消失就不再按（电平会把门反复开/关）
+#     箱  = **电平**：徽章还在就按（开箱靠连续点按推进度）
+# ⚠️ 帧率基准 ≈22.5Hz（1 帧 ≈44ms）；下面全是**秒**，改完记得回看 core/interact.py。
+INTERACT = dict(
+    door_cd=1.2,          # 门的两次按 F 冷却（开门有"环转一圈"的动画，别连点）
+    chest_cd=0.6,         # 箱子的两次按 F 冷却（开箱动画多快能吃掉一次按键·未标定）
+    chest_stale=1.5,      # 徽章结论超过这么久没刷新 → 当"没有徽章"（别用旧结论）
+    # ★★★★★ 2026-10-05 凌晨：**开箱空间去重**（产出链真因）★★★★★
+    #   真机实锤（HANDOFF ⑤b）：`_p10` **Loot 29 次**却与 `_p9`（4 次）同为背包 **1200**
+    #   ⇒ **重复按 F 是空转**；对照 `run_gpu_test`（Loot 13 次 → **18000**，开箱位置
+    #   各不相同）⇒ **开箱位置去重**是产出主线的关键。
+    #   ⇒ 同一位置（±`chest_dedup_px`）、近 `chest_dedup_sec` 秒内已按过 ⇒ 跳过。
+    #   ⚠️ **可回退**（D006）：`chest_dedup_px<=0` ⇒ 关闭去重（旧行为）。
+    #   ⚠️⚠️ **默认关闭**（2026-10-05 教训）：开一个箱子要**连续按 F 推进度**，
+    #      去重会把这些正常连按也判成"重复"⇒ **箱子开不完**（比空转更严重），
+    #      且打挂 `Loot 连按 6 次 → 收手` 的既有钉子。真正的空转是"**离开后回来**"
+    #      再按同一箱子，需要**位置变化检测**才分得开，现有实现分不开 ⇒ **默认关**，
+    #      保留代码供精确方案用。
+    chest_dedup_px=0.0,    # 箱子位置去重的像素阈值（**0=关闭**，见上）
+    #   ⚠️ **时间窗别设太大**（2026-10-05 教训）：开一个箱子要**连续按 F 推进度**，
+    #      窗口太大（如 30s）会把这些正常连按也判成"重复"⇒ 开箱开不完、
+    #      还打挂 `Loot 连按 6 次 → 收手` 的既有钉子。5s 足以隔开"离开后回来"的空转。
+    chest_dedup_sec=5.0,   # 去重时间窗（秒）：期内同位置不重复按（>5s 才算"回来空转"）
+    chest_poll=0.5,       # 徽章匹配的采样间隔（21.4ms/次 → 占空比 ~4%，后台线程跑）
+    pickup_poll=2.0,      # 「可拾取」面板 OCR 的节流间隔（127ms/次 → 占空比 ~6%）
+    # ---------- ★★ 「可拾取」面板 → 按 F 拾取（2026-10-01 新增，室内产出通路）----------
+    # 为什么必需（真机第 10 局实锤，`logs/_f10_frames/frame_00034~00047`）：
+    #   面板连续开 **9 帧（≈45 秒）**，内容一直是「旧衣架 x1｜价值 **1200**」，
+    #   而角色**一步都没做** —— 旧代码只把这个面板当"护栏"（`should_engage` 直接
+    #   return False），**没有任何人按 F** ⇒ 室内产出恒为 0、最终迷失。
+    # 语义：`hud.PickupReader` 命中 = **面板已弹出** = 我正站在可拾取物前，
+    #   此时 `F` 才是"拾取当前项"（否则 F 是别的交互）。
+    # 触发方式 = **电平**（同箱子；与门的边沿触发相对）：面板还在就继续按。
+    # ⚠️ **可回退**（D006）：`pickup_enabled=False` ⇒ 逐字节回到"只当护栏"的旧行为。
+    pickup_enabled=True,
+    pickup_cd=1.0,        # 两次"拾取按 F"的冷却（秒）—— 拾取没有开箱那种长动画
+    pickup_give_up=6,     # 连按这么多次面板仍在 → 判定"这一下没用"并收手（防死循环）
+    # ★ 2026-11-29 真机缺陷（201403.log 20:18:05-06）：开箱按 F 两次后徽章立刻消失，
+    #   但箱盖动画与「可拾取」面板弹出需要 ~1~2.5s，且 pickup_poll=2.0s 来不及重查，
+    #   旧 Loot 1s 就退回 Explore → GlobalRoute 直接切撤离，产出归 0。
+    # ★ 2026-12-03 154123 真机实测：上锁古董柜要 ~5.5s（约 23 下 F）才弹「可拾取」面板，
+    #   3.0s 仍偏短 → 第 1 箱开完未捡就退回全局路线。放宽到 6.5s 覆盖 5.5s 开箱 + 连续拾取。
+    #   D006 回退：chest_post_pickup_wait_sec=0.0 关闭留等；=3.0 恢复 154123 之前的旧窗口。
+    chest_post_pickup_wait_sec=6.5,   # 开箱徽章消失后留在 Loot 等「可拾取」面板的最大秒数（0=关闭；3.0=旧窗口）
+    chest_post_pickup_poll_sec=0.4,   # 开箱后等待/连续拾取期间的加速 OCR 间隔（秒；<=0 用 pickup_poll）
+    loot_max_ticks=320,   # 在 Loot 里最多待 320 拍（@25Hz 约 13~14s，含 5.5s 开箱 + 连续拾取）→ 交还 Explore，防卡死
+    chest_give_up=6,      # 连按这么多次箱子仍在 → 放弃并抑制一段时间（防假阳性连按）
+    # ★ 2026-12-01 lead（210342 问题② · D006）：开箱链。首次接近按 F 触发开箱后会出现
+    #   「开启箱子的新交互/拾取列表」F 徽章或右侧面板；旧逻辑把新交互当第二个箱子/假阳，
+    #   连按 6 次即 give_up 退回全局路线 → 卡死。True=新徽章位移>chest_chain_new_badge_px
+    #   视为链推进重置计数，徽章消失后仍按 chest_post_pickup_wait_sec 留等面板；
+    #   是否按固定次数收手由 chest_progress_no_giveup_enabled 控制（见下）。False=旧 6 次收手。
+    chest_chain_enabled=True,
+    chest_chain_max_acts=12,
+    chest_chain_new_badge_px=120.0,
+    # ★ 2026-12-01 lead（122816 问题 · D006）：开箱不是点击，是键盘连续按 F 把进度条推满。
+    #   True=开箱链只要箱徽章还在就不按固定 12 次 give_up，保留 chest_cd / loot_max_ticks /
+    #   徽章消失留等面板作为有界闸；False=旧 chest_chain_max_acts 次数收手。
+    chest_progress_no_giveup_enabled=True,
+    # True=Loot 异常交还 Explore 且本状态按过箱子 F 时，先按 ESC 取消仍激活的交互，
+    #   防右上「取消 ESC」还挂着导致角色被锁死、WASD 全失效；False=旧行为（不按 ESC）。
+    chest_cancel_esc_on_exit_enabled=True,
+    # ★ 2026-12-01 lead（143153 F 连按提速 · D006）：主循环 LOOP_TICK=0.04（25Hz），
+    #   chest_cd=0.6/pickup_cd=1.0 要等 15~25 拍才按一次 F，进度条推得太慢。
+    #   开箱链启用时 _policy 构造即用 0.18/0.30；False=逐字节回退旧冷却（不引入点击）。
+    chest_progress_fast_enabled=True,
+    chest_progress_cd_sec=0.18,
+    pickup_fast_cd_sec=0.30,
+    # ★ 2026-12-02 220447 真机复盘（开箱徽章抖动）：徽章消失后的 post_wait 留等窗口里，
+    #   箱盖动画/「可拾取」面板常晚 1~2s 才弹出；留等期间**按 chest_cd 继续点按 F**
+    #   推箱盖进度（面板一弹出立即转拾取，仍严格在 post_wait 后退出）。
+    #   D006 回退：False = 徽章消失后静默留等、不再按 F（逐字节回退旧行为）。
+    chest_keep_pressing_on_badge_gap=True,
+    # ★ 2026-12-03 154123 真机（D006 可回退）：「可拾取」面板 `[F] @(1582,373)` 弹出后
+    #   仍要按 F 才真正拾取；旧逻辑只等 OCR 门、不认面板 → 6.5s 空等，退出 Loot 时按 ESC
+    #   还误弹游戏设置页。True=命中面板 [F] 徽章区立即触发 poll_pickup 并标记已拾取。
+    #   D006 回退：False = 恢复旧行为（只等 OCR 面板文本，不识别 [F] 徽章）。
+    chest_panel_badge_confirm_enabled=True,
+    # 1920×1080 实拍「可拾取」面板 [F] 按钮区（中心 (1582,373)）—— 命中即可拾取。
+    chest_panel_badge_box=(1530, 330, 1625, 420),
+    # ★ 2026-12-03 154123 真机（D006 可回退）：Loot 退出前若背包价值较进状态时已上涨，
+    #   直接确认已拾取、免按 ESC（ESC 会弹游戏设置页）。False = 旧行为（照旧按 ESC 取消交互）。
+    chest_bag_delta_confirm_enabled=True,
+    give_up_sec=8.0,      # 放弃后的抑制时长（秒）：这段时间不再进交互状态
+    # ★★★ 2026-10-03（主人："进室内后就别出门了"）：**大门只在撤离时开** ★★★
+    #   真机观察：脚本把角色从大门又跑出室外，前面走的路全白走。
+    #   主人澄清（2026-10-03）：大门 = **进出各开一次**、室内部分空间的门要**手动交互开**
+    #   ⇒ 门本身不是"重复空转"，但**非撤离时不许开大门**（开了就出楼）。
+    #   地图上**有大门图标** ⇒ 由 `kind == "gate"` 识别（`core/interact.py` 的门分类）。
+    #   撤离时由 `tasks.states._policy()` 同步 `ctx.evacuating` 恢复开门。
+    #   ⚠️ **可回退**（D006）：`gate_only_when_evac=False` ⇒ 旧行为（大门随时可开）。
+    gate_only_when_evac=True,
+)
+
+# ---------- 游戏设置页误触识别与 ESC 退出（220447，D006 可回退） ----------
+# 220447 真机复盘：Explore 中偶发误开游戏设置页（「退出战斗 / 退出游戏 / 脱离卡点」），
+# 角色被锁在设置页里空转。`core.hud.SettingsPageReader` 双锚识别后补按一次 ESC。
+# D006 回退：esc_on_detect=False ⇒ 不识别、不按 ESC（逐字节回到旧行为）。
+SETTINGS = dict(
+    esc_on_detect=True,   # False = 关闭设置页自动补按 ESC（旧行为）
+    poll_sec=2.0,         # Explore 中检测最小节流间隔（秒）
+)
+
+# ---------- 槽1 上方血量识别与 E 技能回血（220447，D006 可回退） ----------
+# 220447 真机复盘：槽1 上方血量数字（`core.hud.HpReader`）≤ 阈值时点按一次 E 回血；
+# 冷却防连按；开全览地图（画面被遮挡）时跳过检测。
+# ★ 2026-12-03 154123 真机：开图期间旧逻辑完全跳过检测，左上角血量 40→15→4→1 全程失明，
+#   撤离途中阵亡。用户要求血量 <= 50 及时按 E；开图态用 `core.hud.MapHpReader` 读左上角
+#   血量，命中后先关图再按 E（见 map_hp_* 键）。
+# D006 回退：enabled=False ⇒ 不识别血量、不按 E（逐字节回到旧行为）。
+HEAL = dict(
+    enabled=True,         # False = 关闭血量识别与自动按 E 回血
+    hp_threshold=50,      # 血量 <= 该值触发点按一次 E 回血（154123 用户口径：50 就要回）
+    poll_sec=1.5,         # Explore 中检测最小节流间隔（秒）
+    cooldown_sec=15.0,    # 两次按 E 回血之间的冷却（秒，防连按）
+    # ★ 2026-12-03 154123（D006 可回退）：开全览图期间用 MapHpReader 读左上角血量；
+    #   False = 关闭开图左上角监测，退回仅关图检测（逐字节旧行为）。
+    map_hp_enabled=True,
+    map_hp_poll_sec=2.5,              # 开图 NAV_WALK 期间左上角血量 OCR 节流间隔（秒）
+    map_hp_heal_wait_sec=0.6,         # 关图按 E 后等待技能生效的短停时长（秒）
+    map_hp_heal_cd_confirmed_sec=75.0,  # 按 E 后血量上升采用的冷却秒数（匹配游戏 ~90s 技能 CD，防反复开关图）
+    map_hp_heal_cd_retry_sec=20.0,    # 按 E 后血量未上升/读不出时的重试冷却秒数（防单次被吞后永久不重试）
+    e_cd_reader_enabled=True,          # 识别右下角 E 技能冷却数字，冷却中不再反复关图/按 E（D006 False=旧行为）
+    e_cd_box=(1688, 956, 1764, 1028),  # 1920×1080 右下角 E 按钮冷却数字框
+)
+
+# ---------- 开局维修物品（`core.lobby.LobbyRepair`）----------
+# 主人 2026-09-27 15:47 的原话流程：「点击背包 - 维修全部 - 确认 - 点左上角返回」。
+# 全链**先 OCR 认出界面才点**，认不出一个点击都不发（D008 不盲点）。
+# ⚠️ 维修是**阻塞**流程（全屏 OCR 1.7s × 多步，实测约 10~30s）—— 大厅阶段没有实时性
+#    要求，所以放在 `Prepare.update()` 里同步跑是安全的；跑完那一拍不点按钮，下一拍再点。
+# ⚠️ 金额每局不同 → `max_spend=None`（不设限，主人 2026-09-27 18:0x 明确要求）。
+REPAIR = dict(
+    enabled=True,         # 关掉 = 跳过维修，直接点「开始推演」
+    max_spend=None,       # 墨迹花费上限；None = 不设限（弹窗上是多少就修多少）
+    timeout=90.0,         # 整条链的兜底超时（秒）—— 超了就放弃（返回大厅由下一拍接手）
+    # 失败证据帧落盘目录（相对 IDV-auto 根）；None = 不存
+    evid_dir="logs/lobby_repair",
+)
+
+# ---------- 导航决策层（`core.nav.NavBrain`）----------
+# ★ 取代 `Explore._do_search` 的**盲扫**（转圈+乱走）：改成"开地图 → 看我在哪/箱子在哪
+#   → 决定往哪走"。核心是**自校准**：不依赖（尚未落地的）朝向判据，而是
+#   "走一小步 → 再开图看玩家标记往哪动了" → 直接测出"前进键在地图上的方向"。
+# ⚠️ 地图读数（`hud.MapReader`）是**新机制**，首次真机使用前必须先跑 `tools/nav_probe.py`
+#    标定（每次开图是否稳定读到 player/chests）—— 见项目铁律"拿到样本前不许凭猜写判据"。
+#
+# ★★★ 2026-10-01 **`MAP_VIEW_MYPOS_GATE`：视图门总开关（D006 灰度，当前 False）** ★★★
+#   背景：`MapReader.read()` 曾有个回归让 `out["player"]` **恒为 None**
+#     （`blobs = self._gold_blobs(img)` 顶掉了赋值；HEAD 里该行是**在**的）。
+#     修好之后，"能读到 player"的分支**首次**会在真机上被走到，而下游
+#     `entry_node` / `node_nav` / `nav` 三条链路**从未跑过那些分支**。
+#   同时实测确认：**全览视图也画玩家标记**（只是约 0.4×，area 60~340 vs 我的位置 400~1400），
+#     旧注释"全览不画玩家"是错的。但全览那段面积带的**假阳率尚未标定**
+#     （手头没有"全览且人不在关卡"的帧）⇒ 拿全览盘心去寻路/判进楼**有假阳风险**。
+#   本开关 = "是否只认 `view == 'myloc'` 的盘心"：
+#     False（**当前默认**）→ 修 bug 但**不新增约束**，三条链路按老样子跑；
+#     True              → 只认「我的位置」视图（更严，**待真机灰度后再开**）。
+#   ⚠️ 打开前必须做：真机跑一局，确认 `player` 读数稳定可靠（`tools/nav_probe.py`）。
+#   ⚠️ 改这一处即可，三个模块都读它（避免各写一份而漏改）。
+MAP_VIEW_MYPOS_GATE = False
+
+NAV = dict(
+    # ★ 2026-09-29 **开闸**（D006 灰度纪律：数据源已真机验证通过）。
+    #   本局实拍 `logs/nav_probe_20260929-095336.json`（关在卡片内、人已在关卡里）：
+    #     闸 found 1/1 ｜ **player=[1079,487]** ｜ **宝箱 1 个 [[1453,748]]** ｜ 暖棕房 4
+    #   人工复核存帧 `logs/nav_probe/nav_01_found1.png`：金色光晕=玩家、淡紫小箱=大宝箱，
+    #   与读数逐像素吻合 ⇒ `MapReader` 的输出**可直接驱动决策**。
+    #   ⚠️ 可回退开关：改回 False 即恢复纯盲扫（一个字节都不变）。
+    enabled=True,
+    open_key="g",         # 开/关地图的键（实测：G 是**开关**，开图时人物照样能走）
+    open_wait=0.8,        # 按 G 后等地图画完的时长（秒）—— 动画/淡入
+    sample_min_gap=4.0,   # 两次采样之间至少隔这么久（秒）—— 开图会遮视野，别太频繁
+    # ★★ 2026-09-30 **零靶自适应冷却**（真机实锤，`logs/run.log` 00:46:52~00:47:26）：
+    #   34 秒里开了 **8 次图**（每 4 秒一次、每次开+关 2~3 秒），**每次都是「宝箱图标 0」**
+    #   ⇒ 全白开；更糟的是**开图把 `_do_search` 的拍数切成碎片** ⇒ 那一局
+    #     `寻路扫描` **44 次** : `寻路前进` **3 次**，角色**原地转圈、钻进死角（主人："被石头卡住"）**。
+    #   根因：地图上的宝箱图标**要先探索到才显示**（鸡生蛋），未探索区域必然读到 0。
+    #   ⇒ 连续 `zero_cool_after` 次零靶 → **冷却 `zero_cool_sec` 秒完全不开图**，时间全给走路。
+    #   ⚠️ **可回退**：`zero_cool_after=0` → 永不冷却（旧行为一个字节不变，D006）。
+    zero_cool_after=3,    # 连续几次"零靶"开始冷却
+    zero_cool_sec=45.0,   # 冷却时长（秒·基准）
+    # ★★ 2026-10-01（主人反馈"室外那段路还是一顿一顿"）：
+    #   零靶冷却**指数退避**：45 → 90 → 180 → 360s 封顶；**读到靶复位回 45s**。
+    #   为什么：室外未探索区域必然空读数，固定 45s 会永远循环「开3次→冷却→再开」，
+    #   5 秒一次开关图，每轮都打断 W 长按 ⇒ 顿挫感换了个形式还在。
+    #   ⚠️ **可回退**：`zero_cool_backoff=False` → 固定 45s（旧行为，D006）。
+    zero_cool_backoff=True,
+    calib_move_ticks=12,  # 自校准"走一小步"的时长（帧 @22.5Hz ≈0.53s）
+    walk_ticks=45,        # 朝目标前进一段的时长（帧 ≈2.0s）
+    arrive_px=45,         # 地图上离目标这么近就算到了（像素）—— 地图缩放下的经验值，待标
+    max_steps=8,          # 单次导航最多迭代几步，超了交还 Explore（防卡死）
+    turn_gain=0.35,       # 依据"走一步看位移"算出的转角 → 转过去（1.0 = 一次转到位）
+    # ---------- 「我的位置」按钮：★ 2026-09-29 **再次推翻**，这次**打开**它 ----------
+    # ⚠️ 这段注释被推翻过两次，别再只凭一次实验就下结论（项目教训 #13：**负结果先看有没有被污染**）。
+    #   ① 第一次误判："必须点它才读得到 player，且只认图标、点文字无效"
+    #      —— **污染源**：那次点击时**角色还没进关卡**，地图上根本没玩家标记，
+    #        点哪颗按钮都不会有变化 ⇒ 无效实验。
+    #   ② 第二次误判（反过来）："G 打开的视图本来就是「我的位置」，不需要切换"
+    #      —— 只在**一次**进关卡后测过（player 2/2），样本太少。
+    #   ③ ★ 本次真机（2026-09-29 下午，`tools/evac_probe.py`）拿到**同一个活局里
+    #      「两种视图都出现过」**的成对证据：
+    #        `logs/evac_probe/map_00.png` = **「我的位置」**：金黄像素 **585**、
+    #            玩家圆盘面积 518 @(1081,469) → `MapReader.player` 读得到；
+    #        `logs/evac_probe/tl_02.png` = **「全览」**：金黄像素 **0**
+    #            → **地图上真的不画玩家**（不是被 `min_area=400` 滤掉，是像素为 0）。
+    #      而 `MAP_OPEN_GATE`（右下按钮组模板）对**两种视图都给 1.000**，分不出视图。
+    #      ⇒ 地图一旦停在「全览」，`NavBrain` 就**永远**读不到 player → 误判"人没进关卡"
+    #        → `BREAKOUT` 瞎走 → 撞进死角（主人："卡在门的边缘，在那个角度进不去"）。
+    #   ④ 本次修的**主因**其实是"开图/关图没闭环"（见 `core/nav.py::_wait_map`），
+    #      但视图这条是**独立的第二刀**，所以一并打开。
+    #   ⚠️ 落点来源（**2026-10-02 已修正**）：原值 (1819,1035) 是对这帧做 OCR（`OCR_PANEL`）
+    #      取「我的位置」**文字框**（x 1754..1885 / y 1018..1052）中心得的 ——
+    #      **和「全览」一样踩了"点文字不生效"的坑**。真机双向实测（`tools/probe_view_btn.py
+    #      --cycle 2`）证明：点**图标** (1820,980) 才真的切到「我的位置」（帧变为 B 态，
+    #      与初始帧差 18205px，且两次点击**逐像素完全相同**＝可复现）；文字中心不生效。
+    #      ⇒ 改为图标中心 (1820,980)，与 `MAP_UI["my_location"]` 同源同值。
+    #   ⚠️ **失效代价有界**：点不动 → `player` 仍为 None → 走的是**和以前一样的**
+    #      「miss → BREAKOUT」老路径，不会更坏。所以这一刀是**只赚不赔**。
+    #   ⚠️ **仍需一次活局复核"点了到底切没切"**（真机在关卡里、地图停在「全览」时测）。
+    mypos_icon=(1820, 980),
+    view_wait=0.6,        # 切视图后等重绘（秒）
+    # ---------- 穿门（出不了出生/准备房间时的主动脱离）----------
+    # ★ 背景（2026-09-29 两局真机）：`LobbyWait` 靠 OCR `in_raid` 判"已进局"，
+    #   但**出生/准备房间也有局内 HUD** → 误判 → 角色其实还在封闭小房间里，
+    #   Explore 盲扫只能在里面打转（300s 卡住 9~20 次、探索目标 0/15000、Loot 0 次）。
+    #   判据：**地图上有没有玩家标记**（准备/等候房间没有地图坐标，不画玩家）。
+    breakout_ticks=55,    # 每轮直走几拍（≈2.4s @22.5Hz）；撞墙会提前转
+    breakout_rounds=6,    # 最多走几轮（每轮走完回 IDLE 重开图确认）
+    stuck_th=2.5,         # 撞墙判据：64x48 灰度帧差低于此值 ⇒ 判定撞墙（同 Explore）
+    stuck_after=20,       # 起步宽限拍数（≈0.9s）：刚走 1 拍画面还没变化，别当撞墙
+    stuck_cd=30,          # "撞墙转向"后的冷却拍数（≈1.3s）—— 画面静止时帧差也≈0，
+                          #   不加冷却会在加载/卡死时**疯狂转圈**
+    close_wait=0.35,      # 关图后等画面恢复（秒）—— **关了必须重抓帧**，否则 HUD 判据读到地图
+    # 关图的**兜底键**：连按两次 G 仍关不掉 → 改按 ESC。
+    # ★ 依据：地图界面**右上角那个 X 旁边就写着 ESC**（`logs/evac_probe/map_00.png`），
+    #   且 `IDV_KEYS["cancel"]="esc"`、`SCANCODE["esc"]=1` 都在表里。
+    #   为什么要兜底：G 一旦被吞（动画期/焦点），"地图开着 + 我们在拖动"就是
+    #   主人看到的「一直划到地图最左边」。宁可多一条通道，也不要永久卡在地图上。
+    close_key_fallback="esc",
+    # ---------- ★★ 位移测量来源（2026-10-01 修「室内零产出」的根因）----------
+    # 病（真机第 10 局 `logs/_f10.log` 实锤）：`NavBrain` 一直用**玩家标记的屏幕位移 ΔP**
+    #   当"我走了多远"，而**室内「我的位置」地图是「相机跟随玩家」的滚动视图** ——
+    #   玩家标记被钉在屏幕固定处（同局三帧恒为 (1087,540)），ΔP **恒为 0**
+    #   ⇒ 6 次采样里 5 次误判「位移≈0（卡住或贴墙）」→ 退回随机盲扫 → 室内产出 0、结果迷失。
+    # 证据（三重独立测量，原始数字见 `logs/_diag_indoor_root_cause.json`）：
+    #   ① **相位相关**测同局三帧的内容平移 = (+47.7,-32.5) → (+108.4,-133.6)，
+    #      与**暖棕房间框**位移 (+47,-34) → (+109,-134) **逐像素吻合**；
+    #      0→2 帧累积一致性 **0.0px**；平移对齐后残差 1.73 vs 不对齐 3.68（对齐确实更优）。
+    #   ② **ECC** 给欧氏旋转 **-0.19°**、仿射缩放 x1.0031/y0.9966
+    #      ⇒ 室内视图**不旋转、不缩放** ⇒ 纯平移模型成立，相位相关是正确的估计器。
+    #   ③ **室外对照**（`logs/wasd_map_gt/03_cal_w→05_cal_a`）：内容平移 **(0,0)**
+    #      而 ΔP = **(-64,-91)** ⇒ 室外**视窗固定、ΔP 有效**。
+    #   ⇒ 结论：**室内外是两种不同视图语义**，两个信号**互补**：
+    #        · 相机跟随（未顶到地图边界）→ 内容位移有效、ΔP≈0
+    #        · 视窗固定（室外 / 顶到地图边界）→ ΔP 有效、内容位移≈0
+    #      「取模长较大者」这条融合规则在两种情形下都自动选中对的那个，
+    #      且**两个都≈0 时**正确地判成"真的没走动"（真卡住仍能抓到，不伪报）。
+    # ⚠️ **可回退**（D006）：`shift_source="delta_p"` ⇒ 逐字节回到改动前的行为。
+    #   "auto"（默认）/ "delta_p"（只用玩家标记）/ "content"（只用内容位移，诊断用）。
+    shift_source="auto",
+    # 相位相关的**置信下限**：低于它认为这一对面板不足以估位移 → 退回 ΔP。
+    #   ⚠️ 实测有效样本的 resp 落在 **0.44~0.59**（含"内容完全不动"的 0.587），
+    #     所以这个门槛只能滤掉彻底退化的情形（纯黑/无纹理），**不要**当成强判据 ——
+    #     真正的判据是"两个来源谁模长大"（见 `core/nav.py::fuse_shift`）。
+    content_min_resp=0.20,
+    # 单次位移的**物理上限**（像素）：超过它认为是相位相关的假峰，丢弃。
+    #   实测室内三帧最大 172px；给到 500 留足余量，同时挡住乱跳的假峰。
+    content_max_px=500.0,
+    # ---------- ★★★ 不可达靶拉黑（2026-10-01）----------
+    # 病（`logs/_f11.log` 12:04:44~12:06:25，≈100 秒同一个死循环）：
+    #   开图 → `目标(1136,537)·room 距离 50px` → 朝目标前进 → `位移≈0（卡住或贴墙）`
+    #   → 退回盲扫 → 盲扫走回同一处 → 看门狗 L1/L2/L3（**32 次**）→ 再开图 → **同一个靶**
+    #   关键读数：这 100 秒里 `寻路前进` **2 次** vs `跟线` **180 次**、`僵死触发` **32 次**；
+    #   靶中心在 (1081,607)~(1136,537) 之间游走（同一个暖棕房间块的 bbox 中心随块形状变），
+    #   距离恒在 50~76px，**从未进入 `arrive_px=45`**。
+    #
+    # ⚠️ 为什么"只靠地图识别"救不了这个卡点（离线实测，见 `docs/p2_map_recognition_verdict.md`）：
+    #   ① frame_00170 面板 y=481 行逐像素：房间地板 x546~687 / 亮描边 x687~696 /
+    #      走廊 x700~800 —— 玩家与靶**同在这个暖棕块内**，直线穿越的非可走像素 **= 0**；
+    #   ② 扫 (V上限 × 闭运算核) 80 组参数 × 32 帧，`blocked` **恒为 0**
+    #      ⇒ 不是阈值/核没调好，是**游戏地图根本没画那根栅栏**；
+    #   ③ 世界帧 frame_00174 显示角色站在**二楼木栏杆平台**上 ⇒ 真障碍 =
+    #      ①场景栏杆（地图不画）+ ②楼层高差（2D 俯视投影表达不了）。
+    #   ⇒ 唯一有效判据是**行为证据**（不依赖障碍是否在地图上可见）。
+    #
+    # 回退口径（D006）：`fail_block_after=0` ⇒ `is_blocked` 恒 False、一条都不拉黑，
+    #   `_pick_target` 行为与改动前**逐字节相同**。
+    fail_block_after=2,       # 连续几次"位移≈0"（走一段却没动）就把这一带的靶拉黑
+                              #   ⚠️ 不第 1 次就拉黑：单次可能是淡入/被挡/无纹理的偶发，
+                              #      拉太快会把**能走到的靶**误拉黑（退化成只剩盲扫）
+    fail_block_px=90.0,       # "同一处"的距离容差（px）—— 靶中心在同一块内游走 ±40px，
+                              #   容差必须大于它，否则一个都拉不掉
+    fail_block_sec=90.0,      # 拉黑有效期（秒）；到期自动重新可选（别永久废弃一片区域）
+    fail_block_max=12,        # 名单上限；满了丢最早过期的那条（防无限增长）
+)
+
+
+# ---------- ★★★ 夜视仪（Alt）：进楼后自动开一次（`core/nightvision.py`）----------
+# 需求源头（主人 2026-10-01 真机原话）：
+#   「……问题在于卡在了一个房间的栅栏处，不能只靠地图雷达，也要靠地图识别才行，
+#     **而且夜视仪没有打开**」
+#
+# 离线复核：**不是"没生效"，是整条链根本不存在**。全仓扫 `.py`（`logs/_grep_nv.py`）
+#   找夜视仪 / `alt`，只有三类命中，**没有一个在局内**：
+#     core/input.py:104   `IDV_KEYS["torch"] = "alt"`   ← 键位表（没人用）
+#     core/hud.py:1763    `class NightVisionReader`     ← 只读判据
+#     tools/selftest.py   `test_night_vision`           ← 只跑 `pngshots/` 样本
+#   `logs/_f11.log` 里 `alt` / `夜视` **零命中**；`Explore._arm_weapon` 只按了 `4`。
+#
+# 判据沿用 `hud.NightVisionReader`（已标定，**别自己另发明阈值**）：
+#   ① 夜视仪是**只作用于 3D 世界**的全屏色调增益，不透明 HUD 一个像素都不变
+#      ⇒ 判据只能取世界区，且能用 HUD 白字当光度基准除掉采集增益漂移；
+#   ② **单帧判定不了**（亮场景关灯 ≈ 暗场景开灯，信息论上不可分）
+#      ⇒ 唯一可靠判据 = **按 Alt 前后的相对变化**（实测 ×1.303，阈值 `NV_RATIO_ON=1.12`）。
+#   ⚠️ 归因保护（`tools/selftest.py:2577` 记过这个坑）：**开嗅盒也让世界区变亮**
+#      （实测 ×1.14 ≥ 阈值）⇒ 采样窗口内嗅盒状态一变就不下结论。见 `plan_enable`。
+#
+# 触发时机（主人指定）：「**进楼后（首次 indoor 判定成立）立即开一次，之后不再动**」。
+#   `indoor` 由 `tasks/states.py::Explore` 给：`ENTRY_NODE["enabled"]=True` 时用
+#   `ctx.entry_node_done`（= 项目里唯一"已独立确认进楼"的信号，定义就是"开图已经不是
+#   室外那张图"，语义与 indoor 判定完全重合）；关掉时退化成"进局即开"（刻意，
+#   注释里写明，不是漏判）。
+#   ⚠️ **不做**"按世界亮度判暗了才开"：单帧亮度已证不可分，且没有真机样本能定
+#      "多暗算暗"⇒ 按 D018（薄样本的空档可能是巧合）先不做。
+# ⚠️ **可回退**（D006）：`enabled=False` ⇒ `Explore` 一次都不调它，一个字节都不变。
+NIGHT_VISION = dict(
+    enabled=True,
+    key="alt",          # 键位三处一致：`core/input.py:104` torch="alt"、
+                        #   `hud.py:1557` 槽位注释「alt = 夜视仪」、`core/sniff.py:48`
+    settle=0.45,        # 按完 alt 之后等画面重绘（秒）—— 全屏色调曲线要几帧才铺满
+    sample_n=5,         # 每次采样抓几帧取中位（`NightVisionReader.sample` 口径）
+                        #   ⚠️ 别调到 1：本判据余量只有 ~2.6×（×1.303 vs 阈值 1.12），
+                        #      单帧会被淡入/火焰闪烁污染
+    max_try=3,          # 有界重试；用尽**诚实停用**（绝不改成"假设它开了"）
+    retry_sec=3.0,      # 两次尝试之间至少隔这么久（别连环按 alt —— 它是 toggle）
+)
+
+
+# ---------- 节点式地图导航（`core/node_nav.MapWalker`）----------
+# ★★★ 2026-09-30 主人指定的**新架构方向**（需求源头，原话）：
+#   「我明白了，这样，我们做**节点式的程序**，现在这段**从准备房间（无雷达）走到室外，
+#     再走到建筑物内**的**单独做一个节点**，这样就不会受什么指引线、什么宝箱影响，
+#     而且**室外是没有怪物的**，不用担心」
+#   「不能纯靠盲走，**就用地图走**，**可以开着地图操纵 WASD 移动角色**
+#     （只是**打开地图时不能移动视角**），也就是说只要**雷达没有卡死**，
+#     理论上来说**一次就能走到门**」
+#
+# ── 为什么它比旧的"开图→关图→盲走→再开图"强（真机实锤）──────────────
+# `Explore._do_search` 的旧模型是**盲扫**：原地转 120px ×N → 走一段，
+# **不看位置**、只靠画面帧差判"动了没"。真机后果（`logs/run.log` 00:16~00:19）：
+# `寻路扫描` **44 次** vs `寻路前进` **3 次**、`僵死` 7 次、背包峰值 0 ——
+# 角色**原地打转、钻进死角**（主人："卡在室外的石头旁"，帧 `logs/_now5.png`）。
+# ⇒ 新模型换成**绝对位置闭环**：地图上读得到"我在哪"，误差每拍可测、可缩小。
+#
+# ── 本班真机验证（证据目录 `logs/wasd_map_gt/`，含 README）────────────
+# ① **地图开着按 WASD 角色真的会移动** ✔（准备房间 `player=None` → 开图连按 W 12s
+#    → `player=(908,557)` 出现，真的走出了准备房间；推翻了我"按键会被 UI 吃掉"的担心）
+# ② **WASD → 地图位移 = 世界轴固定映射**（不是相对视角）：
+#      W→x+ / S→x− / A→y− / D→y+   （地图 y 向下为正）
+#    ⚠️ 与主人原话「**地图是从左到右的，一路按 W 直走就能到**」完全吻合。
+# ③ **闭环可行**：184px → 7px，**6 步收敛**（`logs/nav_probe/node_poc_end.png`）。
+# ④ **地图布局固定**：三帧两两 NCC = 0.936~0.990 ⇒ 地标可当绝对参考。
+#
+# ⚠️ **可回退**：`enabled=False` → 本模块不被调用，旧盲扫路径一个字节不变（D006）。
+NODE_NAV = dict(
+    enabled=True,
+    # ★★ 2026-10-01（主人真机反馈"室外走一步停一步"）：**行进间复读**。
+    #   旧行为（False）= 每步「按住 0.8s → 松 → 等 0.35s → 读图 → 再按」，
+    #   W 占空比仅 ~45% ⇒ 一顿一顿。True = **按住不松**，每拍复读地图、
+    #   方向不变就继续按，方向变了才换键（精度不降，按键不中断）。
+    #   ⚠️ **可回退**：`continuous=False` → 旧行为一字不变（D006）。
+    continuous=True,
+    # 到位判据：地图上离目标这么近就算到了（像素）。
+    #   实测依据：每步位移 ≈39px（2.5s），取 40 ≈ "一步之内"；POC 实测收敛到 7px。
+    arrive_px=40.0,
+    # 死区：**单轴**误差小于它就**不按键**（避免在目标附近左右横跳）。
+    #   25 是实测收敛值（与 arrive_px=40 配合：对角线时由 arrive_px 兜住）。
+    dead_px=25.0,
+    step_sec=1.2,          # 每拍按住方向键的时长（秒）—— 实测 1.2s 约走 39px
+    settle_sec=0.35,       # 松键后等画面稳定再复读（防读到"上一帧的玩家位置"）
+    max_steps=24,          # 单次走位最多几拍（超了交还调用方，防卡死）
+    max_miss=3,            # 连续几次读不到玩家标记就放弃（"雷达没画出来"）
+    # ---- 卡死判据（主人前提是"**雷达没有卡死**"，所以要能发现它卡了）----
+    stuck_steps=4,         # 连续几拍位置没变 → 判"被挡住 / 雷达卡死"
+    stuck_px=3.0,          # "位置没变"的像素容差
+    sidestep_sec=1.0,      # 走不动时**垂直方向侧移一步**绕障的时长（秒）
+    max_sec=90.0,          # 整段兜底超时（秒）—— 任何情况都不会无限走
+    # WASD → 地图轴 的映射（**标定值，别乱改**；换分辨率/改键位才需重标）
+    key_map=dict(x_pos="w", x_neg="s", y_neg="a", y_pos="d"),
+)
+
+# 节点 1：主人已确认 ASK2 的 4（右上方墙角入口）。黄色框中心不是可走点。
+# 以下点取自 01_prep_no_player 真彩原图，实际目标每拍经双锚平移校正。
+# 路线和末段控制参数是待真机验收方案，不是已完成的标定结论。
+#
+# ⚠️⚠️ **2026-09-30 昼（E 班）先关过一次闸，同日补完出口边后又开回来**。
+#   关的原因**不是我猜的**，是用可执行实验跑出来的**硬死锁**
+#   （`logs/_mapref/verify_entry_exit.py`；那条记录留在下面，别删 —— 它是本次修复的成因）：
+#     `ctx.entry_node_done` 当时**没有任何地方写 True** ——
+#       `Prepare.enter` 只写 False、`Explore.update` / `EntryNodeState.update` **只读**；
+#       本该置位的 `core.entry_verify.EntryVerifier` 自称"不写 entry_node_done"，
+#       且**没有任何实例化点**（孤儿模块）。
+#     而 `EntryNodeState.update` 当时末尾是**无条件 `return None`**，
+#       唯一出边 = "下一拍 entry_node_done 为真" ⇒ **环路无出口**。
+#     实测：门交互完成（await_confirmation）与节点失败（failed）两条路径，
+#       各跑 25 拍，轨迹都是 `EntryNode` 一条直线，`abort` **零次**。
+#   ⇒ 当时开闸（True）会让出准备房间后**永久停在 EntryNode**：Explore 的探索/开箱/跟线
+#     一次都不跑、背包恒为 0、撤离链不可达 ⇒ **产出归零**，正好打穿主线。所以先关回 False。
+#
+#   ★★ 同日**补完出口边后重新开闸**（主人：「先补完首入楼节点再跑」）。补的三件事：
+#     ① `EntryNodeState._verify_tick` —— 门交互完成后**真的写** `ctx.entry_node_done=True`：
+#        自己开图 → `EntryVerifier` 两帧独立确认（本人玩家标记 + 导航至出口按钮）→ 关图复读；
+#     ② `EntryNodeState._fail_or_retry` —— **失败出边**：有界重试（`MAX_FAIL=2`）→
+#        超限**交还 Explore**（绝不永久停在节点）；
+#     ③ 回归：`tools/selftest.py::[48]` 的动态钉子 + `tools/test_entry_fsm.py` 的
+#        `test_entry_node_failure_*` / `test_entry_node_verifies_and_completes`。
+#   ⚠️ **进楼判据（主人 2026-09-30 原话，这是验收标准）**：
+#     「**按下交互键转一圈即可认为进入建筑物，并且打开地图已经不是室外地图。**」
+#     ⇒ 两条**都要**成立：① 门进度环完成；② 开图后**不再是室外那张图**。
+#   ⚠️ **真机跑之前请记住回退开关**：`main.py run --entry-node off` 一行回退到关闸行为，
+#     不必改代码、不必重跑回归。节点在真机上**一次都没跑过**，现场随时可能要退
+#     （`--stop-after-entry` 可以只跑这一段就收工，省局）。
+ENTRY_NODE = dict(
+    enabled=True,
+    landmark_roi=(590, 130, 1660, 940),  # 右墙会移出 MAP_PANEL，单独扩大地标区
+    #   ★★★ 2026-09-30 真机（第 6 局）后新增：**允许"唯一性达标"的锚单独定位**。
+    #     事故形状（`logs/_f7_frames/`，**同一次开图**连续 19 帧，双锚 offset 恒定）：
+    #       帧 43 player x=1414 → 右墙 0.977 ✅ 喷泉 0.951 ✅
+    #       帧 44 player x=1454 → 右墙 0.949 ✅
+    #       帧 45 player x=**1490** → 右墙 **0.548 ❌**（喷泉仍 0.951 ✅）
+    #     截图证实：玩家黄盘 + 视野扇形**正压在右墙双门形上** —— 锚被自己挡住。
+    #     而门外点就在那个方向上 ⇒ **越靠近门，右墙锚必然被遮挡**（结构性，不是偶发）。
+    #     ⚠️ 但 `read()` 在第一个不达标锚处短路 ⇒ **活着的喷泉锚根本没人问**
+    #        ⇒ 逼近 3 次全部 `steps=0`「同帧地标无法定位目标（零移动）」。
+    #     ⚠️ 也别用 pin 兜：`_close()` 关图时必须清 pin（视窗平移发生在两次开图之间），
+    #        而逼近必须"关图读提示 → 开图定位"来回切 ⇒ 每次都是新开图，pin 用不上。
+    #
+    #   ⇒ 修法 = **不短路 + 单锚唯一性闸**：判据取 `margin = 峰值 − 次峰`（次峰屏蔽
+    #     峰邻域 ±12px）。为什么是它而不是"分数高"：帧 45 右墙锚**分低但峰位对**
+    #     （argmax 仍是 (104,34)，与活锚一致）—— "分低"与"位置错"是两件事。
+    #     实测（`logs/_mapref/diag_anchor_margin.py`，正样本 19 帧 + 负样本 40 帧）：
+    #       喷泉上弧   正 [0.477,0.477]（跨帧恒定） ｜ 负 [0.000,0.028] ⇒ **完全不重叠**
+    #       右墙双门形 正 [0.046,0.315]            ｜ 负 [0.000,0.052] ⇒ **重叠，禁用**
+    #     ⇒ `solo_margin` **逐个锚**授权，只给余量足够的喷泉锚；右墙锚**明确不给**
+    #       （它一旦被遮挡，既没分数也没唯一性 ⇒ 本帧就是不可信，只能靠活锚）。
+    #     ⚠️ 单锚定位仍是**本帧算出来的**（不是沿用旧值）⇒ 不违反"不得按单个锚猜目标"
+    #        的原意，只是把"证据"从"分数"换成了更强的"峰的唯一性"。
+    #     ⚠️ `solo_anchor_enabled=False` ⇒ 逐字节恢复"第一个不达标锚处短路"（D006）。
+    anchors=(
+        dict(name="右墙双门形", template="templates/map_outdoor_rightwall_pair.png",
+             base_xy=(1385, 410), threshold=0.90),
+        # 只取右上弧，避开 POC 中玩家扇形遮住圆环左侧的已知样本。
+        # `solo_margin`：被别的锚拖累时，允许它**单独**定位所需的最小"峰−次峰"。
+        dict(name="喷泉上弧定位锚", template="templates/map_outdoor_fountain.png",
+             base_xy=(1130, 370), threshold=0.87, solo_margin=0.30),
+        # ★ 2026-11-27 主人确认：真机入口帧喷泉锚响应 0.884，旧 0.90 会误判
+        #   “同帧入口定位失败”并让 EntryNode 两连败、GlobalRoute 不接管。
+        #   0.87 仍高于该帧负样本（<0.70），先按此放宽；若要回退改回 0.90。
+    ),
+    anchor_agree_px=3.0,
+    solo_anchor_enabled=True,
+    # ★★ 2026-09-30 真机纠正（主人现场原话，别再改回去）：
+    #   「哎呀，你跑错门了，跑到右上角那里了，**是右边中间的门才对**！」
+    #   「没错，就是那个位置，**中间那个凹进去的就是大门**」
+    #   旧值 `(1250,182)` 的 **y=182 在地图上方**（地图 y 向下为正）——
+    #   那指的是**右上角外墙上的缺口**，不是建筑物入口。真机实测（14:36）：
+    #   节点老老实实走到了那里，然后"等门提示"等不到（**那一带根本没有门**），
+    #   两次重试后按有界失败交还 Explore（没伪报进楼 —— 这条判据是对的）。
+    #
+    # 新值的来由（**量出来的，不是猜的**，`logs/_mapref/analyze_door_area.py`）：
+    #   · 右墙厚带 abs x≈1406~1443；门形就在这条带上；
+    #   · `x=1435` 列剖面：亮段 y **459~466 / 471~545 / 550~557**
+    #     ⇒ 上下两个凸起之间那段**凹陷 = 门本体**，中心 **y≈508**
+    #     （主人说的"中间那个凹进去的"正是这里）；
+    #   · `x=1360` 列剖面只剩顶墙 `(252,252)` ⇒ 门外西侧那一片是**通的**，
+    #     `y=508` 从 x≈1000 一路到墙根都没有遮挡。
+    #   ⇒ 门外点取门正西侧 40px：**(1395, 508)**（给 `gate_arrive_px=8` 留余量）。
+    gate_outside_base=(1395, 508),
+    # 航点：先对齐到门所在的那条横带（y=508），再一路向东到门外点。
+    #   ⚠️ 中间点 (1270,508) 是**纠偏用**的：`x≈1273` 处有两条**断开**的竖墙
+    #     （y 165~258 与 y 760~910，`struct_map.py` 实测），y=508 这段是通的；
+    #     留一个中间点便于"走歪了下一拍就拽回来"。
+    #
+    # ★★★ 2026-10-01 新增首点 (940,508) —— 修「墙角死循环」（跨帧实测，非推演）★★★
+    #   事故形状（`logs/_speed.log` 00:16:03~00:21:37，**同一局重复约 20 轮**）：
+    #     卡住4拍 → 绕障 a(0px，被墙) → 绕障 d(+18px 沿墙滑动，被判"奏效")
+    #     → 回走位 → 又用**同一个误差向量**朝东撞同一堵墙角 → 净位移≈0 → 再卡4拍 …
+    #     最终 `abort 地图行走步数达到上限（步100）`。位置锁死在 base(948,565)。
+    #   根因不是"绕障力度不够"，而是**路径在斜插墙角**：
+    #     `tools/diag_waypoint_clear.py`（99 帧室外图计数聚合，`MIN_WALL_PX=60`
+    #     长核过滤掉喷泉虚线圆环）量出三条硬事实：
+    #       · 内墙 base x=966~971，其**开口 y=(458,559)，中心≈509**；
+    #       · 旧路径包络 x∈[640,1055] y∈[495,585] **有墙**：x905~909 y561~584
+    #         —— 卡死点 (948,565) 正落在这段墙的延长线上，**斜穿必撞**；
+    #       · 新路径四段包络（635→905→1055→1270→1400，y 495~520）**全程无墙**。
+    #   ⇒ 把"斜穿墙角"换成"**先在墙西侧对齐开口高度，再向东平穿开口**"：
+    #       起点 → (940,508) → (1050,508) → (1270,508) → (1395,508)
+    #     `(940,508)` 的 6px 邻域在 99 帧里**命中 0 帧**（完全开阔）。
+    #   ⚠️ **只新增、不改动**后面三点：(1050,508)/(1270,508)/(1395,508) 是第 7 局
+    #      （`cd8d838`）真机跑通过的路径，一个数都不动。
+    #   ⚠️ 新点的 y 与 `gate_outside_base[1]`、开口中心 509 **三者同源**（都是 508 一带）
+    #      —— 这正是"航线与开口轴线重合"的依据，别单独调其中任何一个。
+    #
+    # ★★ 2026-10-01（主人）：检查点**两版并存**，A/B 验证后择优。
+    #   · `waypoints_base` = **稳定版**（4 点，第 7 局跑通过 + 防墙角死循环，一个数不动）
+    #   · `waypoints_slim` = **精简版**（3 检查点，主人指定：铁门中 / 喷泉 / 门口）
+    #       —— 去掉 (1270,508) 纯纠偏点、补喷泉点 (1130,508)（喷泉锚 x=1130、开口轴 y=508）；
+    #       **保留 (940,508) 首点**（防"墙角死循环"，见上面的跨帧实测）。
+    #   · `waypoint_set` = 用哪版："stable"（默认，现行为）｜"slim"（精简版）。
+    #   ⚠️ 精简版**尚未真机验证**；若更快且不掉死循环陷阱就转正。
+    waypoints_base=((940, 508), (1050, 508), (1270, 508), (1395, 508)),
+    waypoints_slim=((940, 508), (1050, 508), (1130, 508), (1395, 508)),
+    # ★★ 2026-10-02 **slim 转正**（A/B 真机对照，主人定的流程）：
+    #   · stable（4 点）：室外段 **70s**（`logs/run_stable.log`）
+    #   · slim（喷泉 3 检查点 + 奔跑）：室外段 **51s**（`logs/run_slim.log`）—— **快 27%**
+    #     且 0 abort、仅 2 次绕障、4 检查点全中、没掉进 (940,508) 防的那个墙角死循环。
+    #   ⇒ `waypoint_set="slim"` 转正；stable 版保留（`waypoints_base` 一数未动），
+    #     `waypoint_set="stable"` 一行可回退（D006）。
+    waypoint_set="slim",
+    arrive_px=25.0,
+    # ★★★ 2026-10-03（C+A）修「贴墙角卡死」—— 主人拍板方案 C+A ★★★
+    #   事故形状（`logs/_p8.stdout.log` 15:28:2x~15:28:44）：EntryNode 点 1 连续 5 次
+    #   卡死在 `base(952,458)`、绕障离不开，节点 2/2 失败 ⇒ 掉进室外盲扫 **13 分钟**。
+    #   真因**已 ground truth 直量**（`tools/diag_entry_stuck.py`，`frame_00023`）：
+    #     · 屏幕 x=1070 一条**竖直连续 334px** 的实墙（y 204~538）→ base `x≈967, y∈[123,457]`；
+    #     · 玩家 `base(952,458)` **贴在墙的下端点**（墙底 457）；
+    #     · 与下方「内墙 x=966~971、开口 y=(458,559)、中心≈509」完全吻合，
+    #       也与 2026-09-30 的 `base(953,458)`（`core/node_nav.py:167`）是**同一世界点**。
+    #   ⇒ 不是"选键错"（本局标定正交 91°、健康），是**向北漂出了开口**：
+    #     走到点0 时 base y=491（在开口内）→ 走向点1 途中 y 掉到 424~458 → 撞墙。
+    #
+    # 【C】首点"到位"还要 **y 落在开口安全带内**，否则不推进点 1（防"没对齐就冲"）。
+    #   安全带取开口 (458,559) 的**中段** (470,545)：离两侧边界各留 12~14px 余量，
+    #   足以吸收走位漂移（实测漂移可达 30px+，但起点已在中段时不会再滑出去）。
+    #   ⚠️ **可回退**（D006）：`gate_align_enabled=False` ⇒ 逐字节旧行为（只看 dist）。
+    gate_align_enabled=True,
+    gate_align_y=(470.0, 545.0),
+    # 【A】卡住绕障时**先朝开口中心拉**，别原地蹭墙。
+    #   `escape_pull_y` = 开口中心（= 上方 GAP_MID，两者同源，别单独调）。
+    #   `escape_pull_min_px`：偏离超过它才触发"拉"（= 不干扰正常绕障，只管"偏出开口"）。
+    #   ⚠️ **可回退**（D006）：`escape_pull_enabled=False` ⇒ 候选顺序回到旧序列。
+    escape_pull_enabled=True,
+    escape_pull_y=508.5,
+    escape_pull_min_px=25.0,
+    # ★★ 2026-10-02（主人判据）：**角色雷达贴着门 = 已到门口，直接交互**。
+    #   旧值 8px 要求"雷达几乎压在门外点上"⇒ 永远差一点 ⇒ 触发"等提示→逼近"
+    #   循环 3 轮（每轮开图 6 步），全是多余动作。
+    #   30px ≈ 雷达圆盘直径量级 —— 贴着门就算到位，交给门提示/F 交互收尾。
+    #   ⚠️ **可回退**：改回 8.0 → 旧行为（D006）。
+    gate_arrive_px=30.0,
+    # ★★★ 2026-10-04（主人拍板「并存」）：**区域识别兜底** ★★★
+    #   真因（logs/_q2.stdout.log）：全局锚点「右墙双门形 响应 0.468 < 0.900」
+    #   ⇒ 硬件级定位失败 ⇒ 交还 Explore，角色一直进不了楼。
+    #   主人的区域编号图给了第二条路：**认出「我在哪个区域」就能确认已在室内**。
+    #   ⚠️ **并存**（不是替换）：锚点成功仍走锚点（精确、已验证）；
+    #      区域识别精度 85.7%（core/region_id.py）不是 100% ⇒ 只在锚点**失败**时兜底。
+    #   ⚠️ **可回退**（D006）：`region_fallback=False` ⇒ 逐字节旧行为（失败就交还）。
+    region_fallback=True,
+    dead_px=9.0,
+    step_sec=0.80,
+    min_step_sec=0.15,
+    gate_max_step_sec=0.40,
+    control_px_per_sec=32.0,  # 仅用于有界缩短脉冲，下一拍仍以实测位置纠偏
+    settle_sec=0.25,
+    max_sec=180.0,
+    max_steps=100,
+    max_player_miss=3,
+    max_stuck_steps=4,
+    stuck_px=3.0,
+    # ★★ 2026-09-30 真机（第 6 局）后改：`door_wait_sec` 10 → 4。
+    #   为什么能砍：气泡是**状态型 HUD**，不是定时弹出 —— 在范围内就一直在，
+    #   所以 `_door_tick` 读到 `present&kind=gate` 就**立刻按 F**（不经过这个等待）；
+    #   这个等待只决定"没读到提示时，盯多久才认定它不来"。
+    #   实测正面样本（`pngshots/p1_door2/s01_183004__进入建筑大门（交互气泡）.png`）：
+    #     `present=True kind=gate kind_score=1.0 icon_bright=0.313` ⇒ 判据没问题，
+    #     差的只是"没贴近"。既然马上要靠逼近**改变位置**，长等就是纯浪费。
+    #   ⚠️ 这条与 `max_sec` 是一套的：上一局 79s 预算里有 30s 花在空等上。
+    door_wait_sec=4.0,
+    door_gone_need=2,
+    # ★★ 2026-11-29 真机实证（17:29 进楼按 F 未起进度环 → `_door_sent` 锁死）修法：
+    #   大门前曾发 1 次 F 但游戏未起进度环（可能轻微未停稳/弹窗刚出现未吃完输入），
+    #   只要后续帧仍见 `present=True & kind="gate" & active=False` 且尚未起过环
+    #   （`not _saw_active`），允许按间隔有界补按 F（不解除室内门/已起环门的边沿护栏）。
+    #   D006 可回退：`door_retry_max=0` 逐字节恢复旧单发行为。
+    door_retry_max=3,
+    door_retry_interval_sec=1.5,
+    # ★ 2026-12-04 修 `logs/local_normal_route_20261204_133111.log`（13:32:57~13:33:20）：
+    #   PC 端进楼大门进度环只闪 ~0.1~0.25s（`121553.log` 五局均只采到 1 拍），
+    #   主循环可能整拍漏采 `active=True` ⇒ `_saw_active` 恒 False ⇒ 13:32:59 重试
+    #   按 F 后角色已瞬移进楼（`133309_fsm_013_EntryNode.jpg` 站在绿0红毯上），
+    #   节点却拒转 `await_confirmation`，在室内连开 4 次图匹配室外锚失败
+    #   （`右墙双门形 0.375 < 0.900`）→ `entry_node_done=False` 退回 Explore 盲扫。
+    #   ⇒ 开启后允许兜底：已按 F + 门提示连续消失满 `door_gone_need` 拍 + 距最近
+    #   按 F 满 `door_missed_ring_probe_delay_sec` 秒时，开图一次**只读**探
+    #   「室内出口按钮」（仍需 EntryVerifier 两帧独立确认，绝不伪报进楼）。
+    #   D006 可回退：`door_missed_ring_probe_enabled=False` ⇒ 逐字节恢复旧行为。
+    door_missed_ring_probe_enabled=True,
+    door_missed_ring_probe_delay_sec=1.0,
+    # ★★★ 2026-09-30 真机（第 3 局）后新增：**到门外点后提示不出现 → 有界逼近**。
+    #   真机事实（`logs/_f3.log` 19:30，**第一次走到门外点**）：
+    #     · 34 步走到"门外点"，`gate_arrive_px=8` 判到位；
+    #     · 随后 `at_gate` **等了 10 秒**（`door_wait_sec`）全程 `present=False` → 判失败；
+    #     · 但同一时刻的局内画面里**大门就在正前方**
+    #       （`logs/_mapref/frame44_judge_drawn.png`：画面左侧双开木门）；
+    #     · 判据区 (1441,631)-(1497,708) 最大亮度只有 76~120（阈值 200），
+    #       放大后是**右侧石柱底座**；全帧匹配手形图标最高 0.685 且落在画面顶部
+    #       ⇒ **门提示压根没出现**（不是判据位置算错）。
+    #   ⇒ 两种可能，都不许猜：① 还不够近；② 这个门的提示位置/形式与判据不符。
+    #   改法：等满 `door_wait_sec` 后**不要立刻失败**，而是**有界地再逼近几步**
+    #        （每步 = 开图走位一小段 → 关图 → **复查提示**）；用完全部次数才诚实失败，
+    #        并把每步读数写进日志 —— 下一局就能拿到"多近才出提示"的样本。
+    #   ⚠️ **有界**是硬要求（同绕障）：绝不无限逼近。
+    door_approach_max=3,      # 最多再逼近几次（0 = 关掉，恢复"等满就失败"）
+    door_approach_px=16.0,    # 每次再朝门的方向前进多少**地图像素**
+    door_approach_sec=0.5,    # 每次逼近脉冲的时长上限（秒）
+    # ★★ 2026-09-30 真机（第 6 局）后新增：**逼近必须用自己的到位阈值与步数上限**。
+    #   为什么：`NODE_NAV.arrive_px=40` 比 `door_approach_px=16` **还大** ⇒ 目标一设好
+    #   就判"已到达"，`steps=0` 一步不走（形状：第 6 局日志 22:12:51 `steps=0`）。
+    #   ⚠️ 这是**第二道**拦路的坎：第一道是地标定位（单锚唯一性闸已修）。
+    #   取 4px：比 `gate_arrive_px=8` 更严 —— 逼近就是要真的挪过去，不是原地判达标。
+    door_approach_arrive_px=4.0,
+    #   步数上限：16px 的路按每拍最多 ~13px（`control_px_per_sec=32` × 0.4s）算，
+    #   4 拍够走 50px 有余；留 6 拍容忍绕障/复读消耗。
+    door_approach_max_steps=6,
+    # ---------- 每局方向自校准（`core/entry_node.EntryNode._calib_tick`）----------
+    # ★★ 2026-09-30 16:24 真机（run 3）事故后的修法，**成因别删**：
+    #   固定映射 `KEY_AXIS`（W→东）**只在一局的相机朝向恰好对齐地图轴时成立** ——
+    #   按 W 的位移方向 = **相机前方**，而相机在开图前刚被 `EnterGate` 转过
+    #   （run 3 日志 16:23:56~58 净 +21°）。实测两局同一个键差 43°：
+    #     POC（凌晨）w=(+77,+13) 东偏南 9.6° ｜ run 3 w 角 ≈ −34° 东偏北 34°。
+    #   后果：脚本以为一路向东，其实斜向东北 ⇒ **两次撞死在同一世界点**
+    #   （base(953,458) / 重试后 base(953,501)，地图视窗平移已扣除 ⇒ 不是偶发）。
+    #   ⇒ 开图后**就地量两拍**（按 W、按 D 各一段短脉冲，读玩家位移方向），
+    #     由 `node_nav.resolve_vectors` 用正交模型裁决，再交给 `plan_keys` 选键。
+    # ⚠️ 量不出来**照样往下走**：回退 `keys_for`，行为与引入前逐字节相同（D006）。
+    # ⚠️ 探针**只发 WASD**（主人：「打开地图时不能移动视角」）。
+    calib_enabled=True,
+    calib_probe_sec=0.60,     # 每拍探针时长（秒）；太短量不准，太长浪费时间
+    calib_min_px=6.0,         # 探针位移小于它就算"没量到"（贴墙/被挡）
+    calib_angle_tol_deg=25.0,  # 实测 W 与 D 的夹角偏离 90° 超过它 ⇒ 信 W、D 取正交推导
+    # ★★ 2026-09-30 真机后新增：**标定量不到就换个位置再来一次**（有界）。
+    #   为什么必须（已确证，两个独立证据）：
+    #     · 真机第 2 轮 `W 位移 3.0px 不足 6` —— 角色**正贴着墙**，按 W 被挡住；
+    #     · 受控四方向实验 `w` 走 7px、`a` 走 16.5px（`s`/`d` 都是 39px）⇒ 也被挡了一半。
+    #   探针现在是在**原地直接开跑**的 ⇒ 起步位置可能正好贴着障碍。
+    #   挪一步换个位置再来，成本很低（一次 0.6s 脉冲）。
+    # ⚠️ 只对"两拍都量不到"重试；读不到玩家 / 没有锚**不重试**（换位置也白搭）。
+    calib_retry_on_fail=True,
+    calib_max_retry=1,       # 换位置重试几次（0 = 不重试，直接回退固定映射）
+    # ---------- 卡死绕障（`EntryNode._escape_tick`，2026-09-30 真机后新增）----------
+    # ★★★ 第一轮真机（18:37）在 base(1051,593) **连续 4 拍零位移** → 原设计直接 abort
+    #   （"停止，不盲目侧移穿墙"）⇒ 本局白跑。但同一次真机的**受控四方向实验**
+    #   （`logs/_mapref/f2_calib.json`）推翻了"这是方向错"的猜测：
+    #     · 斜走合成模型成立：w+d 实测 +53.4° vs 预测 +53.0°（差 0.4°）；
+    #     · 斜走速度惩罚仅 0.95~0.98（横向挪一步**很便宜**）。
+    #   ⇒ 方向本来就对，卡死是**障碍** ⇒ 改成"先有界地绕，绕不动才放弃"。
+    # ⚠️ **有界**是硬要求：当年 `Explore` 的盲扫就是"原地打转 5 分钟"（44 次扫描 / 0 产出）。
+    # ⚠️ 每试一步**必须复读位置**验证真的动了（D008 不盲点），不是按完就算绕过去。
+    escape_enabled=True,
+    escape_max_try=6,        # 总共试几步；试满仍不动 → abort（绝不无限乱走）
+    escape_step_sec=0.6,     # 每次试探的脉冲时长（秒）
+    escape_moved_px=8.0,     # 位置变化 ≥ 它才算"这一步真的动了"
+
+    # ★★★ 2026-10-01 新增：**同一位置反复卡死**判据（修 20 轮死循环）★★★
+    #   事故形状（`logs/_speed.log` 00:16:03~00:21:37，**同一局重复约 20 轮**）：
+    #     卡住4拍 → 绕障 a(0px 被墙) → 绕障 d(**+18px 沿墙滑动**) → 判"奏效"
+    #     → 回走位 → 又用**同一误差向量**朝东撞同一墙角 → 净位移≈0 → 再卡 4 拍 …
+    #   每一轮绕障**都"成功"了**（真的动了 18px），可**一步都没离开墙角**；
+    #   位置在 base(948,565) 与 (1037,559) 之间摆动，最终耗尽 `max_steps=100`。
+    #
+    #   ⚠️ 为什么**不用**"到目标距离必须缩短"当判据（我先想错的那个，记下来）：
+    #      正当绕障的本质就是"先横向离开障碍再绕过去"，过程中到目标的**直线距离
+    #      本来就会先增大**。加那条会**误杀正常绕障**，把能过的坎判成过不去。
+    #   ✅ 判据改成「**同一地点反复卡死**」：本次卡死点落在上次卡死点的
+    #      `escape_revisit_px` 内 ⇒ 计数 +1。它能杀死本死循环（真机卡了约 20 次），
+    #      又**完全不误杀单次正常绕障**（第 1 次行为不变）。
+    #   ⚠️ 这三条是**递进**的：第 1 次照旧 → 第 `escape_revisit_max` 次起**加"后退"**
+    #      （主人原话：「**但凡后退多一点再对准朝向就绕障成功了**」）→
+    #      到 `escape_revisit_abort` 次**诚实 abort 交还**（有界，绝不死磕）。
+    escape_revisit_px=40.0,      # 判定"还是同一处"的距离容差（px）
+    escape_revisit_max=2,        # 同点第几次起，候选里加「沿来路后退」
+    escape_revisit_abort=5,      # 同点连续几次仍没离开 ⇒ abort 交还
+    escape_revisit_abort_enabled=True,   # False ⇒ 关掉该兜底线（回退到现状）
+    escape_back_step_sec=1.2,    # 「后退」那一拍的脉冲时长（**比普通试探长**=退多一点）
+)
+
+
+# ---------- 开局「对准大门再走」（`tasks.states.EnterGate`）----------
+# ★★ 2026-09-29 主人 ground truth（需求源头，原话）：
+#   「开局的应对方式我认为还是**等倒计时结束了再走**，然后走之前**以准心为基准
+#     对准大门再走**，不然老是撞角落。」
+#   「等倒计时结束再走」= `LobbyWait` + `Explore._prep_hold` 那两重闸（都已落地）；
+#   「对准大门再走」= 本状态：**先转视角把传送门挪到准心，再按 W 直走过去**。
+#   为什么必须这么做（真机实证 `logs/run.log` 10:32 段）：门确实开了、`LobbyWait`
+#   也正确放行了，可 `Explore` 的盲扫一上来就乱转 → 面朝墙角时每拍都"撞墙"→ 转 90°
+#   → 再撞 …… 人卡死在**封闭的整备房间角落**（样本 `now2.png`）。
+#
+# 判据 = `hud.PortalReader`（真彩蓝色最大连通域）。标定证据与**适用范围**全写在
+#   `core/hud.py::PORTAL_BAND` 那段注释里 —— 改阈值/ROI 之前先回看那里。
+# ⚠️ **可回退开关**：`enabled=False` → `LobbyWait` 直接转 `Explore`（回到旧行为，
+#    一个字节都不变）。这是 D006 灰度纪律要求的形状。
+ENTER_GATE = dict(
+    enabled=True,
+    look_step_deg=35.0,     # SEEK：找不到门时每步转多少度（正=右转/顺时针）
+    look_max_steps=11,      # SEEK 最多几步（11×35°≈385°，保证扫满一圈）
+    align_dead_px=70,       # |门中心x − 准心x| ≤ 此值 = 准心已对上大门
+    align_max_step_deg=30.0,  # ALIGN 单拍最大转角（拖动上限，别一下拖过半个屏）
+    # ★★ 2026-09-29 夜场 C 班：**对准量纲修正**（真机实锤，`logs/run.log` 23:26:37~23:26:42）
+    #   旧算法（`tasks/states.py` 原文）：`deg = off * motion.deg_per_px`
+    #     —— 把「**屏幕像素**偏差」乘上了「**拖动像素**→度」的系数：
+    #        off=489 ⇒ 489×0.092 = 45°（再被 clamp 到 30°），可它实际只需要 **489/35 ≈ 14°**
+    #        ⇒ **2~3.4× 过冲** ⇒ 转过去 → 偏差反向 → 再转回来 → **无限震荡**
+    #          （真机症状：5 秒内转 16 次、偏差在 +489 ↔ -598 之间来回跳、**从未收敛**）
+    #   ⚠️ 这个 bug 一直被"IPC 转向根本不生效"掩盖着（前任记为「量纲未标定·3.4× 过冲」）；
+    #      换上 minitouch 让转向**真的生效**之后，它立刻变成了挡在进关卡路上的硬故障。
+    #   实测标定（同一段日志，四组独立一致）：**≈35 屏幕像素 / 度**（1920×1080 下）
+    #     +489 → -598 = 1087px / 30° = 36.2 ｜ +492 → -584 = 1076/30 = 35.9
+    #     +715 → -340 = 1055/30 = 35.2 ｜ +670 → -377 = 1047/30 = 34.9
+    #     （前任的独立数据也吻合：`转 -8°` 实测移 295px ⇒ 295/8 = 36.9）
+    #   ⚠️ 它是**投影关系**不是常量：换分辨率 / 改 FOV 都要重标。
+    px_per_deg=35.0,
+    align_gain=1.0,         # 换算后再乘一个增益（<1 更保守，防过冲；1.0 = 精确换算）
+    align_mode="px",        # "px" = 新算法（off/px_per_deg）｜"legacy" = 旧算法（可回退，D006）
+    align_max_ticks=40,     # ALIGN 最多几拍（≈1.8s @22.5Hz）→ 超了直接进 WALK
+    # ★★★ 2026-09-30 真机（第 4 局）后新增：**发完一条转向命令要等画面稳定**。
+    #   真机事故（`logs/_f4.log` 21:23:45~56）：`ALIGN` 在 **11.5 秒**里发了 **32 条**
+    #   命令，偏差始终在 **−85 ~ −292px** 之间振荡，**从未进入 `align_dead_px=70`**，
+    #   最后兜底超时、交还 `Explore` ⇒ **整局没走出准备房间**。
+    #   证据（`logs/_mapref/diag_align_osc.py`）：
+    #     · 相邻命令的间隔里 **20 次是 0 秒**，而一次转向要阻塞 0.25s
+    #       ⇒ 主循环在转向**还没走完**时就发了下一条；
+    #     · 命令符号与偏差变化方向 **17 次一致 / 14 次反向** ⇒ 反馈读到的是**旧帧**，
+    #       命令基于过期偏差 ⇒ 转过头 → 下一条又转回来 ⇒ **教科书式振荡**。
+    #   受控 A/B 实验（`logs/_mapref/exp_align_ab.py`，都从"故意转偏"的起点出发）：
+    #     · 连发：4 条命令、终点 −78px **未收敛**（轨迹 581→−146→180→−42）
+    #     · 等稳定：**2 条命令、0.59s 收敛**（轨迹 713→−56）
+    #   ⇒ 修正：ALIGN 发完一条命令后，**等到读数稳定**（或超时）再读/再发。
+    #   ⚠️ `align_settle_sec=0` ⇒ 恢复旧行为（逐拍连发，D006 灰度可回退）。
+    align_settle_sec=0.45,   # 发完一条转向后，最多等它稳定几秒（0 = 关掉，恢复连发）
+    align_settle_tol=4.0,    # 连续两次读数相差 ≤ 它就算"稳定"（像素）
+    align_settle_poll=0.10,  # 等稳定时的轮询间隔（秒）
+    walk_sec=3.0,           # WALK：按 W 直走的时长（≈能穿过整备房间的门）
+    walk_servo=True,        # WALK 期间**边走边微调**朝向（门还在视野里才修）
+    # ★★★ 2026-10-02 P0-1：**WALK 伺服的量纲修正**（与 ALIGN 同型 bug，此前漏在 WALK）。
+    #   真机实锤（`logs/run_viewfix6.log` 21:45:44~46，第 8 局）：WALK 3.2s 发了 10 条
+    #   微调，值在 **-1.00 / +1.00** 之间满幅来回跳，而门的面积 16813→16017 **几乎不变**
+    #   （角色净位移≈0，人一直在原地转）⇒ 3s 兜底没穿门 ⇒ 交还 Explore ⇒ `EntryNode`
+    #   在**准备房间**开图读到 `player=None` ⇒ 两连败 ⇒ 整局报废。
+    #   根因（量纲）：旧式 `cmd = 门的屏幕偏差px / TURN_PX_PER_CMD(120)`，然后 `_drive`
+    #   又把它乘回 120 ⇒ 等价于 `motion.turn(屏幕偏差px)` —— **把「屏幕像素」当成了
+    #   「拖动像素」**。两个系数的真实关系是：
+    #       屏幕 35 px/度（`px_per_deg` 实测） ｜ 拖动 0.092 度/px（`deg_per_px`）
+    #     ⇒ 拖动 1px 的视角效果 = 屏幕 0.092×35 = **3.22px**
+    #     ⇒ 旧式命令 **过冲 3.22 倍**：off=-35 → 命令让门移 +386px → 偏差反向 → 再转回来
+    #       ⇒ 教科书式振荡（真机微调值正是在 ±1 之间跳）。
+    #   ⚠️ 这与 ALIGN 段 2026-09-29 修的 `align_mode="px"` 是**同一个 bug**，
+    #      当时只修了 ALIGN、**漏了 WALK**（WALK 藏在 `_drive` 的乘法里，不易看见）。
+    #   修法：WALK 的修正也走**度** —— `deg = off / px_per_deg`，再由 `turn_deg` 换算成
+    #      拖动像素。`walk_servo_mode="legacy"` ⇒ 旧行为一个字节不变（D006 可回退）。
+    walk_servo_mode="px",   # "px"=新（off/px_per_deg 转成度）｜"legacy"=旧（off/TURN_PX_PER_CMD）
+    walk_gain=1.0,          # 新量纲下的伺服增益（<1 更保守，防过冲）
+    walk_servo_every=0.5,   # WALK 期间两次转向修正的最小间隔（秒）—— 0 = 每拍都发（旧行为）
+    # ★ 0.5s 的依据：一次 minitouch swipe 阻塞 ~0.25s，主循环 tick 40ms
+    #   ⇒ 每拍都发时"命令间隔≈0.29s"，反馈读到的仍可能是**上一拍那条命令之前**的帧。
+    #   取 0.5s = 单条命令耗时的 2 倍，留够"转向到位 + 重绘"的时间。
+    #   ⚠️ 它只影响**修正频率**，不影响按 W 前进（W 是**有状态**的键，按住就一直走）。
+    lost_need=2,            # 蓝带连续归 0 这么多次 → 判定"已穿过门、进了关卡"
+    # ★★ 2026-09-30 凌晨 **主人 ground truth**（推翻了"蓝带归 0 = 已穿门"这条）：
+    #   「没有玩家标记是因为你**还在准备房间（有倒计时那个）**，
+    #     只有**出了那个房间**才有**黄色角色雷达**」
+    #   ⇒ 出房间的**唯一可靠判据 = 地图上有黄色玩家标记** ⇒ 蓝带归 0 之后要**开图确认一次**。
+    #   真机代价（不确认的后果）：角色被交给 `Explore` 后在**准备房间里乱走** ——
+    #   `寻路扫描` 88 次 / `寻路前进` 0 次 / 背包峰值 60 / 地图 `player` 0/5。
+    #   ⚠️ 三态：读到=True（出去了）/ 开图成但没标记=False（**还在房间 → 回 SEEK 重来**）/
+    #      开图失败=None（**不下结论**，按旧逻辑交还 Explore）。
+    #   ⚠️ **可回退**：`verify_player=False` → 旧行为一个字节不变（D006）。
+    verify_player=True,
+    verify_max_rounds=3,    # 最多"走一轮→确认→没出去→重来"几次（别把整局耗在门口）
+    # ★★★ 2026-10-02 P0-1 续：**一轮直走走完不再无脑交还 —— 先做一次独立出门确认。**
+    #   真机问题（v6 第 8 局）：`walk_sec=3.0` 到点时门**仍在视野**（面积 16017）⇒
+    #   走的是「已直走 3.2s → 交还 Explore」这条**兜底边**，**一次确认都没做过** ⇒
+    #   角色还在准备房间就被交出去 ⇒ `EntryNode` 开图读不到玩家标记 ⇒ 两连败 ⇒ 整局报废。
+    #   ⚠️ 根因不是"确认没做"，是"**确认只在蓝带归 0 那一刻做**"：蓝带没归 0
+    #      ⇒ 这条唯一能证明"人真的出了房间"的判据一次都不跑 ⇒ 唯一的出边是兜底。
+    #   修法：一轮走满时开图确认一次（`nav.confirm_player` 三态）——
+    #      · True  → 真的出去了 ⇒ 交还 Explore（**成功**，哪怕是兜底边发现的）；
+    #      · False → **还在房间里** ⇒ 再走一轮（最多 `walk_extend_max` 轮，有界）；
+    #      · None  → 读不出（不下结论）⇒ 交还 Explore（**旧行为，一个字节不变**）。
+    #   ⚠️ 确认由 `nav.confirm_player` 做，它**自己开关图**（幂等只读）。开图期间主人明令
+    #      「不能移动视角」⇒ 本相位在开图前**先松手**，确认后强制重发一次前进键
+    #      （键盘有状态，松过就必须重按）。
+    #   ⚠️ **可回退**：`verify_on_walk_timeout=False` ⇒ 到点直接交还（旧行为，D006）；
+    #      `walk_extend_max=0` ⇒ 确认到"还在房间"也交还（只保留"提前确认成功"这一条好处）。
+    verify_on_walk_timeout=True,   # 一轮走满时先开图确认再决定（False = 旧行为）
+    walk_extend_max=2,      # 确认"还在房间"时最多再走几轮（0 = 不延长）
+    # ★★★ 2026-10-02 P0-1：兜底超时 **12 → 20s**（唯一的"绝不无限走"保证，仍是有界的）。
+    #   为什么要抬（算术，不是拍脑袋）：本状态现在**合法**的耗时上限 =
+    #     SEEK 扫视（v6 实测 ~4s；最坏 11×35°）+ ALIGN（~1s）
+    #     + WALK `walk_sec`×3 轮（3×3=9s，v6 只走 1 轮）
+    #     + 每轮一次开图确认 ×3（每次 ≈1.7s：open_wait 0.8 + 读 + close_wait 0.35）
+    #     ≈ 4 + 1 + 9 + 5 = **19s**。
+    #   ⇒ 12s 会在第三轮走路中间就把状态砍掉（等于白走），所以抬到 20s。
+    #   ⚠️ 它**仍然是有界的兜底**（"任何情况都不会无限走"这条性质不变）；
+    #      真要在门口耗更久的，说明门这条路本身不通，交还 `Explore` 让上游重判才对。
+    max_sec=20.0,           # 整段兜底超时（秒）→ 无论如何交还 `Explore`
+    # 进关卡后要做的收尾（走完门的下一拍）：什么都不做 —— 交给 `Explore`。
+    # ⚠️ 不要在这里开地图/读背包：那一拍 `Explore` 自己会做（且它有 `_prep_hold` 兜底）。
+)
+
+
+# ---------- 开局补齐道具（`core/loadout.py`）----------
+# ★★ 2026-09-30 凌晨 **主人 ground truth**：
+#   「购买的六件套肯定是正常的，肯定是因为你**输了一局又清空背包了**，
+#     **你每次输掉一局都得补**」
+#   ⇒ 补道具**不是一次性动作，而是每局开跑前的例行步骤**（和 `REPAIR` 维修同一个位置、
+#     同一个道理：`Prepare` 里"确认在大厅"之后、点「开始推演」之前跑一次）。
+#   缺了它：输一局 → 道具全掉 → 下一局没有嗅盒/信仰/烟炉/眼（**嗅盒是负重加速件**）。
+#   ⚠️ **可回退**：`enabled=False` → 一个字节都不走（D006）。
+#   ⚠️ **失败不阻断进局**：补不齐就记日志继续（和维修同一条口径）——
+#      卡在大厅比"少一件道具"更糟。
+#
+# ★★ 2026-09-30 主人第二次修正（原话）：
+#   「**你测室外的话就别买道具了**，要不然每次到时间都损失六个道具。
+#     **没有道具消耗就放心测吧**，等室内我们再买道具」
+#   ⇒ 理由是真的：**输一局道具全掉**，而室外段（准备房间→室外→门外）用不到
+#     任何一件道具（嗅盒是负载加速件、武器/信仰是局内用），所以每局买六件
+#     **纯属白亏墨迹**。⇒ 默认改成 **False**，等测室内/产出段再 `--loadout on`。
+#   ⚠️ 关掉**只影响"进局前买不买"**，**不影响**这两条（都已单独查过）：
+#      · 开局切武器 `_Base._arm_weapon` —— 独立通路，只按槽位键，空背包也无害；
+#      · 空背包模态框 `Prepare._confirm_empty_bag` —— 照常自动点掉，
+#        所以"背包为空 → 每局弹窗"不会让状态机卡在大厅。
+LOADOUT = dict(
+    # ★★ 2026-10-21（主人拍板）：**默认改 True**——项目已进入室内产出段
+    #   （start_at=31 绿4 路线 + 夜视仪需要道具），原"室外段别买"的前提已过；
+    #   输一局道具全掉（主人 2026-09-30 第一条 ground truth）⇒ 每局必须补。
+    #   六件套 = 73000 墨迹/局（3×8000 嗅盒 + 20000 信仰 + 4000 烟炉 + 25000 谎言之眼）。
+    #   ⚠️ **可回退**：`--loadout off` 显式关（室外纯导航实验时省墨迹，D006）。
+    enabled=True,
+    evid_dir="logs/loadout",   # 证据帧落盘目录（每一步失败都存帧，便于复盘）
+    # ★★★ 2026-10-21（主人拍板"开局前检查背包物品位置"）：
+    #   在**购买之前**先做一次**背包摆位**（`core/loadout.py::BagArranger`）——
+    #   收回仓库 / 从仓库加回 / 拖拽互换，**全部免费**（一分墨迹都不花）。
+    #   为什么必须摆在购买前面：实测（`logs/_m8.png`）**仓库里就有**谎言之眼×2、
+    #     上膛的猎枪×2 ⇒ 多数局**根本不用买**，先买就是白烧 45000 墨迹。
+    #   `arrange=False` → 一步都不走，退回"只购买"的旧链路（D006 可回退）。
+    arrange=True,
+    # ★★ 槽位**身份**校验收紧（`loadout.check(strict=...)`）：
+    #   原来槽 1~4 只判"占用"、**从不看名字** ⇒ 上一局遗留的串位永远发现不了，
+    #   实测代价：重复买了一份谎言之眼（25000 墨迹）。默认 True = 按名字比对。
+    #   `False` → 退回"只数占用"的旧口径（OCR 整页读不出名字时的应急让步）。
+    strict_slots=True,
+    # ★★★ 2026-10-21 主人拍板（原话）：
+    #   「你槽位都带满了，你只需要带前面两个就行了，其他撤掉，带了也出不来，浪费了」
+    #   随后澄清：「我这里的'带了也出不来，浪费了'的意思是，**目前我们脚本还不具备
+    #   跑完一局的能力**，你带进去不就浪费了吗」
+    #   ⇒ **真实理由**：脚本现在还跑不完一局（大概率失败收场），而**输一局道具全掉**
+    #     ⇒ 多带一件就是白亏一件。清单本来就只要槽 1/2 两件，槽 3~6 空着最省。
+    #   ⇒ True = 摆位时把清单外（槽 3~6）的道具**收回仓库**（免费、不销毁）。
+    #   ⚠️ **等全链路跑通（完整一局 + 成功结算）后应改回 False** —— 那时多带才有意义。
+    #   `False` → 保留槽 3~6 原样（D006 可回退）。
+    clear_extra=True,
+    # ---------- 商店跨页浏览与强制买齐门禁（2026-11-29，D006 可回退） ----------
+    # 商店商品扩容后，谎言之眼等被顶出「全部」首屏；按分类切页+滚屏补找，
+    # 并在 Prepare 强制校验买齐两件套（失败自动重试，耗尽拦截「开始推演」防空背包进局）。
+    shop_browse_enabled=True,
+    shop_scroll_max=2,
+    require_success=True,
+    max_retries=2,
+    retry_interval_sec=3.0,
+    # ⚠️ 没有"整条链超时"这个参数：每一步（开图/OCR/点击/结算）都有自己的超时与停手口径，
+    # 期望清单 = 主人指定（**顺序即槽位**：3 嗅盒落在槽 1/2/3、信仰落槽 4；
+    # 最后两件无顺序要求）。单一真源在 `core/loadout.py::WANT`，这里不再抄一份。
+)
+
+
+# ---------- 嗅盒（提神嗅盒）：**自动开 + 开了就跑**（`core/sniff.py`）----------
+# ★ 2026-09-29 主人指定「全自动：自动开 + 开了就跑」。依据是主人自己的四句原话：
+#   ① 「123 都是提神嗅盒，4 是武器」（槽位语义，每局固定）
+#   ② 「手持嗅盒时点左键 = 启用/取消嗅盒，**不是攻击**」
+#   ③ 「切武器会把嗅盒 buff 顶掉（**加速/免体力**消失）」
+#   ④ 「负重（大）时体力消耗越快、移速越慢 → 用提神嗅盒抵消体力消耗」
+#   ⑤ 「**开启嗅盒时应该要跑动才对，不然浪费了**」（看到真机后的反馈）
+# ⚠️ 动作链 = 按槽位键（幂等）→ 点左键（**toggle**）→ **复读校验**；
+#    「已开着 → 绝不碰」是结构性封堵（`core/sniff.py::plan_load_sniff`，有离线断言）。
+SNIFF = dict(
+    # ★★ 2026-09-29 主人第三次修正嗅盒策略（原话）：
+    #   「**嗅盒还是别开局开，只有负重的时候再开**，开局默认检测道具选择 4 号位的武器，
+    #     嗅盒只是**加速**，我们先测**无嗅盒的稳定路线**，再把加入嗅盒功能做成**可打开关闭的开关**。」
+    #   ⇒ ① **总闸默认关**：先跑"无嗅盒"的稳定路线，把探索/撤离链跑绿了再谈加速；
+    #      ② 开局手持 = **4 号位武器**（见 `WEAPON_ON_ENTRY`），不是嗅盒；
+    #      ③ 嗅盒永远只是"负重时的加速件"，不是开局必需品。
+    #   想开：把这里改成 True（或在 launch 脚本里覆盖），嗅盒链立刻生效（其余代码不用动）。
+    enabled=False,     # 总闸：关掉 → `Explore` 一次都不调（纯 cv2 读数也不读）
+    poll=0.6,          # 读数节流（`ItemSlotReader` 纯 cv2，单次实测 1.9ms）
+    settle=0.35,       # 按槽位键 / 点左键之后等界面反应的秒数
+    nochange_limit=2,  # 连续这么多次「点了左键却没读到黄条」→ 停用本链（不连按）
+    # ★★ 2026-09-29 真机实测后新增的两道「别把 buff 自己顶掉」的闸：
+    #   现象（`logs/live/run_breakout.log` 10:32:46 / 10:16:06 两处，一模一样）：
+    #     `✔ 已启用（槽1 黄条亮）` → **1 秒后** `★ buff 在 → 没了`
+    #     → 立刻又 `负重=medium → 换上嗅盒（按 1）` —— **按槽位键会切手持**
+    #     → 主人 ground truth：「**切武器会把嗅盒 buff 顶掉**」⇒ 开→被自己顶掉→再开，**白烧嗅盒**。
+    #   根因（离线实测）：`ItemSlotReader` 判据本身是**准的**（四条独立验证），
+    #     但**条会随耐久变短**（`bars_1.png` 实测槽1 只剩 **12 蓝像素** < `ITEM_BAR_MIN_PX=40`
+    #     ⇒ 判 `none`）。条长在阈值附近 → `active` 就地在 True/False 间抖
+    #     （10:32:20~42 **全程没有任何按键**，`active` 自己翻了 12 次）。
+    #     ⇒ 单看一拍就动手 = 拿噪声当信号。
+    #   修法：① `off_confirm` —— 必须**连续**这么多次读到"没开"才允许动手；
+    #        ② `hold_sec`  —— 刚开成功后的冷却期内**绝不重复按**（切手持就是自杀）。
+    off_confirm=3,     # `active` 连续报 False 这么多次才算"真的没了"（杀阈值抖动）
+    hold_sec=6.0,      # 成功开起来之后的冷却秒数（期内不重复按槽位键 / 不点左键）
+    # 触发档：负重达这两档才主动开。**想更激进**（几乎一直开）可加 "light"。
+    tiers=("heavy", "medium"),
+    weapon_slot="4",   # 武器槽 —— **绝不误按**（换上去也没用，还占着武器位）
+    # ★★ 2026-09-29 「别开局开」的两道新闸（真机 + 离线双证据，见下）：
+    #   现象：10:32:11 开局基线读数 **light**（正确、没开）；**34 秒后**读到 `medium`
+    #         → `换上嗅盒（按 1）`。可那一整局角色**卡在出生房间**（300s 连走 5 轮
+    #         都读不到地图玩家标记）⇒ 那个 medium 大概率是**场景暖色的误报**。
+    #   离线复扫（`LoadReader` 跑遍 `logs/**` 全部真机帧，2026-09-29 13:3x）：
+    #     · 出生/局内帧 `z_now.png` → **light**（对）
+    #     · 但**非局内画面**（大厅「开始推演」`session_probe/now.png`、
+    #       整备房间 `wait_5.png`/`wait_10.png`/`ready0.png`/`pre_run.png`/`z3.png`）
+    #       → 一律误报 **medium**（黄 1800~4840 px，`:1841`/`:1819`/`:4841`…）
+    #     ⇒ ROI(934,706,1014,788) 在**没有负重剪影**的界面上盖到了暖色 UI/立绘。
+    #   ⚠️ 注意 `plan_load_sniff` 只挡得住 `load is None`（画面尺寸异常），
+    #      挡不住"非局内的假 medium" —— 出生房间恰好**有**局内 HUD，
+    #      `LobbyWait` 那道「准备」闸也放行了 ⇒ 只能在本层加闸。
+    #   两道闸各挡一头：
+    #     `load_confirm`  —— 杀**零星误报**（转身扫到暖色 → 单拍 medium）；必须连续同档。
+    #     `min_enter_sec` —— 杀**开局整段窗口**（出生房间/门刚开，怎么读都不算数）。
+    load_confirm=3,      # 负重档必须**连续** N 次读到同一档，才算数（单拍不算）
+    min_enter_sec=20.0,  # 进局后这么久内 **绝不**开（把开局误读窗口整段封掉）
+    #   ⏳ 打开总闸前的**待办**：本层的两道闸只是"降低误报"，不是"判准局内"。
+    #      更硬的判据应是「**地图上有没有玩家标记**」（＝真在关卡里，已有成对铁证）——
+    #      但那要开图（G）+ 读图，代价 1~2s，不适合挂在嗅盒的 0.6s 轮询上。
+    #      本轮先按上面的去抖实现；等无嗅盒路线稳了再统一处理（见工程笔记待办）。
+)
+
+
+# ---------- 开局手持：**默认切到 4 号位武器**（`tasks/states.py::Explore`）----------
+# ★ 2026-09-29 主人指定：「**开局默认检测道具选择 4 号位的武器**」。
+#   槽位语义（主人 ground truth，每局固定）：`1/2/3 = 提神嗅盒`、`4 = 武器`。
+#   为什么开局必须先把手持切到武器：
+#     · 手持**嗅盒**时点**左键 = 嗅盒开关**、**不是攻击** ⇒ 拿嗅盒出门＝遇到怪没法打；
+#     · 手持武器时左键才是攻击。
+#   ⇒ 门一开（`Explore` 第一拍）就按 `slot`。按槽位键是**幂等**的（只是"选槽"），
+#     无论当前手持什么都安全；且此刻**还没开嗅盒**（嗅盒触发档是 medium/heavy，
+#     开局是 light + `min_enter_sec` 冷却）⇒ 不存在"把嗅盒 buff 自己顶掉"的问题。
+#   `enabled=False` 或 `slot=None` → 这一步整个不做（灰度可回退）。
+WEAPON_ON_ENTRY = dict(
+    enabled=True,
+    slot="1",          # ★ 2026-10-21 主人拍板：武器挪 **1 号位**（打怪手持，见 core/fight.py）
+)
+
+# ---------- 奔跑态（2026-11-24 用户真机纠正：PC 是点一次鼠标右键）----------
+# ★ 用户原话：「开局点一次鼠标右键进入到奔跑状态」；加页手记的奔跑是**状态切换**，
+#   点一次进入后保持，再点一次会切回走路 ⇒ 一局只做一次（同 `_arm_weapon`）。
+#   ⚠️ 旧实现按 `shift`，`docs/操作手册.md` 标注「未验证」；本轮改为 PC 右键，
+#      并保留 `method="shift"` 作为 D006 回退（MuMu/IPC 没有右键时自动回落）。
+#   ⚠️ **可回退**：`enabled=False` → 一个键都不发。
+RUN_ON_ENTRY = dict(
+    enabled=True,
+    method="right_click",          # right_click | shift
+    right_click_xy=(960, 540),     # 点右键前把光标放到游戏画面中央，避开 UI 按钮
+    right_click_hold_ms=70,
+    # ★ 2026-12-04 Step6 P0（104517.log 实证）：开局右键前先查左下角跑步图标，
+    #   已亮黄(奔跑)再点一次会反切回走路。D006 回退：False = 旧无条件右键。
+    check_icon_enabled=True,
+)
+
+
+# ---------- 状态机 ----------
+INITIAL_STATE = "Prepare"
+
+# ---------- 目录 ----------
+LOG_DIR = "logs"
+TEMPLATE_DIR = "templates"
+SHOT_DIR = "shots"

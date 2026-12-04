@@ -1,0 +1,51 @@
+# ============================================================
+# 行尾与文本属性 —— **不要删这个文件**（2026-10-02 加）
+#
+# 为什么必须显式声明（踩过的坑，代价 ~3000 行假 diff）：
+#   本仓库历史入库的 py/md 文件 **111 个 LF / 5 个 CRLF**（`core/watchdog.py`、
+#   `tasks/states.py`、`tools/selftest.py`、`tools/check_label_tool.py`、
+#   `.probe_startroom.py`）。而 Windows 上的编辑器默认会把**新打开的文件**按 CRLF 存回，
+#   A 班就这样把 `config.py` / `docs/context/HANDOFF.md` / `tools/test_entry_node.py`
+#   三个**原本是 LF** 的文件整体转成了 CRLF ⇒ `git diff` 冒出 1278/879/1601 行
+#   **纯行尾噪声**，真实改动（159/6、493/0、85/5）被彻底淹没，review 价值归零。
+#
+# 处置（两条一起才管用）：
+#   ① `* text=auto eol=lf` —— 文本文件**入库与检出都是 LF**，从机制上根治；
+#   ② 那 5 个历史 CRLF 文件**显式豁免**（`-text`）—— 它们的 CRLF 是既有事实，
+#      强行改会再造一批噪声；哪天单独一次提交统一时再删掉这几行。
+# ============================================================
+
+# 默认：文本文件一律 LF（机制性防复发）
+* text=auto eol=lf
+
+# ---- 二进制（绝不参与行尾转换）----
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.npy binary
+*.npz binary
+*.onnx binary
+*.zip binary
+*.7z binary
+*.exe binary
+*.dll binary
+*.pyd binary
+*.so binary
+
+# ---- 历史 CRLF 文件：显式豁免，保持现状（见文件头 ②）----
+.probe_startroom.py   -text
+core/watchdog.py      -text
+tasks/states.py       -text
+tools/selftest.py     -text
+tools/check_label_tool.py -text
+tasks/__init__.py     -text
+
+# ---- 逐字节敏感的资产/数据 ----
+*.json text eol=lf
+*.jsonl text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.bat text eol=crlf

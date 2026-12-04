@@ -1,0 +1,62 @@
+{
+  "schema": "idv_f1_room_graph",
+  "version": 1,
+  "map": "emo_novice",
+  "canvas_size": [622, 577],
+  "status": "draft-handwritten",
+  "notes": "用 f1_nodes.png 全览样本手写的房间级连接；先供 3 箱 MVP 用，后续做可视化编辑器。",
+  "rooms": [
+    {"id": "entry", "name": "入口厅", "center": [285, 515], "bbox": [240, 480, 340, 560]},
+    {"id": "south_east", "name": "右下房", "center": [430, 485], "bbox": [350, 435, 525, 555]},
+    {"id": "east_wing", "name": "东翼", "center": [555, 400], "bbox": [490, 330, 622, 505]},
+    {"id": "east_upper", "name": "东北房", "center": [565, 260], "bbox": [500, 180, 622, 335]},
+    {"id": "top_east", "name": "顶东房", "center": [500, 150], "bbox": [430, 90, 600, 220]},
+    {"id": "hidden_top", "name": "顶中隐藏房", "center": [350, 105], "bbox": [280, 0, 425, 175]},
+    {"id": "north_west", "name": "西北房", "center": [250, 185], "bbox": [160, 100, 350, 270]},
+    {"id": "west_upper", "name": "西上房", "center": [160, 300], "bbox": [90, 200, 245, 375]},
+    {"id": "west_lower", "name": "西下房", "center": [170, 440], "bbox": [100, 360, 245, 510]},
+    {"id": "center", "name": "中央房", "center": [390, 310], "bbox": [300, 230, 500, 390]}
+  ],
+  "links": [
+    {"from": "entry", "to": "south_east", "door": "door_south_e",
+     "waypoints": [[296, 567], [309, 527], [339, 527], [369, 527], [397, 522]]},
+    {"from": "entry", "to": "west_lower", "door": "door_south_w",
+     "waypoints": [[285, 509], [264, 511], [246, 530], [220, 530], [205, 500]]},
+    {"from": "south_east", "to": "east_wing",
+     "waypoints": [[419, 502], [441, 482], [466, 470], [496, 470], [501, 445], [501, 415]]},
+    {"from": "east_wing", "to": "east_upper",
+     "waypoints": [[501, 395], [501, 365], [501, 335], [501, 310], [520, 290], [560, 270]]},
+    {"from": "east_upper", "to": "top_east",
+     "waypoints": [[558, 250], [548, 277], [567, 315], [568, 345], [540, 360]]},
+    {"from": "top_east", "to": "hidden_top",
+     "waypoints": [[520, 175], [495, 145], [465, 128], [435, 128], [405, 130], [375, 130], [350, 150], [320, 150], [310, 132], [305, 110], [320, 95], [335, 79]]},
+    {"from": "hidden_top", "to": "north_west",
+     "waypoints": [[335, 79], [305, 95], [300, 115], [296, 140], [280, 165], [260, 190], [240, 215], [220, 240], [200, 265], [185, 290]]},
+    {"from": "north_west", "to": "west_upper",
+     "waypoints": [[175, 300], [163, 333], [163, 357], [163, 382], [185, 400], [225, 402], [244, 390], [246, 370]]},
+    {"from": "west_upper", "to": "west_lower",
+     "waypoints": [[246, 390], [246, 420], [246, 445], [246, 470], [246, 500], [246, 525]]},
+    {"from": "west_lower", "to": "entry",
+     "waypoints": [[246, 530], [264, 530], [285, 520], [285, 509]]},
+    {"from": "south_east", "to": "center", "door": "center_south",
+     "waypoints": [[397, 522], [397, 480], [397, 445], [397, 410], [412, 380], [412, 350]]},
+    {"from": "center", "to": "east_wing",
+     "waypoints": [[438, 355], [470, 390], [496, 420], [501, 445]]},
+    {"from": "center", "to": "north_west",
+     "waypoints": [[360, 300], [330, 300], [300, 300], [275, 285], [250, 265], [220, 240]]}
+  ],
+  "anchors": [
+    {"id": "random_chest_green1", "room": "center", "xy": [412, 319], "kind": "known_chest"},
+    {"id": "wood_1", "room": "center", "xy": [442, 284], "kind": "fixed_slot"},
+    {"id": "wood_2", "room": "center", "xy": [402, 267], "kind": "fixed_slot"},
+    {"id": "exit", "room": "entry", "xy": [296, 562], "kind": "exit"}
+  ],
+  "mvp_route": [
+    "entry",
+    "south_east",
+    "center",
+    "random_chest_green1",
+    "wood_1",
+    "wood_2"
+  ]
+}

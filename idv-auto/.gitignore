@@ -1,0 +1,49 @@
+# ============================================================
+# IDV-auto —— 只把「代码 + 文档 + 模板」纳入版本控制。
+#
+# ⚠️⚠️ 下面被忽略的目录**不是垃圾**：`logs/` `shots/` `pngshots/` 是**离线回归的样本来源**
+#     （`tools/selftest.py` 的 `imreadp()` / 各 test_* 要读里面的实拍帧）。
+#     它们只是**体积太大**（实测 logs 987MB + shots 2.0GB + pngshots 487MB）不适合入库。
+#     **不要在磁盘上删它们** —— 删了回归会大面积"静默跳过"（项数从 829 掉下来就是信号）。
+# ============================================================
+
+# ---- 运行产物 / 证据帧 / 录制（体积巨大，不入库）----
+logs/
+shots/
+pngshots/
+mobshots/
+.probe_out/
+
+# ---- Python 字节码 ----
+__pycache__/
+*.pyc
+*.pyo
+
+# ---- 守护层/回归临时记录（core/guard.py 的配额记账）----
+_fs.jsonl
+
+# ---- 回归/沙箱留下的临时目录 ----
+# `tempfile.TemporaryDirectory()` 在受限沙箱里**清理会被拒**（ACL 锁住）⇒
+# 会留下空壳目录。它们未跟踪、无内容，但会让 `git status` 每次刷一堆
+# "could not open directory ... Permission denied" 警告 ⇒ 直接忽略。
+.tmp_selftest/
+.tmp_test/
+
+# ---- 根目录散落的探针帧 ----
+# 用 `/*.png`（只匹配**根目录**）而不是 `*.png`：
+# `templates/*.png` 是 hud 判据依赖的模板图（nav_to_exit / door_icon_* / f_badge …），
+# 它们**必须入库**，否则 clone 出来的东西根本跑不了。
+/*.png
+
+# ---- BWIKI 素材：只入库「事实源头」，大图按需重拉（2026-10-02 加）----
+# `docs/wiki/raw|data|map|index.json` **入库**（约 1.1 MB）：它们是
+#   `config.py` 常量核对、`docs/wiki/*.md` 结论的**唯一证据来源**。
+# `docs/wiki/img/` **不入库**（228 张、34.1 MB）：它只是 wiki 原图的搬运，
+#   随时可用 `tools/wiki_dump.py pics --prefix 加页手记` 重拉（约 6 分钟，
+#   脚本内已带频率限制退避）。`docs/wiki/README.md` §7 早有此建议。
+docs/wiki/img/
+
+.memory_search.json
+
+# ---- 本地实验脚本 / IVA 研究资产 / 豆包运行记录 / EverOS 回执（仅本地留存，不入库，磁盘上不删除）----
+work/
