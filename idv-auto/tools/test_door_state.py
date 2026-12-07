@@ -136,5 +136,59 @@ class DoorStateTests(unittest.TestCase):
         self.assertEqual(read_doors(img), read_doors(img, scale=1.0))
 
 
+class B22DoorStateRoiAndRelaxTests(unittest.TestCase):
+    """★ 2026-12-06 b22（12:49 局真机 · 全 D006 可回退）：
+    ① `map_roi=MAP_PANEL_ROI` 只扫大地图面板，排除小地图/左背景黄条假门（坐标原点不变）；
+    ② PC 全览缩到最小档（scale<=0.15）的细黄线门偏暗低饱和（S≈80/V≈130），
+       `small_scale_relax=True` 补检、False 逐字节旧阈值漏检；
+    ③ 大尺度（scale=1.0）不受 `small_scale_relax` 影响；
+    ④ 不传新参数 == 旧行为。
+    """
+
+    def test_map_roi_excludes_outside_bars_keeps_coordinates(self):
+        from core.door_state import MAP_PANEL_ROI
+        img = _blank()
+        cv2.line(img, (1055, 559), (1055, 595), YELLOW_BGR, 5)   # 面板内真门
+        cv2.line(img, (120, 480), (120, 516), YELLOW_BGR, 5)     # 左背景黄条（假门）
+        cv2.line(img, (1000, 1040), (1000, 1076), YELLOW_BGR, 5) # 面板下方（假门）
+        self.assertEqual(len(read_doors(img)), 3, "无 ROI 时全屏 3 条黄条都被当门")
+        inside = read_doors(img, map_roi=MAP_PANEL_ROI)
+        self.assertEqual(len(inside), 1, f"ROI 内应只剩真门: {inside}")
+        self.assertAlmostEqual(inside[0]["xy"][0], 1055, delta=6)
+        self.assertAlmostEqual(inside[0]["xy"][1], 577, delta=6)
+        self.assertFalse(inside[0]["open"])
+
+    def test_small_scale_relax_detects_low_saturation_thin_line(self):
+        img = _blank()
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        cv2.line(hsv, (996, 670), (996, 683), (25, 80, 130), 2)   # S=80 V=130 细黄线
+        img = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        self.assertEqual(read_doors(img, scale=0.08), [],
+                         "旧 HSV_LO(S>=100,V>=140) 必须漏检低饱和细黄线")
+        relaxed = read_doors(img, scale=0.08, small_scale_relax=True)
+        self.assertEqual(len(relaxed), 1, f"小尺度补检应检出: {relaxed}")
+        self.assertFalse(relaxed[0]["open"])
+
+    def test_small_scale_relax_ignored_at_large_scale(self):
+        img = _blank()
+        cv2.line(img, (1055, 559), (1055, 595), YELLOW_BGR, 5)
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        cv2.line(hsv, (900, 500), (900, 513), (25, 80, 130), 2)   # 低饱和细线
+        img = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        legacy = read_doors(img, scale=1.0)
+        relaxed = read_doors(img, scale=1.0, small_scale_relax=True)
+        self.assertEqual(relaxed, legacy, "scale=1.0 不得因 relax 改变阈值/结果")
+        self.assertEqual(len(legacy), 1, "只有高饱和真门在面积窗内")
+
+    def test_default_args_equal_legacy(self):
+        img = _blank()
+        cv2.line(img, (1055, 559), (1055, 595), YELLOW_BGR, 5)
+        cv2.line(img, (1148, 604), (1175, 574), YELLOW_BGR, 5)
+        self.assertEqual(read_doors(img),
+                         read_doors(img, scale=1.0, map_roi=None,
+                                    small_scale_relax=False),
+                         "缺省参数必须与旧 read_doors 完全一致")
+
+
 if __name__ == "__main__":
     unittest.main()

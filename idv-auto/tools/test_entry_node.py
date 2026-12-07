@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -22,7 +23,7 @@ os.chdir(ROOT)
 
 import config
 from core import hud
-from core.entry_node import EntryNode
+from core.entry_node import EntryNode, gate_face_east_deg
 from core.map_landmark import MapLandmarkReader
 from core.node_nav import MapWalker, keys_for
 from core.interact import InteractPolicy
@@ -711,7 +712,8 @@ class NodeTests(unittest.TestCase):
         self.assertEqual(r["target"], (940, 508), "目标不许被改写")
 
     def test_landmark_disagreement_stops_and_closes(self):
-        ctx, node, landmarks = self.make()
+        # b17：生产默认已改成"连续 3 拍读不到才判死"；本条钉的是旧行为 ⇒ 显式关新键。
+        ctx, node, landmarks = self.make(landmark_miss_max=1)
         landmarks.found = False
         with patch("core.nav.close_map", side_effect=close_map):
             result = node.tick(ctx, _Base().act)
@@ -1456,6 +1458,9 @@ class DoorApproachTests(unittest.TestCase):
         cfg = dict(config.ENTRY_NODE, enabled=True, calib_enabled=False,
                    step_sec=0, min_step_sec=0, gate_max_step_sec=0, settle_sec=0,
                    door_wait_sec=0,          # 立刻触发"等满"分支
+                   # ★ b18：本类钉**旧**「3 轮对点逼近」逐字节行为；门口视觉链
+                   #   由 `GateVisualDoorTickTests` 单独测（D006 开关显式关）。
+                   gate_visual_enabled=False,
                    waypoints_base=((1238, 182),), waypoint_set="stable")
         cfg.update(cfg_changes)
         landmarks = Landmarks(ctx)
@@ -2193,6 +2198,545 @@ class Fix133111MissedRingIndoorProbeTests(unittest.TestCase):
         self.assertFalse(ctx.entry_node_requested)
         self.assertFalse(ctx.entry_node_pending)
         self.assertEqual(ctx.inp.events, [("tap", "f")], "确认相位不许再发游戏输入")
+
+
+class GateVisualDoorTickTests(unittest.TestCase):
+    """b18 门口视觉双检（2026-12-06）：棕色门面积判近 → 直接按 F，不再对点奔跑。
+
+    真机事故：`journal_20261206_002557.log` 00:29:05~47，点3 到位但门提示 4s 不弹，
+    旧链 3 轮「base+16n / arrive 4px / 0.5s 脉冲」在门口过冲 54px，40 秒白跑。
+    """
+
+    @staticmethod
+    def _brown_frame(ratio=1.0):
+        frame = np.full((1080, 1920, 3), 60, np.uint8)
+        if ratio <= 0:
+            return frame
+        # ROI (360,180,1560,900) 内填棕色，面积占比 = ratio
+        h = int(720 * ratio)
+        frame[180:180 + h, 360:1560] = (42, 72, 120)
+        return frame
+
+    def _node(self, ctx, **cfg):
+        node = EntryNode(cfg=cfg, map_reader=MapReader(ctx),
+                         landmark_reader=Landmarks(ctx),
+                         door_reader=Doors([dict(present=False, active=False,
+                                                 kind=None)]),
+                         log=ctx.log)
+        node.begin(ctx)
+        return node
+
+    @staticmethod
+    def _act(records):
+        def act(ctx_, label, ready, fn=None, *a, **kw):
+            if fn is not None:
+                fn(*a, **kw)
+                if getattr(fn, "__name__", "") == "key_tap":
+                    records.append(("tap", a[0]))
+            return True
+        return act
+
+    def test_near_brown_after_wait_presses_f_without_running(self):
+        ctx = Context()
+        ctx.map_open = False
+        ctx.frame = self._brown_frame(1.0)     # 100% ≥ near_ratio
+        node = self._node(ctx, gate_visual_enabled=True, gate_visual_wait_sec=1.0,
+                          gate_visual_probe_sec=0.0, door_wait_sec=999.0,
+                          door_retry_max=0)
+        node._door_t0 = time.monotonic() - 2.0   # 已等满视觉等待
+        records = []
+        result = node._door_tick(ctx, self._act(records), time.monotonic())
+        self.assertEqual(result.get("status"), "at_gate")
+        self.assertIn(("tap", "f"), records, "判近必须直接按 F")
+        self.assertTrue(node._door_sent)
+        self.assertTrue(node._gate_visual_fired)
+        self.assertIn("视觉贴门", result.get("reason", ""))
+
+    def test_near_brown_before_wait_does_not_press(self):
+        ctx = Context()
+        ctx.map_open = False
+        ctx.frame = self._brown_frame(1.0)
+        node = self._node(ctx, gate_visual_enabled=True, gate_visual_wait_sec=1.2,
+                          gate_visual_probe_sec=0.0, door_wait_sec=999.0,
+                          door_retry_max=0)
+        node._door_t0 = time.monotonic()          # 刚到，没等满
+        records = []
+        node._door_tick(ctx, self._act(records), time.monotonic())
+        self.assertNotIn(("tap", "f"), records)
+        self.assertFalse(node._door_sent)
+
+    def test_switch_off_keeps_old_wait_behavior(self):
+        ctx = Context()
+        ctx.map_open = False
+        ctx.frame = self._brown_frame(1.0)     # 就算画面全棕，开关关也不许按
+        node = self._node(ctx, gate_visual_enabled=False, door_wait_sec=999.0,
+                          door_retry_max=0)
+        node._door_t0 = time.monotonic() - 2.0
+        records = []
+        node._door_tick(ctx, self._act(records), time.monotonic())
+        self.assertNotIn(("tap", "f"), records)
+        self.assertFalse(node._door_sent)
+        self.assertFalse(node._gate_visual_fired)
+
+    def test_far_brown_does_not_press_even_if_wait_full(self):
+        ctx = Context()
+        ctx.map_open = False
+        ctx.frame = self._brown_frame(0.05)    # 5% ≤ far_ratio
+        node = self._node(ctx, gate_visual_enabled=True, gate_visual_wait_sec=0.0,
+                          gate_visual_probe_sec=0.0, door_wait_sec=0.0,
+                          door_retry_max=0, gate_visual_retry_max=0)
+        node._door_t0 = time.monotonic() - 2.0
+        records = []
+        node._door_tick(ctx, self._act(records), time.monotonic())
+        self.assertNotIn(("tap", "f"), records, "面积不足不许伪按/伪报")
+        self.assertFalse(node._door_sent)
+
+
+class B21GateVisualAndPosJumpTests(unittest.TestCase):
+    """b21（2026-12-06 11:53 局）：门口视觉侧视转向 / 小步上限回落 / 跳变松键。
+
+    真机链条（`journal_20261206_115329.log`）：
+      · 11:56:27 行进间按住 `d+w`，离门外点 9px 时单拍跳变 124px（>40）⇒
+        旧代码"只重读不决策"却**没松键** ⇒ 角色冲过头丢标记（P0-B）；
+      · 第 2 次重试标定 `W=(+5,-14)`（侧身面北看墙），正前方棕色面积 0.5%；
+        小步 2 步已到 19.4%（距门 101→53px）却因 `retry_max=1/max_steps=2`
+        直接判死（P0-C）。
+    """
+
+    @staticmethod
+    def _brown_frame(ratio=1.0):
+        return GateVisualDoorTickTests._brown_frame(ratio)
+
+    @staticmethod
+    def _node(ctx, **cfg):
+        """生产默认 + 测试提速（所有等待/脉冲归零），**不裁剪** config 键。"""
+        full = dict(config.ENTRY_NODE, enabled=True, calib_enabled=False,
+                    step_sec=0, min_step_sec=0, gate_max_step_sec=0, settle_sec=0,
+                    door_wait_sec=999.0, door_retry_max=0,
+                    waypoints_base=((1238, 182),), waypoint_set="stable")
+        full.update(cfg)
+        node = EntryNode(cfg=full, map_reader=MapReader(ctx),
+                         landmark_reader=Landmarks(ctx),
+                         door_reader=Doors(()), log=ctx.log)
+        node.begin(ctx)
+        return node
+
+    @staticmethod
+    def _act(records):
+        return GateVisualDoorTickTests._act(records)
+
+    def test_config_defaults_and_new_keys(self):
+        """① 配置默认值：retry_max=3 / step_max_steps=4 + 9 个新键齐全。"""
+        cfg = config.ENTRY_NODE
+        self.assertEqual(int(cfg["gate_visual_retry_max"]), 3)
+        self.assertEqual(int(cfg["gate_visual_step_max_steps"]), 4)
+        expect = {
+            "pos_jump_release_keys": True,
+            "gate_visual_face_east_enabled": True,
+            "gate_visual_face_east_min_deg": 35.0,
+            "gate_visual_fallback_approach_enabled": True,
+            "explore_indoor_recover_enabled": True,
+            "explore_indoor_recover_delay_sec": 2.0,
+            "explore_indoor_recover_interval_sec": 15.0,
+            "explore_indoor_recover_max_probes": 6,
+        }
+        for key, val in expect.items():
+            with self.subTest(key=key):
+                self.assertIn(key, cfg, "b21 新键缺失：%s" % key)
+                self.assertEqual(cfg[key], val)
+
+    def test_gate_face_east_deg_quadrants(self):
+        """② 纯函数全象限符号：与 `backward_turn_plan` 同号（+ = 右转/顺时针）。"""
+        self.assertAlmostEqual(gate_face_east_deg((5, -14)), 70.3, places=1,
+                               msg="W=(+5,-14) 朝北偏东 → 右转 +70.3° 面东")
+        self.assertAlmostEqual(gate_face_east_deg((0, 1)), -90.0, places=1,
+                               msg="W=(0,+1) 朝南 → 左转 -90° 面东")
+        self.assertEqual(gate_face_east_deg((1, 0)), 0.0, "已朝东 → 不转")
+        # 30° 偏角落在默认 35° 死区内 ⇒ 0；显式放宽 min_deg 后必须给出 30°。
+        self.assertEqual(gate_face_east_deg((0.8660254, -0.5)), 0.0)
+        self.assertAlmostEqual(gate_face_east_deg((0.8660254, -0.5), min_deg=20.0),
+                               30.0, places=1)
+        for bad in (None, (), (float("nan"), 1.0), (float("inf"), 0.0), (0.0, 0.0), "x"):
+            with self.subTest(bad=bad):
+                self.assertEqual(gate_face_east_deg(bad), 0.0)
+
+    def test_side_view_turns_once_to_face_gate(self):
+        """③ 侧视（vec_w=(+5,-14) + 棕色 0.5%）→ 单次 turn_deg(+70.3) 且作废向量。"""
+        ctx = Context()
+        ctx.map_open = False
+        ctx.motion = _TurnMotion()
+        ctx.frame = self._brown_frame(0.005)     # 0.5%，判远
+        node = self._node(ctx, gate_visual_enabled=True, gate_visual_wait_sec=999.0,
+                          gate_visual_probe_sec=0.0, door_retry_max=0,
+                          gate_visual_face_east_enabled=True,
+                          gate_visual_face_east_min_deg=35.0)
+        node.walker.vec_w = (5.0, -14.0)
+        node._door_t0 = time.monotonic() - 5.0
+        records = []
+        result = node._door_tick(ctx, self._act(records), time.monotonic())
+        self.assertEqual(result.get("status"), "at_gate", result)
+        self.assertEqual(len(ctx.motion.turns), 1, "必须且只转一次")
+        self.assertAlmostEqual(ctx.motion.turns[0], 70.3, places=1)
+        self.assertTrue(node._gate_visual_faced)
+        self.assertIsNone(node.walker.vec_w, "旧轴向标定必须作废")
+        self.assertIn("面向大门", result.get("reason", ""))
+        self.assertTrue(any("gate_visual_face_east" in m for m in ctx.logs),
+                        "作废标定必须留日志：%s" % ctx.logs)
+        # 第二次：`_gate_visual_faced` 已置位 ⇒ 绝不再转（防转来转去）。
+        node._door_t0 = time.monotonic() - 5.0
+        node._door_tick(ctx, self._act(records), time.monotonic())
+        self.assertEqual(len(ctx.motion.turns), 1, "单次到达最多转 1 次")
+
+    def test_side_view_d006_switch_off_never_turns(self):
+        """③b D006：`gate_visual_face_east_enabled=False` ⇒ 不转镜头（b18 旧行为）。"""
+        ctx = Context()
+        ctx.map_open = False
+        ctx.motion = _TurnMotion()
+        ctx.frame = self._brown_frame(0.005)
+        node = self._node(ctx, gate_visual_enabled=True, gate_visual_wait_sec=999.0,
+                          gate_visual_probe_sec=0.0, door_retry_max=0,
+                          gate_visual_face_east_enabled=False)
+        node.walker.vec_w = (5.0, -14.0)
+        node._door_t0 = time.monotonic() - 5.0
+        node._door_tick(ctx, self._act([]), time.monotonic())
+        self.assertEqual(ctx.motion.turns, [])
+        self.assertFalse(node._gate_visual_faced)
+        self.assertEqual(node.walker.vec_w, (5.0, -14.0))
+
+    def test_visual_approach_clears_pin_and_uses_configured_max_steps(self):
+        """④ 小步结束必须清 `_pin`（跨开图不泄漏），且 `max_steps` 吃配置。"""
+        for steps_cfg in (4, 2):
+            with self.subTest(gate_visual_step_max_steps=steps_cfg):
+                ctx = Context()
+                ctx.map_open = False
+                node = self._node(ctx, gate_visual_enabled=True,
+                                  gate_visual_step_max_steps=steps_cfg,
+                                  gate_visual_step_px=16.0,
+                                  gate_visual_step_sec=0.05, door_retry_max=0)
+                node.phase = "door"
+                node._pin = (103, -17)
+                seen = {}
+
+                def fake_walk_to(ctx_, act, target, **kw):
+                    seen.update(kw)
+                    return dict(ok=True, steps=2, dist=4.0, map_closed=True, hist=[])
+
+                node.walker.walk_to = fake_walk_to
+                node._visual_approach_step(ctx, _Base().act, dict(present=False))
+                self.assertIsNone(node._pin, "walk_to(close_map=True) 后 pin 必须立即作废")
+                self.assertEqual(seen.get("max_steps"), steps_cfg)
+                self.assertEqual(node._gate_visual_tries, 1)
+
+    def test_visual_steps_exhausted_falls_back_to_approach(self):
+        """⑤ 视觉小步耗尽仍远 ⇒ 回落 `_approach_step`（不再一锤判死）。"""
+        ctx = Context()
+        ctx.map_open = False
+        node = self._node(ctx, gate_visual_enabled=True, gate_visual_probe_sec=999.0,
+                          gate_visual_retry_max=3, gate_visual_wait_sec=0.0,
+                          door_wait_sec=0.0, door_retry_max=0, door_approach_max=3,
+                          gate_visual_fallback_approach_enabled=True)
+        node.phase = "door"
+        node._gate_visual_at = time.monotonic()
+        node._gate_visual_last = dict(ok=True, ratio=0.05, near=False, far=True,
+                                      mid=False, at=time.monotonic())
+        node._gate_visual_tries = 3
+        node._door_t0 = time.monotonic() - 5.0
+        called = {}
+
+        def fake_approach(ctx_, act, door):
+            called["n"] = called.get("n", 0) + 1
+            return dict(status="at_gate", reason="回落逼近", map_closed=True)
+
+        node._approach_step = fake_approach
+        result = node._door_tick(ctx, self._act([]), time.monotonic())
+        self.assertEqual(called.get("n"), 1, "耗尽后必须回落传统逼近链")
+        self.assertEqual(result.get("status"), "at_gate", result)
+        self.assertTrue(any("回落传统逼近链" in m for m in ctx.logs), ctx.logs)
+
+    def test_visual_steps_exhausted_d006_still_aborts(self):
+        """⑤b D006：关闭回落 ⇒ 逐字节保持 b18「一锤 abort」。"""
+        ctx = Context()
+        ctx.map_open = False
+        node = self._node(ctx, gate_visual_enabled=True, gate_visual_probe_sec=999.0,
+                          gate_visual_retry_max=3, gate_visual_wait_sec=0.0,
+                          door_wait_sec=0.0, door_retry_max=0, door_approach_max=3,
+                          gate_visual_fallback_approach_enabled=False)
+        node.phase = "door"
+        node._gate_visual_at = time.monotonic()
+        node._gate_visual_last = dict(ok=True, ratio=0.05, near=False, far=True,
+                                      mid=False, at=time.monotonic())
+        node._gate_visual_tries = 3
+        node._door_t0 = time.monotonic() - 5.0
+        node._approach_step = lambda *a, **kw: self.fail("D006 关闭时不许回落逼近")
+        with patch("core.nav.close_map", side_effect=close_map):
+            result = node._door_tick(ctx, self._act([]), time.monotonic())
+        self.assertEqual(result.get("status"), "failed", result)
+        self.assertIn("不足近阈", result.get("reason", ""))
+        self.assertNotIn(("tap", "f"), ctx.inp.events)
+
+    def test_pos_jump_releases_held_keys_and_d006(self):
+        """⑥ 跳变拍松键：True 立即松键清空；False（D006）保持旧"继续按住"。"""
+        for release in (True, False):
+            with self.subTest(pos_jump_release_keys=release):
+                ctx = Context()
+                motion = _HoldMotion(ctx.inp)
+                ctx.motion = motion
+                node = self._node(ctx, pos_jump_px=40.0,
+                                  pos_jump_release_keys=release,
+                                  continuous=True, dead_px=9.0)
+                node.tick(ctx, _Base().act)       # open_map → walk
+                self.assertEqual(node.phase, "walk")
+                # 先真的按住 w+d（走行进间保持的同款差量语义）
+                motion.move(forward=1, strafe=1)
+                self.assertEqual(ctx.inp.held, {"w", "d"})
+                node._held_keys = {"d", "w"}
+                node._last_position = (1200.0, 182.0)   # 跳变前基准
+                node._approx_n = 0
+                ctx.position = (1324.0, 182.0)          # 单拍 +124px > 40
+                result = node.tick(ctx, _Base().act)    # 跳变分支：只重读不决策
+                self.assertIn("跳变", result.get("reason", ""), result)
+                if release:
+                    self.assertEqual(ctx.inp.held, set(), "跳变拍必须真的松开 WASD")
+                    self.assertEqual(node._held_keys, set())
+                else:
+                    self.assertEqual(ctx.inp.held, {"w", "d"}, "D006：旧行为保持按住")
+                    self.assertEqual(node._held_keys, {"d", "w"})
+
+
+class B23EntryNodeFixesTests(unittest.TestCase):
+    """★ 2026-12-06 b23（全 D006 可回退）：贴门反转报错 / 跳变 dt 自适应 / 短向量纠偏。
+
+    真机链条：门口视觉读数已「近（58% ≥ 45%）」却仍按「不足近阈」abort；
+    慢帧 2s 的真走位 100px 被固定 40px 跳变闸误扔；单键短标定（16px）方向误差
+    被连续走位放大。
+    """
+
+    @staticmethod
+    def _brown_frame(ratio=1.0):
+        return GateVisualDoorTickTests._brown_frame(ratio)
+
+    @staticmethod
+    def _node(ctx, **cfg):
+        full = dict(config.ENTRY_NODE, enabled=True, calib_enabled=False,
+                    step_sec=0, min_step_sec=0, gate_max_step_sec=0, settle_sec=0,
+                    waypoints_base=((1300, 500),), waypoint_set="stable")
+        full.update(cfg)
+        node = EntryNode(cfg=full, map_reader=MapReader(ctx),
+                         landmark_reader=Landmarks(ctx),
+                         door_reader=Doors([dict(present=False, active=False,
+                                                 kind=None)]), log=ctx.log)
+        node.begin(ctx)
+        node.tick(ctx, _Base().act)
+        return node
+
+    @staticmethod
+    def _act(records):
+        return GateVisualDoorTickTests._act(records)
+
+    def _door_near_node(self, ctx, **cfg):
+        full = dict(gate_visual_enabled=True, gate_visual_probe_sec=999.0,
+                    gate_visual_wait_sec=999.0, door_wait_sec=0.0,
+                    door_retry_max=0, door_approach_max=3)
+        full.update(cfg)
+        # begin 首拍要求地图已开（Context 的 is_open 读 map_open），进门相位前再关。
+        ctx.map_open = True
+        node = self._node(ctx, **full)
+        ctx.map_open = False
+        node.phase = "door"
+        node._gate_visual_at = time.monotonic()
+        node._gate_visual_last = dict(ok=True, ratio=0.58, near=True, far=False,
+                                      mid=False, at=time.monotonic())
+        node._door_t0 = time.monotonic() - 0.5
+        return node
+
+    # ------------------------------------------------ ① 贴门 near=True 不再报「不足近阈」
+    def test_near_visual_retries_f_once_instead_of_near_abort(self):
+        ctx = Context()
+        ctx.map_open = False
+        node = self._door_near_node(ctx, gate_visual_near_retry_enabled=True)
+        records = []
+        result = node._door_tick(ctx, self._act(records), time.monotonic())
+        self.assertEqual(result.get("status"), "at_gate", result)
+        self.assertIn(("tap", "f"), records, "读数为近 ⇒ 必须补按 F，不得 abort")
+        self.assertIn("补按", result.get("reason", ""))
+        self.assertNotIn("不足近阈", result.get("reason", ""),
+                         "near=True 严禁报「不足近阈」")
+        self.assertEqual(node._gate_visual_near_retries, 1)
+        self.assertTrue(node._door_sent)
+
+    def test_near_visual_exhausted_reports_accurate_reason(self):
+        ctx = Context()
+        ctx.map_open = False
+        node = self._door_near_node(ctx, gate_visual_near_retry_enabled=True,
+                                    door_approach_max=3)
+        node._gate_visual_near_retries = 1
+        node._approach_tries = 3
+        records = []
+        result = node._door_tick(ctx, self._act(records), time.monotonic())
+        self.assertEqual(result.get("status"), "failed", result)
+        self.assertIn("视觉已贴门", result.get("reason", ""))
+        self.assertIn("禁止伪报进楼", result.get("reason", ""))
+        self.assertNotIn("不足近阈", result.get("reason", ""))
+        self.assertNotIn(("tap", "f"), records)
+
+    def test_near_visual_d006_off_keeps_old_abort(self):
+        ctx = Context()
+        ctx.map_open = False
+        node = self._door_near_node(ctx, gate_visual_near_retry_enabled=False)
+        records = []
+        result = node._door_tick(ctx, self._act(records), time.monotonic())
+        self.assertEqual(result.get("status"), "failed", result)
+        self.assertIn("不足近阈", result.get("reason", ""),
+                      "D006 关 ⇒ 逐字节保持 b21 旧报因")
+        self.assertNotIn(("tap", "f"), records)
+
+    # ------------------------------------------------ ② pos_jump 按真实 dt 自适应
+    def _jump_node(self, ctx, **cfg):
+        full = dict(pos_jump_px=40.0, pos_jump_dt_px_per_sec=65.0)
+        full.update(cfg)
+        node = self._node(ctx, **full)
+        node._last_position = (1000.0, 500.0)
+        node._last_pos_t = time.monotonic()
+        node._approx_n = 0
+        ctx.position = (1100.0, 500.0)      # 单拍 +100px
+        return node
+
+    def test_pos_jump_slow_frame_2s_widens_to_130px(self):
+        ctx = Context()
+        node = self._jump_node(ctx)
+        node._last_pos_t = time.monotonic() - 2.0
+        result = node.tick(ctx, _Base().act)
+        self.assertNotIn("跳变", result.get("reason", ""),
+                         "dt=2.0s ⇒ 上限放宽到 130px，100px 真走位必须接受")
+        self.assertEqual(node._last_position, (1100.0, 500.0))
+        self.assertEqual(node._approx_n, 0)
+
+    def test_pos_jump_fast_frame_03s_still_blocks_100px(self):
+        ctx = Context()
+        node = self._jump_node(ctx)
+        node._last_pos_t = time.monotonic() - 0.3
+        result = node.tick(ctx, _Base().act)
+        self.assertIn("跳变", result.get("reason", ""),
+                      "常规快拍 <=0.8s 仍严格 40px")
+        self.assertEqual(node._approx_n, 1)
+
+    def test_pos_jump_dt_d006_off_keeps_fixed_40px(self):
+        ctx = Context()
+        node = self._jump_node(ctx, pos_jump_dt_px_per_sec=0.0)
+        node._last_pos_t = time.monotonic() - 2.0
+        result = node.tick(ctx, _Base().act)
+        self.assertIn("跳变", result.get("reason", ""),
+                      "D006 0.0 ⇒ 逐字节 b17 固定 pos_jump_px 行为")
+
+    # ------------------------------------------------ ③ 单键短向量在线纠偏
+    def _arm_short_w(self, node, ctx):
+        node._calib = dict(p0=(500.0, 500.0), p1=(516.0, 500.0),
+                           p2=(516.0, 500.0), stage="d")
+        node._calib_note = ""
+        node._calib_finish(ctx, self._act([]), "两拍实测完成")
+        self.assertEqual(node.walker.vec_w, (16.0, 0.0),
+                         "单键 W 实测 16px ⇒ 正交基按 right_of(W) 推出")
+        self.assertEqual(node.walker.vec_d, (0.0, 16.0))
+
+    def _step(self, node, ctx, last, position, key):
+        node._last_position = tuple(float(v) for v in last)
+        node._last_pos_t = time.monotonic()
+        node._moved = True
+        node._last_step_keys = (key,)
+        node._approx_n = 0
+        ctx.position = tuple(float(v) for v in position)
+        return node.tick(ctx, _Base().act)
+
+    def test_short_vec_heal_w_rebuilds_basis_with_measured_step(self):
+        from core.node_nav import resolve_vectors
+        ctx = Context()
+        node = self._node(ctx, calib_short_vec_heal_px=20.0)
+        self._arm_short_w(node, ctx)
+        self.assertTrue(node._calib_needs_heal, "16px < 20px 且 note 含「只测到」⇒ 布防")
+        self._step(node, ctx, (1200.0, 182.0), (1218.0, 206.0), "w")
+        self.assertEqual(node.walker.vec_w, (18.0, 24.0))
+        self.assertEqual(node.walker.vec_d, resolve_vectors((18.0, 24.0), (0, 0))[1],
+                         "vec_d 必须与 resolve_vectors 同符号（right_of(W)）")
+        self.assertFalse(node._calib_needs_heal)
+        self.assertIn("短向量在线纠偏", "\n".join(ctx.logs))
+
+    def test_short_vec_heal_d_uses_left_of_and_matches_resolve(self):
+        from core.node_nav import resolve_vectors
+        ctx = Context()
+        node = self._node(ctx, calib_short_vec_heal_px=20.0)
+        self._arm_short_w(node, ctx)
+        node._calib_needs_heal = True       # 直接布防，专测 D 键符号
+        self._step(node, ctx, (1200.0, 182.0), (1218.0, 206.0), "d")
+        expect_w, expect_d, _note, ok = resolve_vectors((0, 0), (18.0, 24.0))
+        self.assertTrue(ok)
+        self.assertEqual(node.walker.vec_w, expect_w, "d 实测 ⇒ W = left_of(D)")
+        self.assertEqual(node.walker.vec_d, expect_d)
+        self.assertEqual(node.walker.vec_w, (24.0, -18.0))
+
+    def test_short_vec_heal_d006_off_disabled(self):
+        ctx = Context()
+        node = self._node(ctx, calib_short_vec_heal_px=0.0)
+        self._arm_short_w(node, ctx)
+        self.assertFalse(node._calib_needs_heal, "0.0 ⇒ 关闭在线纠偏")
+        self._step(node, ctx, (1200.0, 182.0), (1218.0, 206.0), "w")
+        self.assertEqual(node.walker.vec_w, (16.0, 0.0), "D006 关 ⇒ 不改正交基")
+        self.assertNotIn("短向量在线纠偏", "\n".join(ctx.logs))
+
+    def test_config_new_keys_defaults(self):
+        cfg = config.ENTRY_NODE
+        self.assertIs(cfg["gate_visual_near_retry_enabled"], True)
+        self.assertEqual(cfg["pos_jump_dt_px_per_sec"], 65.0)
+        self.assertEqual(cfg["calib_short_vec_heal_px"], 20.0)
+
+
+class _TurnMotion:
+    """转镜头原语桩：记录每次 `turn_deg`，`turn_ready=True`。"""
+
+    turn_ready = True
+
+    def __init__(self):
+        self.turns = []
+
+    def turn_deg(self, deg):
+        self.turns.append(float(deg))
+
+    def stop(self):
+        pass
+
+
+class _HoldMotion:
+    """行进间保持的最小运动层桩：差量按键 + `stop()` 全松（与生产语义一致）。"""
+
+    turn_ready = True
+
+    def __init__(self, inp):
+        self.inp = inp
+        self.held = set()
+
+    def move(self, forward=0, strafe=0, run=False):
+        want = set()
+        if forward > 0:
+            want.add("w")
+        elif forward < 0:
+            want.add("s")
+        if strafe > 0:
+            want.add("d")
+        elif strafe < 0:
+            want.add("a")
+        for k in sorted(self.held - want):
+            self.inp.key_up(k)
+            self.held.discard(k)
+        for k in sorted(want - self.held):
+            self.held.add(k)
+            self.inp.key_down(k)
+
+    def stop(self):
+        for k in sorted(self.held):
+            self.inp.key_up(k)
+            self.held.discard(k)
+
+    def turn_deg(self, deg):
+        pass
 
 
 if __name__ == "__main__":

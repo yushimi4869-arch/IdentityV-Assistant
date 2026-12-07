@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import type { Settings } from "./types";
-import SettingRow, { SettingIcon } from "./SettingRow";
+import SettingRow, { SettingGroup, SettingIcon } from "./SettingRow";
 import { useDialog } from "./useDialog";
 import "./updates.css";
 import "./support.css";
@@ -174,6 +174,7 @@ export default function SupportPanel({language, taskActive, withSettings, onRest
   </dialog>, document.body);
   return <div className="support-panel" aria-busy={busy}>
     {modal}
+    <SettingGroup>
     <SettingRow icon="file" title={zh ? "导出设置" : "Export settings"} description={zh ? "备份助手偏好与任务参数，不包含账号、地图或日志。" : "Back up preferences and task options, excluding accounts, maps and logs."} language={language}>
       <button disabled={busy} onClick={() => void run(async () => { const path = await choose("export-settings"); if (path) { await invoke("export_settings", {path}); onNotice(zh ? "设置备份已保存。" : "Settings backup saved."); } })}>{zh ? "导出设置" : "Export settings"}</button>
     </SettingRow>
@@ -186,5 +187,6 @@ export default function SupportPanel({language, taskActive, withSettings, onRest
     <SettingRow icon="debug" title={zh ? "导出诊断包" : "Export diagnostics"} description={zh ? "默认仅包含当前会话，可追加保留期内的历史会话。先选择、再预览，确认后保存到本机；排除账号、凭据和私钥。" : "Includes the current session by default, with optional retained history. Choose sessions, preview, then save locally. Accounts, credentials and private keys are excluded."} language={language}>
       <button disabled={busy} onClick={() => void run(async () => {setSelectedSessions([]); setDiagnosticError(""); setSessions(await invoke<SessionCatalog>("list_diagnostic_sessions"));})}>{zh ? "导出诊断包" : "Export diagnostics"}</button>
     </SettingRow>
+    </SettingGroup>
   </div>;
 }

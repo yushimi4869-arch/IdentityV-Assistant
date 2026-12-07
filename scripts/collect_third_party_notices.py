@@ -68,11 +68,19 @@ def collect() -> str:
             raise RuntimeError(f"No license information found: {label}")
         sections.append(f"\n{'=' * 72}\n{label}\n{metadata}\n" + "\n\n".join(sorted(texts)))
 
-    project = tomllib.loads((ROOT / "engine/pyproject.toml").read_text(encoding="utf-8"))["project"]
+    pyproject = tomllib.loads((ROOT / "engine/pyproject.toml").read_text(encoding="utf-8"))
+    project = pyproject["project"]
+    overrides: dict[str, Requirement] = {}
+    for raw_override in (pyproject.get("tool", {}).get("uv", {}).get("override-dependencies") or []):
+        ov = Requirement(raw_override)
+        overrides[ov.name.lower()] = ov
     pending = project["dependencies"] + project["optional-dependencies"]["windows"] + project["optional-dependencies"]["ocr"] + ["pyinstaller"]
     seen = set()
     while pending:
         requirement = Requirement(pending.pop())
+        override = overrides.get(requirement.name.lower())
+        if override is not None:
+            requirement = override
         if requirement.marker and not requirement.marker.evaluate({"extra": ""}):
             continue
         dist = distribution(requirement.name)

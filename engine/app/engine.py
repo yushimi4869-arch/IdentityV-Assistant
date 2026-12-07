@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import logging
+import os
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,8 +34,99 @@ from tasks.blackjack_task import BlackjackTask
 from tasks.login_lobby_task import LoginLobbyTask
 from tasks.hunter_match_task import HunterMatchTask, HunterRankTask
 from tasks.hide_seek_task import HideSeekTask
+from tasks.journal_task import JournalTask
 from window.base import WindowInfo
 from window.windows import WindowsWindowManager
+
+
+class _TokenElevation(ctypes.Structure):
+    _fields_ = [("TokenIsElevated", ctypes.c_ulong)]
+
+
+logger = logging.getLogger("window.automation")
+# main.py attaches the NDJSON stderr handler to this logger name, so guard and
+# stale-runner warnings reach the shell's log surface instead of being dropped.
+_STALE_RUNNER_TIMEOUT_SECONDS = 5.0
+_SINGLE_INSTANCE_MUTEX = r"Local\IdentityV-Assistant-Engine"
+_single_instance_handles: list[int] = []
+
+
+def acquire_single_instance_guard() -> bool:
+    """Take the per-session engine mutex; ``False`` means another engine is alive.
+
+    The handle is kept in the module so the named mutex survives for the whole
+    process lifetime. A second call in the same process also sees
+    ``ERROR_ALREADY_EXISTS`` and returns ``False``, which is what the regression
+    test pins.
+    """
+    if os.name != "nt":
+        return True
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    handle = kernel32.CreateMutexW(None, False, _SINGLE_INSTANCE_MUTEX)
+    if not handle:  # pragma: no cover - CreateMutexW failures are environment-level
+        logger.warning("Could not create the engine single-instance mutex; continuing without it")
+        return True
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        kernel32.CloseHandle(handle)
+        return False
+    _single_instance_handles.append(handle)
+    return True
+
+
+def _is_engine_admin() -> bool:
+    """True when this engine process can bypass UIPI."""
+    if os.name != "nt":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _process_elevated(pid: int | None) -> bool | None:
+    """Query a process token; ``None`` means unknown, ``True`` on access denied.
+
+    An elevated game rejects PROCESS_QUERY_LIMITED_INFORMATION from a
+    non-elevated engine with ERROR_ACCESS_DENIED, which is itself conclusive
+    enough to treat the target as elevated (the UIPI drop would happen too).
+    """
+    if os.name != "nt" or not pid:
+        return None
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    process_query_limited = 0x1000
+    token_query = 0x0008
+    token_elevation = 20
+    kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    advapi32.OpenProcessToken.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.GetTokenInformation.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+                                             ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong)]
+    handle = kernel32.OpenProcess(process_query_limited, 0, int(pid))
+    if not handle:
+        return True if ctypes.get_last_error() == 5 else None
+    token = ctypes.c_void_p()
+    try:
+        if not advapi32.OpenProcessToken(handle, token_query, ctypes.byref(token)):
+            return None
+        try:
+            elevation = _TokenElevation()
+            size = ctypes.c_ulong()
+            ok = advapi32.GetTokenInformation(
+                token, token_elevation, ctypes.byref(elevation),
+                ctypes.sizeof(elevation), ctypes.byref(size))
+            if not ok:
+                return None
+            return bool(elevation.TokenIsElevated)
+        finally:
+            kernel32.CloseHandle(token)
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 class AutomationEngine:
@@ -57,7 +151,7 @@ class AutomationEngine:
         self.context = AutomationContext(
             config,
             window,
-            CaptureManager(config.capture),
+            CaptureManager(config.capture, overlay_mode=config.overlay.mode),
             InputController(
                 WindowsClientInput(window.current_hwnd),
                 position_jitter_px=config.automation.click_position_jitter_px,
@@ -129,6 +223,9 @@ class AutomationEngine:
                         if heartbeat is not None:
                             with suppress(asyncio.CancelledError, Exception):
                                 await heartbeat
+                        # The resident WGC session keeps a native thread alive,
+                        # so engine exit must stop it explicitly.
+                        self.context.capture.close()
                         self.status = EngineStatus.STOPPED
 
     async def _heartbeat_loop(self) -> None:
@@ -171,7 +268,7 @@ class AutomationEngine:
         if not callable(apply_style):
             return
         try:
-            apply_style()
+            apply_style(always_on_top=self.config.window.always_on_top)
         except Exception as error:
             message = str(error)
             if message != self._window_style_error:
@@ -223,10 +320,7 @@ class AutomationEngine:
             await self._ensure_window_style(self.context.window.find_window())
         elif command_type == "start_task":
             name = str(command.get("task", "login_lobby"))
-            if name not in self._task_factories() or (self._task_runner and not self._task_runner.done()):
-                await self._start_task(name)
-            elif await self._preflight(request_id, for_start=True):
-                await self._start_task(name)
+            await self._start_task_command(name, request_id)
         elif command_type == "start_tasks":
             names = command.get("tasks")
             if not isinstance(names, list) or not names or any(not isinstance(name, str) for name in names):
@@ -234,8 +328,16 @@ class AutomationEngine:
             elif any(name not in self._task_factories() for name in names):
                 await self.emit("error", code="TASK_UNKNOWN", message="Unknown task in queue", recoverable=True, details={})
             elif self._task_runner and not self._task_runner.done():
-                await self.emit("error", code="TASK_ALREADY_RUNNING", message="A task is already running", recoverable=True, details={})
-            elif await self._preflight(request_id, for_start=True):
+                if self.status in (EngineStatus.RUNNING, EngineStatus.PAUSED):
+                    await self.emit("error", code="TASK_ALREADY_RUNNING",
+                                    message=f"A task is already running: {names[0]}",
+                                    recoverable=True, details={})
+                else:
+                    await self._clear_stale_runner(self._task_runner)
+                    if await self._preflight(request_id, for_start=True, task_name=names[0]):
+                        self._task_queue = names[1:]
+                        await self._start_task(names[0], preserve_queue=True)
+            elif await self._preflight(request_id, for_start=True, task_name=names[0]):
                 self._task_queue = names[1:]
                 await self._start_task(names[0], preserve_queue=True)
         elif command_type == "pause_task" and self._task_control:
@@ -253,7 +355,8 @@ class AutomationEngine:
         elif command_type == "detect_window":
             await self._detect_window(request_id)
         elif command_type == "task_preflight":
-            await self._preflight(request_id)
+            task_name = command.get("task") if isinstance(command.get("task"), str) else None
+            await self._preflight(request_id, task_name=task_name)
         elif command_type == "capture_frame":
             await self._capture_frame(request_id)
         elif command_type == "test_template":
@@ -300,15 +403,15 @@ class AutomationEngine:
         self.context.memory_guard.enabled = config.memory_protection
         self.context.state_history = StateHistory(config.vision.state_confirmation_count)
 
-        if previous.capture != config.capture:
+        if previous.capture != config.capture or previous.overlay != config.overlay:
+            self.context.capture.close()
             self.context.capture.config = config.capture
-            self.context.capture.backend = None
-            self.context.capture.backend_name = "not_initialized"
+            self.context.capture.overlay_mode = config.overlay.mode
             self.context.capture.last_error = None
 
         await self.emit("settings_reloaded", level="info", source="settings")
 
-    async def _preflight(self, request_id=None, for_start=False):
+    async def _preflight(self, request_id=None, for_start=False, task_name=None):
         window = self.context.window.find_window()
         code = "ready"
         warnings = []
@@ -317,8 +420,6 @@ class AutomationEngine:
         elif not window.is_responding:
             code = "window_unresponsive"
         else:
-            if for_start:
-                self._window_layout_enabled = True
             await self._ensure_window_style(window)
             window = self.context.window.find_window()
             if window is None:
@@ -330,16 +431,57 @@ class AutomationEngine:
                     warnings.append("resolution_differs")
                 if not window.is_foreground:
                     warnings.append("window_not_foreground")
-                try:
-                    frame = self.context.capture.capture(window.client_rect, window.hwnd)
-                    if frame.width <= 0 or frame.height <= 0:
-                        raise ValueError("Empty captured frame")
-                    self.context.metrics.screenshots += 1
-                except Exception:
-                    code = "capture_failed"
+                journal_code = None
+                if task_name == "journal":
+                    journal_code = await self._journal_preflight(window, request_id)
+                if journal_code:
+                    code = journal_code
+                else:
+                    try:
+                        frame = self.context.capture.capture(window.client_rect, window.hwnd)
+                        if frame.width <= 0 or frame.height <= 0:
+                            raise ValueError("Empty captured frame")
+                        self.context.metrics.screenshots += 1
+                    except Exception:
+                        code = "capture_failed"
         await self.emit("task_preflight", ok=code == "ready", code=code, warnings=warnings,
                         request_id=request_id, for_start=for_start, **self._window_health_payload(window))
         return code == "ready"
+
+    async def _journal_preflight(self, window: WindowInfo, request_id=None) -> str | None:
+        """IDV-auto hard gates: UIPI elevation and the 1920x1080 calibration grid."""
+        admin = _is_engine_admin()
+        game_elevated = _process_elevated(window.process_id)
+        if not admin and game_elevated is not False:
+            message = (
+                "第五人格客户端以管理员权限运行，而助手当前不是管理员；"
+                "Windows 的 UIPI 会静默丢弃 SendInput，自动操作不会生效。"
+                "请关闭助手，右键选择“以管理员身份运行”后重试。"
+            )
+            await self.emit(
+                "error", code=ErrorCode.ELEVATION_REQUIRED.value, message=message,
+                recoverable=False, request_id=request_id,
+                details={
+                    "engine_admin": admin,
+                    "game_process_elevated": game_elevated,
+                    "game_process": window.process_name,
+                    "pid": window.process_id,
+                })
+            return "elevation_required"
+        resolution = self.config.window.resolution
+        actual = f"{window.client_rect.width}x{window.client_rect.height}"
+        if resolution != "1920x1080" or actual != "1920x1080":
+            message = (
+                f"加页手记路由依赖 1920x1080 的客户端坐标网格；"
+                f"当前配置 {resolution}、实际 {actual}。"
+                "请在设置中把分辨率改为 1920x1080 并确保游戏窗口使用该客户区后重试。"
+            )
+            await self.emit(
+                "error", code=ErrorCode.RESOLUTION_UNSUPPORTED.value, message=message,
+                recoverable=False, request_id=request_id,
+                details={"configured": resolution, "actual": actual})
+            return "resolution_unsupported"
+        return None
 
     async def _record_failure(self, reason):
         if self.config.debug.get("save_failure_screenshots", True) is not True:
@@ -587,11 +729,57 @@ class AutomationEngine:
             "hunter_match": HunterMatchTask,
             "hunter_rank": HunterRankTask,
             "hide_seek": HideSeekTask,
+            "journal": JournalTask,
         }
+
+    async def _start_task_command(self, task_name: str, request_id: str | None = None) -> None:
+        """Explicit start path: unknown, busy, stale runner, or preflight then start."""
+        if task_name not in self._task_factories():
+            await self.emit("error", code="TASK_UNKNOWN", message=f"Unknown task: {task_name}",
+                            recoverable=True, details={}, request_id=request_id)
+            return
+        runner = self._task_runner
+        if runner is not None and not runner.done():
+            if self.status in (EngineStatus.RUNNING, EngineStatus.PAUSED):
+                await self.emit("error", code="TASK_ALREADY_RUNNING",
+                                message=f"A task is already running: {task_name}",
+                                recoverable=True, details={}, request_id=request_id)
+                return
+            # The engine reported idle while a coroutine is still alive: a stale
+            # runner from an earlier session must not block the new start.
+            await self._clear_stale_runner(runner)
+        if await self._preflight(request_id, for_start=True, task_name=task_name):
+            await self._start_task(task_name)
+
+    async def _clear_stale_runner(self, runner: asyncio.Task[None]) -> None:
+        logger.warning(
+            "Clearing stale task runner: engine status is %s while %s is still alive",
+            self.status.value, self._active_task_id or "a task",
+        )
+        self._task_queue.clear()
+        if self._task_control:
+            self._task_control.cancel()
+        runner.cancel()
+        _, pending = await asyncio.wait({runner}, timeout=_STALE_RUNNER_TIMEOUT_SECONDS)
+        if pending:
+            logger.warning("Stale task runner did not stop within %ss; detaching it",
+                           _STALE_RUNNER_TIMEOUT_SECONDS)
+        else:
+            with suppress(asyncio.CancelledError, Exception):
+                runner.result()
+        self._task_runner = None
+        self._task_control = None
+        self._active_task_id = None
+        self.status, self.task_status = EngineStatus.IDLE, "idle"
+        if self._window_layout_enabled:
+            self._window_layout_enabled = False
+            await self._restore_window_style()
 
     async def _start_task(self, task_name: str, preserve_queue: bool = False) -> None:
         if self._task_runner and not self._task_runner.done():
-            await self.emit("error", code="TASK_ALREADY_RUNNING", message="A task is already running", recoverable=True, details={})
+            await self.emit("error", code="TASK_ALREADY_RUNNING",
+                            message=f"A task is already running: {task_name}",
+                            recoverable=True, details={})
             return
         factories = self._task_factories()
         if task_name not in factories:
@@ -663,6 +851,10 @@ class AutomationEngine:
             self._task_queue.clear()
             self._task_control = None
             self._active_task_id = None
+            # Idle must not keep the automation layout (docs/adr/0001); a
+            # queued handoff above keeps it active for the next task.
+            self._window_layout_enabled = False
+            await self._restore_window_style()
 
     async def _release_inputs(self) -> str | None:
         try:
@@ -684,3 +876,8 @@ class AutomationEngine:
             await self._task_runner
         await self._release_inputs()
         self.status, self.task_status = EngineStatus.IDLE, "idle"
+        if not self._shutdown.is_set() and self._window_layout_enabled:
+            # A task that returned normally already restored in _run_task; a
+            # cancelled runner skips that block, so the user stop covers it.
+            self._window_layout_enabled = False
+            await self._restore_window_style()

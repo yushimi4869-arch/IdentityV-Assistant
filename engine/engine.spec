@@ -9,6 +9,11 @@ datas.append((str(root / "engine/build/third-party-sources"), "third-party-sourc
 for file in (root / "assets" / "templates").rglob("*"):
     if file.is_file() and "reference" not in file.parts and file.suffix in (".png", ".json"):
         datas.append((str(file), str(file.parent.relative_to(root))))
+# Vendored IDV-auto payload (python sources + maps/templates) is read from
+# _MEIPASS by tasks/journal_task.py's isolated loader at runtime.
+for file in (root / "idv-auto").rglob("*"):
+    if file.is_file() and "__pycache__" not in file.parts:
+        datas.append((str(file), str(file.parent.relative_to(root))))
 binaries = []
 hiddenimports = ["mss", "mss.windows", "capture.mss_capture", "capture.dxcam_capture",
                  "capture.wgc_capture", "win32api", "win32gui", "win32con", "win32process"]

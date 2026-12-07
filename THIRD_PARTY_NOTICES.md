@@ -32,6 +32,23 @@ in [the bundled map inventory](assets/journal/README.md). Floor-selector referen
 images in `assets/templates/journal/` are crops of supplied Identity V screenshots;
 the same game-artwork rights apply.
 
+## IDV-auto embedded snapshot
+
+`idv-auto/` is an embedded snapshot of the IDV-auto project (the user's local
+upstream checkout; no public remote is configured for it), Copyright (C) 2026
+yushimi4869-arch (IDV-auto authors), licensed **GPL-3.0-only**. It entered this
+repository through the user's own commit `8795b52`; the upstream repository does
+not contain this assistant's source.
+
+Sync is one-way from the upstream project through `scripts/sync_idv_auto.py`. Do
+not edit the embedded copy in place and expect the change to persist: fixes belong
+upstream and arrive through the sync script.
+
+Game screenshots, recognition templates, wiki text and other game-derived assets
+retain their original rights and are not relicensed by GPL-3.0-only. The
+assistant's first-party GPL grant does not extend to them. See
+[ADR 0004](docs/adr/0004-journal-merge-and-vendored-sync.md).
+
 The optional OpenCV FFmpeg video plugin is excluded from this installer; image
 processing and screen capture do not require it. Shapely includes GEOS under
 LGPL-2.1. This component remains under its original license, including rights to
@@ -64,3 +81,7 @@ Original ISC and MIT notices are included in `assets/icons/LUCIDE_LICENSE.txt`.
 ## Markdown rendering
 
 The frontend uses [react-markdown](https://github.com/remarkjs/react-markdown) under the [MIT license](https://github.com/remarkjs/react-markdown/blob/main/license), with its unified/remark dependencies retaining their own package licenses. Release content is rendered as React elements; raw HTML and embedded images are disabled.
+
+## Bundled UI fonts and Windows DirectML runtime
+
+The self-hosted subsets in `frontend/public/fonts/SourceHanSansSC-*.woff2` are generated from Noto Sans SC / Source Han Sans SC (SIL Open Font License 1.1) via `frontend/scripts/make_fonts.py`. On Windows builds, the OCR engine optionally links `onnxruntime-directml` (MIT License) instead of CPU-only `onnxruntime`; exact versions and full license texts are emitted into `engine/_internal/THIRD_PARTY_LICENSES.txt` at release build time.

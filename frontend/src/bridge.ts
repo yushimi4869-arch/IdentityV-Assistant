@@ -6,6 +6,7 @@ import type {
   DiagnosticRequest,
   EngineEvent,
   EngineSnapshot,
+  OverlayRuntimeState,
   Settings,
 } from "./types";
 
@@ -73,6 +74,9 @@ export const bridge = {
   getEngineSnapshot: () => invoke<EngineSnapshot>("get_engine_snapshot"),
   loadSettings: () => invoke<Settings>("load_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
+  reloadHotkeys: () => invoke<void>("hotkeys_reload"),
+  onHotkey: (handler: (event: { action?: string }) => void): Promise<UnlistenFn> =>
+    listen<{ action?: string }>("hotkey", ({ payload }) => handler(payload)),
   setPowerPrevention: (systemSleep: boolean, displaySleep: boolean) =>
     invoke<void>("set_power_prevention", { systemSleep, displaySleep }),
   appendUiLog: (entry: Record<string, unknown>) => invoke<void>("append_ui_log", { entry }),
@@ -80,10 +84,19 @@ export const bridge = {
   taskPreflight: () => invoke<DiagnosticRequest>("task_preflight"),
   captureFrame: () => invoke<DiagnosticRequest>("capture_frame"),
   readDebugFrame: (path: string) => invoke<string>("read_debug_frame", { path }),
+  journalHistory: () => invoke<import("./types").JournalHistoryRow[]>("journal_history"),
+  journalClearHistory: () => invoke<void>("journal_clear_history"),
+  journalExportHistory: () => invoke<string>("journal_export_history"),
   testTemplate: (template: string) =>
     invoke<DiagnosticRequest>("test_template", { template }),
   inputTest: (action: Record<string, unknown>) =>
     invoke<DiagnosticRequest>("input_test", { action }),
+  setOverlayMode: (mode: Settings["overlay"]["mode"]) =>
+    invoke<string>("overlay_set_mode", { mode }),
+  getOverlayState: () => invoke<OverlayRuntimeState>("overlay_status"),
+  toggleOverlay: () => invoke<boolean>("overlay_toggle"),
+  onOverlayState: (handler: (state: OverlayRuntimeState) => void): Promise<UnlistenFn> =>
+    listen<OverlayRuntimeState>("overlay_state", ({ payload }) => handler(payload)),
   onEngineEvent: (handler: (event: EngineEvent) => void): Promise<UnlistenFn> =>
     listen<EngineEvent>("engine-event", ({ payload }) => handler(payload)),
 };

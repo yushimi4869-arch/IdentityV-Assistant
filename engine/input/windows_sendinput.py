@@ -175,7 +175,17 @@ class WindowsClientInput(InputBackend):
 
 
 def _scan_code(key: str) -> int:
-    codes = {"ESC": 0x01, "TAB": 0x0F, "ENTER": 0x1C, "ALT": 0x38, "SPACE": 0x39}
+    codes = {
+        "ESC": 0x01, "TAB": 0x0F, "ENTER": 0x1C, "ALT": 0x38, "SPACE": 0x39,
+        "SHIFT": 0x2A, "CTRL": 0x1D, "CONTROL": 0x1D, "BACKSPACE": 0x0E,
+        "~": 0x29, "`": 0x29,
+        "-": 0x0C, "=": 0x0D, "[": 0x1A, "]": 0x1B, "\\": 0x2B,
+        ";": 0x27, "'": 0x28, ",": 0x33, ".": 0x34, "/": 0x35,
+    }
+    for index in range(1, 11):
+        codes[f"F{index}"] = 0x3A + index
+    codes["F11"] = 0x57
+    codes["F12"] = 0x58
     for row, start in (("1234567890", 0x02), ("QWERTYUIOP", 0x10), ("ASDFGHJKL", 0x1E), ("ZXCVBNM", 0x2C)):
         codes.update({letter: start + index for index, letter in enumerate(row)})
     try:
@@ -186,7 +196,8 @@ def _scan_code(key: str) -> int:
 
 def _virtual_key(key: str) -> int:
     normalized = key.upper()
-    named = {"ENTER": 0x0D, "ESC": 0x1B, "SPACE": 0x20, "TAB": 0x09, "ALT": 0x12}
+    named = {"ENTER": 0x0D, "ESC": 0x1B, "SPACE": 0x20, "TAB": 0x09, "ALT": 0x12,
+             "SHIFT": 0x10, "CTRL": 0x11, "CONTROL": 0x11, "BACKSPACE": 0x08}
     if normalized in named:
         return named[normalized]
     if len(normalized) == 1 and normalized in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789":

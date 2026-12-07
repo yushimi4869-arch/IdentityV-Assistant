@@ -67,6 +67,10 @@ fn validate_tree(value: &Value, template: &Value, path: &str) -> Result<(), Stri
                 "settings.automation.click_position_jitter_px" => (1., 50., true),
                 "settings.automation.click_interval_jitter_ms"
                 | "settings.automation.click_duration_jitter_ms" => (1., 2000., true),
+                "settings.game_window.refocus_grace_sec"
+                | "settings.game_window.refocus_cooldown_sec"
+                | "settings.overlay.reassert_sec" => (0., 60., false),
+                "settings.game_window.refocus_max_per_min" => (0., 600., true),
                 _ => (0., 10000., true),
             };
             if number < min || number > max || integral && value.as_u64().is_none() {
@@ -91,6 +95,7 @@ fn validate_tree(value: &Value, template: &Value, path: &str) -> Result<(), Stri
                         "hunter_match",
                         "hunter_rank",
                         "hide_seek",
+                        "journal",
                     ]
                     .contains(&v.as_str().unwrap_or(""))
                 })
@@ -180,6 +185,7 @@ fn import_backup(value: &Value) -> Result<Value, String> {
     migrate_position(&mut result, &value["settings"]);
     // Parse the hotkey before any desktop effect or file replacement.
     crate::journal_shortcut::validate(&result)?;
+    crate::hotkeys::validate(&result)?;
     result["app"]["engine_hotkey"]
         .as_str()
         .unwrap_or("")

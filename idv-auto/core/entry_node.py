@@ -13,8 +13,10 @@ import time
 
 import config
 from . import nav
+from .gate_visual import gate_visual_from_cfg
 from .map_landmark import MapLandmarkReader
-from .node_nav import MapWalker, resolve_vectors, vector_report
+from .node_nav import (MapWalker, resolve_vectors, vector_report, backward_turn_plan,
+                       key_quant_residual_deg, left_of, right_of)
 
 
 def _readable_player(data):
@@ -37,6 +39,84 @@ def _readable_player(data):
     if getattr(config, "MAP_VIEW_MYPOS_GATE", False) and data.get("view") != "myloc":
         return None
     return data.get("player")
+
+
+def resume_waypoint_index(player_xy, waypoints, start=0, fallback=0, enabled=True):
+    """重试/重入时按**玩家当前地图坐标**选最近的前向航点（纯函数，便于回归）。
+
+    ── 为什么需要它（`journal_20261205_174437.log` 17:47:11~17:47:28）────────
+      玩家已经走到 base≈(1351,524)（门外一带），节点"连续读不到玩家标记"失败 →
+      `tasks/states.py::_fail_or_retry`（L3788）重试时 `controller.begin(
+      waypoint=ctx.entry_start_waypoint)`，而 `entry_start_waypoint` 只在
+      `main.py:242` 从 CLI 取一次（默认 0）⇒ `begin`（L78）把 `self.waypoint`
+      归零 ⇒ 目标跳回 `path[0]`（走廊起点）⇒ 角色**倒着走回 400~600px**。
+
+    ── 规则（D006：`enabled=False` ⇒ 直接返回 `fallback`，逐字节旧行为）───────
+      · 只在 `start..len-1` 里选 —— `start` = 上次失败前的航点序号，
+        **不许跳回已走过的段**；当前位置离更后面的航点明显更近时，允许跳段；
+      · 取距离最近者；且必须满足 `dist(候选) < dist(0 号航点)` ——
+        否则保持原序号（`fallback`），绝不为了"最近"把目标拉到身后；
+      · `player_xy` 不可用（None / NaN / 越界）⇒ `fallback`
+        （调用方传"上次失败前的航点序号"，再拿不到才 0）。
+
+    返回 `int` 航点序号（恒在 `[0, len-1]`）。
+    """
+    wps = list(waypoints or ())
+    if not wps:
+        return max(0, int(fallback))
+    fb = min(max(0, int(fallback)), len(wps) - 1)
+    if not enabled or player_xy is None:
+        return fb
+    try:
+        px, py = float(player_xy[0]), float(player_xy[1])
+    except (TypeError, IndexError, ValueError):
+        return fb
+    if not (math.isfinite(px) and math.isfinite(py)):
+        return fb
+    lo = min(max(0, int(start)), len(wps) - 1)
+
+    def dist(i):
+        try:
+            return math.hypot(float(wps[i][0]) - px, float(wps[i][1]) - py)
+        except (TypeError, IndexError, ValueError):
+            return float("inf")
+
+    d0 = dist(0)
+    best = min(range(lo, len(wps)), key=dist)
+    if dist(best) < d0:
+        return int(best)
+    return fb
+
+
+def gate_face_east_deg(vec_w, min_deg=35.0):
+    """`vec_w` 要转多少度才能面向**正东**（大门方向，纯函数，便于回归）。
+
+    ★ 2026-12-06（b21）P0-C②：11:53 局第 2 次重试标定 `W=(+5,-14)`（角 -70°）——
+      侧身面北看墙，关图量正前方棕色面积只有 0.5%；而大门在**正东**（地图 +x）。
+      先按本函数算出的角度单次转镜头面向大门，再量面积，比"判远→原地小步"可靠。
+
+    坐标系（与 `node_nav.right_of` / `backward_turn_plan` 同源）：地图 `+x`=东、`+y`=南。
+      带符号顺时针转角 `deg = degrees(atan2(-wy, wx))`，`+` = 右转/顺时针
+      （与 `KeyMotion.turn_deg` 同符号）：
+        · `W=(+5,-14)` 朝北偏东 → **+70.3°**（右转面东）；
+        · `W=(0,+1)`  朝南     → **-90°**（左转面东）；
+        · `W=(+1,0)`  已朝东   → 0°。
+
+    `abs(deg) <= min_deg`（默认 35°，基本已朝东）或向量无效/为零 ⇒ 返回 `0.0`
+    （调用方据此"不转"），绝不返回 None。
+    """
+    try:
+        wx, wy = float(vec_w[0]), float(vec_w[1])
+    except (TypeError, IndexError, ValueError):
+        return 0.0
+    if not (math.isfinite(wx) and math.isfinite(wy)):
+        return 0.0
+    if abs(wx) < 1e-9 and abs(wy) < 1e-9:
+        return 0.0
+    deg = math.degrees(math.atan2(-wy, wx))
+    if abs(deg) > float(min_deg):
+        return deg
+    return 0.0
 
 
 class EntryNode:
@@ -74,8 +154,32 @@ class EntryNode:
         状态重入应复用同一 EntryNode，不重新 begin。进楼完成标志存 ctx，
         不存 FSM 状态实例，避免 Explore/Loot 往返把本局完成记忆清掉。
         """
+        # ★ 2026-12-05（b12b，D006）：**重试/重入航点续跑**的记账。
+        #   重入（`_fail_or_retry`/`tasks/states.py:3788` 再调 begin）时，先把
+        #   "上次停下的航点"记进 `_resume_from`，再允许首次有效读帧按玩家坐标精修；
+        #   拿不到玩家坐标这一段就沿用 `_resume_from`，绝不回到 0（首局 begin 时
+        #   `phase` 还是 `idle`/无旧值 ⇒ 不触发，行为与改动前逐字节相同）。
+        #   ⚠️ 必须在 `self.phase = "open_map"` **之前**读旧相位。
+        _prev_phase = getattr(self, "phase", "idle")
+        _prev_wp = getattr(self, "waypoint", None)
         self.phase = "open_map"
+        self._resume_from = None
+        self._resume_pending = False
+        if (bool(self.cfg.get("resume_nearest_waypoint_on_retry", True))
+                and _prev_wp is not None and _prev_phase not in ("idle", None)):
+            self._resume_from = int(_prev_wp)
+            self._resume_pending = True
         self.waypoint = int(waypoint)
+        if self._resume_pending:
+            self.waypoint = max(self.waypoint, self._resume_from)
+        # ★ 2026-12-05（b12b）：目标在身后转身的每节点配额（begin 复位）。
+        self._backward_turns = 0
+        # ★ 2026-12-05 夜（b17）：位置可信度 / 单帧锚暂态 / 身后看门狗（begin 复位）。
+        self._landmark_miss = 0     # 连续"同帧锚读不到"的拍数（达上限才失败）
+        self._approx_n = 0          # 连续"位置跳变不可信"的拍数（3 拍后接受新基准）
+        self._behind_n = 0          # 身后连续"没更近"的拍数（达 6 → 进绕障）
+        self._behind_d0 = None      # 身后看门狗：上一拍的距离
+        self._held_keys = set()
         self.steps = 0
         self._t0 = time.monotonic()
         self._next_read = 0.0
@@ -83,6 +187,11 @@ class EntryNode:
         self._stuck = 0
         self._last_position = None
         self._moved = False
+        # ★ 2026-12-06（b23）：跳变自适应用的上一拍时刻 / 短向量纠偏状态 /
+        #   上一拍实际发出的键（固定脉冲与连续按住两条路径都要记）。
+        self._last_pos_t = None
+        self._calib_needs_heal = False
+        self._last_step_keys = ()
         self._door_sent = False
         self._door_sent_t = 0.0
         self._door_retries = 0
@@ -102,6 +211,19 @@ class EntryNode:
         #   ⇒ 等满之后**不许立刻失败**，要有界地再逼近几步（每步复查提示）。
         self._approach_tries = 0
         self._approach_watch = None
+        # ★ 2026-12-06（b18）：门口视觉判定（棕色大门面积 → 近/远）。
+        #   到位后先记地图距门外点，再关图量面积；判近就不再奔跑、直接按 F。
+        self._gate_visual_last = None   # 最近一次量面积的结果 dict
+        self._gate_visual_at = 0.0      # 上次量面积的 monotonic 时刻（限频）
+        self._gate_visual_tries = 0     # 判远后补小步的次数
+        self._gate_map_dist = None      # 点3 到位时的地图距门外点（px）
+        self._gate_visual_fired = False # 本局是否已由视觉判定按过 F（日志追溯）
+        # ★ 2026-12-06（b23）：视觉近判据命中但门提示仍不弹时的补按次数（≤1）。
+        self._gate_visual_near_retries = 0
+        # ★ 2026-12-06（b21）P0-C②：门口视觉侧视 → 转面向大门**每节点最多 1 次**。
+        #   11:53 局标定 W=(+5,-14)（侧身面北看墙）时，正前方棕色面积只有 0.5%，
+        #   先转镜头面向大门再量；置位后绝不二次转（防"转来转去"）。`begin` 复位。
+        self._gate_visual_faced = False
         # ★★ 2026-09-30 16:xx：**每局开图后的就地方向标定**（修 run 3 事故）。
         #   为什么必须每局做：W 的方向 = **相机前方**，而相机在开图前刚被 `EnterGate`
         #   转过（run 3 日志 16:23:56~58 净 +21°）⇒ 每局都不同。固定 `KEY_AXIS`
@@ -393,6 +515,24 @@ class EntryNode:
                 return self._publish(ctx, "running", "标定量不到 → 换位置重试")
 
         self.walker.set_vectors(vec_w, vec_d)
+        # ★ 2026-12-06（b23 · D006 可回退）：单键短向量在线纠偏的布防。
+        #   标定只测到单键（note 含"只测到"）或双键夹角异常（含"夹角"）时，正交基
+        #   是由一段很短（< `calib_short_vec_heal_px`）的位移推出来的，方向误差会被
+        #   后续连续走位放大；布防后下一拍单键实走够长即用实测位移重建正交基。
+        #   0.0 = 关闭（逐字节旧行为）。
+        self._calib_needs_heal = False
+        if ok and vec_w and vec_d:
+            _heal_px = float(self.cfg.get("calib_short_vec_heal_px", 0.0) or 0.0)
+            _note = self._calib_note or ""
+            if (_heal_px > 0.0
+                    and ("只测到" in _note or "夹角" in _note)
+                    and math.hypot(float(vec_w[0]), float(vec_w[1])) < _heal_px):
+                self._calib_needs_heal = True
+                if self.log:
+                    self.log("[首入节点] 标定短向量 |vec_w|=%.1fpx < %.0fpx（%s）"
+                             "→ 布防在线纠偏"
+                             % (math.hypot(float(vec_w[0]), float(vec_w[1])),
+                                _heal_px, _note))
         if self.log:
             self.log("[首入节点] 方向标定：%s ⇒ %s（%s）" % (
                 self._calib_note or why,
@@ -418,7 +558,24 @@ class EntryNode:
         self._miss = 0
         landmark = self.landmarks.read(frame, data, pin=self._pin)
         if not landmark.get("found"):
+            # ★ 2026-12-05 夜（b17）：**单帧锚失败不再立刻判死**。
+            #   23:09 局在"刚转过镜头"的同一帧连吃 4 次 `同帧入口定位失败`，
+            #   每次都把整个节点打回 Explore。相机刚动过时锚响应 0.463 是暂态
+            #   （下一拍重抓帧才是新画面），⇒ 连续 miss 达 `landmark_miss_max`
+            #   才失败；中间只重读，不计步、不判死。
+            #   ⚠️ 测试桩的 cfg 不带此键 ⇒ 默认 1 = 逐字节旧行为（D006）。
+            self._landmark_miss = int(getattr(self, "_landmark_miss", 0)) + 1
+            _miss_max = max(1, int(self.cfg.get("landmark_miss_max", 1) or 1))
+            if self._landmark_miss < _miss_max:
+                self._next_read = time.monotonic() + float(self.cfg.get("settle_sec", 0.25))
+                if self.log:
+                    self.log("[首入节点] 入口锚暂未读到（%s）→ 第 %d/%d 拍，重读（不判失败）"
+                             % (landmark.get("reason", ""), self._landmark_miss, _miss_max))
+                return self._publish(ctx, "running",
+                                     "入口锚暂未读到 → 原地重读（%d/%d）"
+                                     % (self._landmark_miss, _miss_max))
             return self.abort(ctx, act, "同帧入口定位失败：" + landmark.get("reason", ""))
+        self._landmark_miss = 0
         # 只有**严格双锚一致**（`pinned=False`）才建立/刷新 pin；沿用来的值不自我刷新
         # （否则一次沿用会变成下一次沿用的依据 —— 证据链就断了）。
         # ★ 单锚（`solo=True`）同理**不许**建立 pin：它只有一个锚点头。
@@ -441,6 +598,21 @@ class EntryNode:
             return self.abort(ctx, act, "入口路线或当前航段无效")
         cx, cy = (float(v) for v in player["center"])
         dx, dy = landmark["offset"]
+        # ★ 2026-12-05（b12b，D006）：**重试/重入航点续跑** —— 只在重开图后的首个
+        #   有效读帧里选一次（选完即清 `_resume_pending`，同一次开图内不许再跳段）。
+        #   坐标用**去掉视窗平移的 base**（`cx-dx, cy-dy`），与 `path` 同一坐标系。
+        if getattr(self, "_resume_pending", False):
+            _old_wp = int(self.waypoint)
+            self.waypoint = resume_waypoint_index(
+                (cx - float(dx), cy - float(dy)), path,
+                start=int(getattr(self, "_resume_from", 0) or 0),
+                fallback=_old_wp,
+                enabled=bool(self.cfg.get("resume_nearest_waypoint_on_retry", True)))
+            self._resume_pending = False
+            if self.log:
+                self.log("[首入节点] 重试续跑：上次航点 %d → 玩家 base(%.0f,%.0f) ⇒ 选航点 %d/%d"
+                         % (_old_wp, cx - float(dx), cy - float(dy),
+                            self.waypoint, len(path) - 1))
         bx, by = path[self.waypoint]
         tx, ty = float(bx) + dx, float(by) + dy
         ex, ey = tx - cx, ty - cy
@@ -474,9 +646,96 @@ class EntryNode:
                               offset=(dx, dy), dist=dist, align_y=base_y)
         # 比较去掉视窗平移后的玩家坐标，避免把地图平移当成角色移动。
         position = (cx - dx, cy - dy)
+        # ★ 2026-12-05 夜（b17）：**位置可信度闸**（单拍跳变不决策）。
+        #   跳变 > `pos_jump_px` 只可能是"视图平移被重估 / 粗定位换锚"，不是角色瞬移；
+        #   这一拍照常走，就会拿错基准判"到位/卡死/身后"。⇒ 只记读数，下一拍再比。
+        #   ⚠️ 测试桩 cfg 不带此键 ⇒ 默认 1e9 = 永不触发（D006）。
+        jump = None
+        if self._last_position is not None:
+            jump = math.hypot(position[0] - self._last_position[0],
+                              position[1] - self._last_position[1])
+        _jump_lim = float(self.cfg.get("pos_jump_px", 1e9) or 1e9)
+        # ★ 2026-12-06（b23 · D006 可回退）：**跳变阈值按真实 dt 自适应**。
+        #   b17 固定 40px 是按 0.2~0.3s 快拍标的；偶发慢帧（OCR/重规划卡 2s+）时
+        #   真走位 100px 会被误判为视图平移而整拍不决策。只在 dt > 0.8s 时放宽到
+        #   max(40, dt × 65px/s)，硬顶 220px；`pos_jump_dt_px_per_sec=0.0`（旧测试桩
+        #   不传此键）⇒ 逐字节保持 b17 固定阈值。
+        _dt_rate = float(self.cfg.get("pos_jump_dt_px_per_sec", 0.0) or 0.0)
+        _prev_t = getattr(self, "_last_pos_t", None)
+        if _prev_t is not None and _dt_rate > 0.0:
+            _dt = max(0.0, time.monotonic() - float(_prev_t))
+            if _dt > 0.8:
+                _jump_lim = min(220.0, max(_jump_lim, _dt * _dt_rate))
+        if jump is not None and jump > _jump_lim:
+            self._approx_n = int(getattr(self, "_approx_n", 0)) + 1
+            # 连续 3 拍都跳 ⇒ 不是暂态，是新基准（粗定位换锚后的稳定结果）。
+            # 必须接受，否则会永远停在"只重读"，等 FSM 超时。
+            if self._approx_n >= 3:
+                self._approx_n = 0
+                self._last_position = position
+                self._last_pos_t = time.monotonic()
+                if self.log:
+                    self.log("[首入节点] 位置连续 3 拍跳变 > %.0fpx → 接受新基准继续"
+                             % _jump_lim)
+            else:
+                # ★ 2026-12-06（b21）P0-B：**跳变这一拍必须松开持续按住的 WASD**。
+                #   11:53 局 11:56:27 行进间保持按住 `d+w`，离门外点仅 9px 时触发
+                #   单拍跳变 124px（> `pos_jump_px=40`）→ 本拍"只重读不决策"，
+                #   但旧代码没松键 ⇒ 角色继续按住冲过头、丢标记 ⇒ 第 1/2 次失败。
+                #   ⚠️ D006 回退：`pos_jump_release_keys=False` ⇒ 逐字节 b17 旧行为。
+                if (bool(self.cfg.get("pos_jump_release_keys", True))
+                        and getattr(self, "_held_keys", None)):
+                    errors = self.walker._release(ctx)
+                    self._held_keys = set()
+                    if errors and self.log:
+                        self.log("[首入节点] 位置跳变松键失败：" + "; ".join(errors))
+                self._moved = False
+                self._last_position = position
+                self._last_pos_t = time.monotonic()
+                self._next_read = time.monotonic() + float(self.cfg.get("settle_sec", 0.25))
+                if self.log:
+                    self.log("[首入节点] 位置单拍跳变 %.0fpx > %.0f → 视为视图平移/粗定位，"
+                             "本拍只重读、不决策" % (jump, _jump_lim))
+                return self._publish(ctx, "running",
+                                     "位置跳变 %.0fpx（不可信）→ 本拍只重读" % jump, **detail)
+        else:
+            self._approx_n = 0
         if self._moved and self._last_position is not None:
-            changed = math.hypot(position[0] - self._last_position[0],
-                                 position[1] - self._last_position[1])
+            changed = jump
+            # ★ 2026-12-06（b23 · D006 可回退）：**单键短向量在线纠偏**。
+            #   标定只测到单键/夹角异常时，正交基是由 < `calib_short_vec_heal_px`
+            #   的短位移推的；这拍仍是**同一个单键**且实走够长（且不是跳变拍），
+            #   就用实测位移反推该键的真实方向，并按 `right_of` 重建正交基。
+            #   0.0 / 旧测试桩不传此键 ⇒ 不纠偏（逐字节旧行为）。
+            _heal_px = float(self.cfg.get("calib_short_vec_heal_px", 0.0) or 0.0)
+            if (getattr(self, "_calib_needs_heal", False) and _heal_px > 0.0
+                    and (jump is None or jump <= _jump_lim)):
+                _keys = tuple(getattr(self, "_last_step_keys", ()) or ())
+                _dx = position[0] - self._last_position[0]
+                _dy = position[1] - self._last_position[1]
+                if len(_keys) == 1 and math.hypot(_dx, _dy) >= _heal_px:
+                    _key = str(_keys[0]).lower()
+                    if _key == "w":
+                        _vw = (_dx, _dy)
+                    elif _key == "s":
+                        _vw = (-_dx, -_dy)
+                    elif _key == "d":
+                        _vw = left_of((_dx, _dy))      # d 实测 = vec_d
+                    elif _key == "a":
+                        _vw = left_of((-_dx, -_dy))    # a 实测 = -vec_d
+                    else:
+                        _vw = None
+                    if _vw is not None:
+                        _vd = right_of(_vw)
+                        self.walker.vec_w = _vw
+                        self.walker.vec_d = _vd
+                        self._calib_needs_heal = False
+                        if self.log:
+                            self.log("[首入节点] 短向量在线纠偏：按 %s 实走 "
+                                     "(%.1f,%.1f)px ≥ %.0fpx → vec_w=(%.1f,%.1f)、"
+                                     "vec_d=(%.1f,%.1f)"
+                                     % (_key, _dx, _dy, _heal_px,
+                                        _vw[0], _vw[1], _vd[0], _vd[1]))
             self._stuck = self._stuck + 1 if changed <= float(self.cfg.get("stuck_px", 3)) else 0
             if self._stuck >= int(self.cfg.get("max_stuck_steps", 4)):
                 # ★★★ 2026-09-30 真机后改：**不再直接失败，先进绕障相位**。
@@ -490,11 +749,18 @@ class EntryNode:
                 return self._enter_escape(ctx, act, keys0, (ex, ey), detail)
         self._moved = False
         self._last_position = position
+        self._last_pos_t = time.monotonic()
         final = self.waypoint == len(path) - 1
         radius = float(self.cfg.get("gate_arrive_px" if final else "arrive_px", 18 if final else 25))
         if dist <= radius:
             if final:
                 self.phase = "close_map"
+                # ★ 2026-12-06（b18）：记下「地图双检①」的距门读数，关图后量棕色面积。
+                self._gate_map_dist = float(dist)
+                if self.log and bool(self.cfg.get("gate_visual_enabled", False)):
+                    self.log("[首入节点] 门口双检①地图：玩家距门外点 %.1fpx"
+                             "（≤%.0f 即贴门）→ 关图量棕色大门面积"
+                             % (float(dist), float(radius)))
                 return self._publish(ctx, "running", "地图门外点到位；下一拍确认关图", **detail)
             self.waypoint += 1
             self._stuck = 0
@@ -503,10 +769,79 @@ class EntryNode:
             return self.abort(ctx, act, "地图行走步数达到上限")
         dead = float(self.cfg.get("dead_px", 9.0))
         keys = self.walker.plan(ex, ey, dead)
+        # ★ 2026-12-05（b12b，D006）：**目标在身后 → 先转镜头，不按 s**。
+        #   决策在纯函数 `node_nav.backward_turn_plan` 里（三条同时成立才转：
+        #   组合含 s + 「目标方向 vs vec_w」夹角 > 阈值 + 配额/原语可用）。
+        #   关闭开关 / 超限 / 原语不可用 ⇒ 该函数返回原组合 ⇒ 本拍逐字节旧行为。
+        turn = backward_turn_plan(
+            ex, ey, keys, self.walker.vec_w, self.walker.vec_d,
+            enabled=bool(self.cfg.get("backward_turn_enabled", True)),
+            deg_threshold=float(self.cfg.get("backward_turn_deg_threshold", 120.0)),
+            max_deg=float(self.cfg.get("backward_turn_max_deg", 180.0)),
+            turns_used=int(getattr(self, "_backward_turns", 0)),
+            max_per_node=int(self.cfg.get("backward_turn_max_per_node", 2)),
+            turn_available=self._turn_primitive_available(ctx))
+        if turn["turn"]:
+            # ★ 2026-12-05 夜（b17）：**身后不转镜头**（默认 "stuck_only"）。
+            #   23:09 局：单拍过冲 56px 判「身后 128°」→ 关图硬转 128°、把唯一
+            #   可靠的资产（刚测出的双轴）作废 → 重开图锚 0.463×4 → 节点两连败。
+            #   ⇒ 默认只后退/横移；连续 6 拍不更近才交**绕障**（那里的转向是
+            #   "关图后仍不动"的硬证据）。"always" = b12b 旧行为（D006 可回退）。
+            _mode = str(self.cfg.get("backward_turn_mode") or "always").lower()
+            if _mode == "stuck_only":
+                if self._behind_d0 is None or dist < float(self._behind_d0) - 2.0:
+                    self._behind_d0 = float(dist)
+                    self._behind_n = 0
+                self._behind_n = int(getattr(self, "_behind_n", 0)) + 1
+                if self._behind_n == 1 and self.log:
+                    self.log("[首入节点] 目标在身后 %.0f° 但 mode=stuck_only → 按 %s "
+                             "后退/横移（不转镜头；连续 6 拍不靠近转绕障）"
+                             % (float(turn.get("angle", 0.0)), "+".join(keys)))
+                if self._behind_n >= 6:
+                    self._behind_n = 0
+                    self._behind_d0 = None
+                    self._held_keys = set()
+                    return self._enter_escape(ctx, act, keys, (ex, ey), detail)
+                return self._send_walk_keys(ctx, act, keys, dist, detail, final)
+            return self._backward_turn_tick(ctx, act, turn, keys, dist, detail, final)
+        # 目标已不在身后 ⇒ 身后看门狗归零（否则下一次"身后"会被旧计数直接推去绕障）
+        self._behind_n = 0
+        self._behind_d0 = None
+        return self._send_walk_keys(ctx, act, keys, dist, detail, final)
+
+    def _send_walk_keys(self, ctx, act, keys, dist, detail, final):
+        """把这一拍的走位键真正发出去（原 `_walk_tick` 尾部，一处不改动语义）。
+
+        抽出来是为了让「转身回退」这条路径也能**逐字节复用**旧的发送/节流逻辑。
+        """
         maximum = float(self.cfg.get("gate_max_step_sec" if final else "step_sec", 0.40 if final else 0.8))
         minimum = min(maximum, float(self.cfg.get("min_step_sec", 0.15)))
         rate = max(1.0, float(self.cfg.get("control_px_per_sec", 32.0)))
         seconds = max(minimum, min(maximum, dist / rate * 0.5))
+        # ★ 2026-12-05 夜（b17）：**量化残差限幅**。
+        #   相机轴向与 8 向键位不对齐（如 W 偏 −19°）时，每拍都有系统性侧向误差，
+        #   误差 ∝ 步长；23:09 局 2 秒 `a+w` 冲过目标 y 整整 56px 就是这么来的。
+        #   残差 > `skew_step_shrink_deg` ⇒ 单拍 ×factor（仍 ≥ min_step_sec），
+        #   并且**这一拍退回定长脉冲**（continuous 模式会一直按住，
+        #   方向不变就不松键 ⇒ 越线后还在冲，正是 56px 过冲的形态）。
+        _shrink = False
+        if bool(self.cfg.get("skew_step_shrink", False)) and self.walker.vec_w is not None:
+            resid = None
+            try:
+                tgt, ply = detail.get("target"), detail.get("player")
+                if tgt and ply:
+                    resid = key_quant_residual_deg(float(tgt[0]) - float(ply[0]),
+                                                   float(tgt[1]) - float(ply[1]),
+                                                   self.walker.vec_w)
+            except (TypeError, ValueError, IndexError):
+                resid = None
+            if resid is not None and resid > float(self.cfg.get("skew_step_shrink_deg", 15.0)):
+                seconds = max(minimum, seconds * float(
+                    self.cfg.get("skew_step_shrink_factor", 0.6)))
+                _shrink = True
+                if self.log and int(getattr(self, "steps", 0)) % 10 == 0:
+                    self.log("[首入节点] 键位量化残差 %.0f° → 单拍限幅 %.2fs（防过冲，退出连续按住）"
+                             % (resid, seconds))
         # ★★ 2026-10-02（主人："按一下停一下，效率太低"）：**行进间保持**。
         #   旧行为 = `walker.pulse(...)`，其 `finally` **每步必松键** + `settle 0.25s`
         #   ⇒ W 占空比 ≈ 0.8/(0.8+0.25+定位) ≈ **40%** ⇒ "按一下停一下"。
@@ -515,7 +850,8 @@ class EntryNode:
         #   精度不降：每拍仍重抓帧、仍按同帧读数闭环；松键只在 ①方向变化 ②到位
         #   ③卡死进绕障 ④abort/完成（`close_map` 相位会显式 `_release`）时发生。
         #   ⚠️ **可回退**：`continuous=False` → 逐字节回到 `pulse` 旧行为（D006）。
-        if self.cfg.get("continuous", True) and getattr(ctx, "motion", None) is not None:
+        if (self.cfg.get("continuous", True) and not _shrink
+                and getattr(ctx, "motion", None) is not None):
             # ★ 仅在**有 motion 层**时启用（真机路径）。测试桩（`motion=None`）
             #   与老工具继续走旧 `pulse` —— 它们的断言钉着 pulse 的事件契约，
             #   别让生产开关把它们带崩（本班踩过：一处分支，13 条红）。
@@ -531,6 +867,8 @@ class EntryNode:
             if not sent:
                 return self.abort(ctx, act, "地图移动被权限或停止条件拦下")
             self._held_keys = set(want)
+            # ★ 2026-12-06（b23）：记下本拍实际发出的键，供短向量在线纠偏反推方向。
+            self._last_step_keys = tuple(keys)
             self.steps += 1
             self._moved = True
             # ★ 复读节奏与旧行为**一致**（`settle_sec`）—— 只去掉"松键"这一件事。
@@ -538,8 +876,14 @@ class EntryNode:
             self._next_read = time.monotonic() + float(self.cfg.get("settle_sec", 0.25))
             return self._publish(ctx, "running",
                                  "行进间复读（按住 %s）" % "+".join(sorted(want)), **detail)
+        if _shrink and getattr(self, "_held_keys", None):
+            # 从"连续按住"切回"定长脉冲"：先把 motion 状态清成中立，否则
+            # `move` 以为键还按着 → 不再发事件，而脉冲的 key_up 已把键松开。
+            self.walker._release(ctx)
+            self._held_keys = set()
         if not self.walker.pulse(ctx, act, keys, seconds, stop_check=self.stop_check):
             return self.abort(ctx, act, "地图移动被权限或停止条件拦下")
+        self._last_step_keys = tuple(keys)
         self.steps += 1
         self._moved = True
         self._next_read = time.monotonic() + float(self.cfg.get("settle_sec", 0.25))
@@ -557,6 +901,75 @@ class EntryNode:
             motion.move(forward=int("w" in want) - int("s" in want),
                         strafe=int("d" in want) - int("a" in want), run=False)
         return True
+
+    # ---------------- 目标在身后：转镜头（2026-12-05 b12b，D006）----------------
+    def _turn_primitive_available(self, ctx):
+        """转镜头原语可用吗：`ctx.motion.turn_deg` 存在且 `turn_ready=True`。
+
+        ⚠️ 只看**原语**；`READY["motion"]` 的闸由 `act` 在真正发动作时再拦一次
+           （被拦 ⇒ `act` 返回 False ⇒ 走"关图后失败"的兜底，见 `_backward_turn_tick`）。
+        """
+        motion = getattr(ctx, "motion", None)
+        if motion is None or not callable(getattr(motion, "turn_deg", None)):
+            return False
+        return bool(getattr(motion, "turn_ready", False))
+
+    def _backward_turn_tick(self, ctx, act, plan, keys, dist, detail, final):
+        """目标在身后：**关图 → 转镜头 → 作废标定 → 下拍重开图重定位**（本拍不发 s）。
+
+        ⚠️ 必须先关图：地图开着时的鼠标位移 = **平移地图**（`core/nav.py::_close_map`
+           注释里的「划到最左边」），不是转镜头。
+        ⚠️ 关图失败 ⇒ 地图还开着、画面状态未变 ⇒ **本拍照旧按 s**（逐字节旧行为）。
+        ⚠️ 关图成功但转向没发出去（READY 被拦 / 原语抛错）⇒ 先把本节点转身配额
+           用满（防"关了又开、开了又关"的死循环），本拍**不动**，下拍重开图后按
+           旧组合走（日志留痕）。
+        """
+        from tasks.states import READY as _READY
+        errors = self.walker._release(ctx)
+        self._held_keys = set()
+        if errors and self.log:
+            self.log("[首入节点] 转身前松键失败：" + "; ".join(errors))
+        if not self._close(ctx, act):
+            if self.log:
+                self.log("[首入节点] ⚠️ 想转镜头但地图没关掉 → 本拍不转，按旧组合 %s"
+                         % "+".join(keys))
+            return self._send_walk_keys(ctx, act, keys, dist, detail, final)
+        motion = getattr(ctx, "motion", None)
+        deg = float(plan["deg"])
+        self._backward_turns = int(getattr(self, "_backward_turns", 0)) + 1
+        try:
+            sent = act(ctx, "首入节点：目标在身后 → 转镜头 %+.0f°" % deg,
+                       bool(_READY.get("motion")), motion.turn_deg, deg)
+        except Exception as exc:                    # noqa: BLE001
+            sent = False
+            if self.log:
+                self.log("[首入节点] 转镜头异常：%s: %s" % (type(exc).__name__, exc))
+        if not sent:
+            # 关图已成功：不能留在 walk（下一帧是关着的图 ⇒ 会被判"地图 UI 丢失"）。
+            self._backward_turns = int(self.cfg.get("backward_turn_max_per_node", 2))
+            self.phase = "open_map"
+            self._next_read = 0.0
+            if self.log:
+                self.log("[首入节点] ⚠️ 目标在身后但转镜头被拦/失败 → 关图收尾，"
+                         "下拍重开图按旧组合（本节点不再尝试转身）")
+            return self._publish(ctx, "running",
+                                 "目标在身后但转镜头被拦/失败 → 关图收尾，下拍重开图按旧组合",
+                                 **detail)
+        self.walker.invalidate_vectors("entry_backward_turn")
+        self._calib = None
+        self._stuck = 0
+        self._moved = False
+        self.phase = "open_map"
+        self._next_read = 0.0
+        if self.log:
+            self.log("[首入节点] 目标在身后 %.0f°（原组合 %s）→ 已关图转镜头 %+.0f°"
+                     "（第 %d/%d 次），旧标定作废，下拍重开图重标定"
+                     % (float(plan.get("angle", 0.0)), "+".join(keys), deg,
+                        self._backward_turns,
+                        int(self.cfg.get("backward_turn_max_per_node", 2))))
+        return self._publish(ctx, "running",
+                             "目标在身后 → 转镜头 %+.0f°（本拍不发 s；下拍重开图重定位）" % deg,
+                             **detail)
 
     def _enter_escape(self, ctx, act, keys0, toward, detail):
         """卡死 → 进入绕障相位，**逐候选试探**（每拍试一个，并复读位置验证）。
@@ -691,6 +1104,7 @@ class EntryNode:
                 self._escape_watch = None
                 self._moved = False          # 走位相位重新建立基线
                 self._last_position = None
+                self._last_pos_t = None
                 self.phase = "walk"
                 return self._publish(ctx, "running", "绕障成功，回到走位")
             state["index"] = int(state.get("index", 0)) + 1
@@ -722,6 +1136,95 @@ class EntryNode:
         if self.map_reader.is_open(getattr(ctx, "frame", None)):
             return self.abort(ctx, act, "门交互前地图又打开了")
         door = self.doors.read(getattr(ctx, "frame", None))
+        # ★★★ 2026-12-06（b18）：**门口视觉双检**（D006 可回退：gate_visual_enabled=False
+        #   ⇒ 整段不执行，逐字节走旧「等 4s → 3 轮对点逼近」）。
+        #   只在「无门提示 + 还没按过 F + 没见过进度环」时量：门已经弹提示就照旧按提示按。
+        #   判近（棕色面积 ≥ near_ratio）→ 最多再等 gate_visual_wait_sec 就**直接按 F**，
+        #   不再做「目标 base+16n、4px 到达半径」的来回奔跑（真机 40 秒白跑的根因）。
+        if (bool(self.cfg.get("gate_visual_enabled", False))
+                and not door.get("present")
+                and not self._door_sent
+                and not self._saw_active):
+            # ⚠️ 时间基准：`_door_tick` 的 `now` 是 **time.time()（墙钟）**，而
+            #   `_door_t0/_gate_visual_at` 是 **time.monotonic()**（见 L307 / begin）。
+            #   两者绝不能相减（差 1.7e9 会"立刻判等满"）⇒ 视觉计时一律用 monotonic。
+            now_m = time.monotonic()
+            probe_iv = float(self.cfg.get("gate_visual_probe_sec", 0.5))
+            if now_m - float(self._gate_visual_at) >= probe_iv:
+                self._gate_visual_at = now_m
+                m = gate_visual_from_cfg(getattr(ctx, "frame", None), self.cfg)
+                m["at"] = now_m
+                self._gate_visual_last = m
+                if self.log:
+                    if m.get("ok"):
+                        self.log(
+                            "[首入节点] 门口双检②视觉：棕色门面积 %.1f%%"
+                            "（近≥%.0f%% / 远≤%.0f%%）→ %s"
+                            % (float(m["ratio"]) * 100.0,
+                               float(self.cfg.get("gate_visual_near_ratio", 0.45)) * 100.0,
+                               float(self.cfg.get("gate_visual_far_ratio", 0.20)) * 100.0,
+                               "近·贴门" if m.get("near")
+                               else ("远" if m.get("far") else "中")))
+                    else:
+                        self.log("[首入节点] 门口双检②视觉：量面积失败（%s），回退等门提示"
+                                 % m.get("reason"))
+            m = self._gate_visual_last or {}
+            if m.get("ok") and m.get("near"):
+                waited = max(0.0, now_m - float(self._door_t0))
+                wait_need = float(self.cfg.get("gate_visual_wait_sec", 1.2))
+                if waited >= wait_need:
+                    ratio = float(m.get("ratio", 0.0)) * 100.0
+                    if not act(ctx, "按F(门口视觉贴门·棕色面积%.0f%%)" % ratio,
+                               bool(READY.get("interact")), ctx.inp.key_tap, "f"):
+                        return self.abort(ctx, act, "门口视觉按 F 被权限拦下")
+                    self._door_sent = True
+                    self._door_sent_t = float(now)
+                    self._door_sent_gone = 0
+                    self._missed_ring_probed = False
+                    self._missed_ring_probe_tries = 0
+                    self._gate_visual_fired = True
+                    return self._publish(
+                        ctx, "at_gate",
+                        "视觉贴门（棕色面积 %.0f%% ≥ 近阈 %.0f%%）→ 已按 F；"
+                        "等待门进度证据"
+                        % (ratio,
+                           float(self.cfg.get("gate_visual_near_ratio", 0.45)) * 100.0),
+                        map_closed=True)
+            # ★ 2026-12-06（b21）P0-C②：**门口侧视 → 单次转镜头面向大门**。
+            #   11:53 局第 2 次重试标定 `W=(+5,-14)`（角 -70°，侧身面北看墙），
+            #   关图量正前方棕色面积只有 0.5%；大门在**正东**（地图 +x）⇒ 先转镜头
+            #   让门进视野，再重测面积（比"判远→原地小步"可靠）。
+            #   每节点最多转 1 次（`_gate_visual_faced` 闸死，绝不循环）；
+            #   转成功 ⇒ 作废旧轴向标定（后续小步自动回落面东 `KEY_AXIS`）。
+            #   ⚠️ D006 回退：`gate_visual_face_east_enabled=False` ⇒ b18 旧行为。
+            if (m.get("ok") and not m.get("near")
+                    and bool(self.cfg.get("gate_visual_face_east_enabled", False))
+                    and not self._gate_visual_faced
+                    and self._turn_primitive_available(ctx)):
+                deg = gate_face_east_deg(
+                    self.walker.vec_w,
+                    min_deg=float(self.cfg.get("gate_visual_face_east_min_deg", 35.0)))
+                if abs(deg) > 1e-6:
+                    # 先置闸再发动作：单次到达最多转 1 次，绝不循环（顺序不能反）。
+                    self._gate_visual_faced = True
+                    try:
+                        sent = act(ctx, "首入节点：门口视觉侧视 → 转面向大门 %+.0f°" % deg,
+                                   bool(READY.get("motion")), ctx.motion.turn_deg, deg)
+                    except Exception as exc:                  # noqa: BLE001
+                        sent = False
+                        if self.log:
+                            self.log("[首入节点] 门口视觉转镜头异常：%s: %s"
+                                     % (type(exc).__name__, exc))
+                    if sent:
+                        # 转向后旧 vec_w 不再可信 ⇒ 作废（下拍重开图重标定/回落固定映射）。
+                        self.walker.invalidate_vectors("gate_visual_face_east")
+                        self._gate_visual_last = None
+                        self._gate_visual_at = 0.0
+                        self._door_t0 = time.monotonic()
+                        return self._publish(
+                            ctx, "at_gate",
+                            "门口视觉侧视 → 已转镜头 %+.0f° 面向大门，重测棕色面积" % deg,
+                            map_closed=True)
         if door.get("present") and door.get("kind") == "gate":
             self._door_gone = 0
             self._door_sent_gone = 0
@@ -825,6 +1328,69 @@ class EntryNode:
                 probed = self._probe_indoor_after_f(ctx, act)
                 if probed is not None:
                     return probed
+            if bool(self.cfg.get("gate_visual_enabled", False)):
+                # b18：视觉优先。判「远/中」只补**有界小步**（默认 3 次@b21），不 3 轮对点跑。
+                m = self._gate_visual_last or {}
+                # ★ 2026-12-06（b23 · D006 可回退）：**贴门反转报错修复**。
+                #   旧版只看 `m.get("ok")`，于是读数「近（如 58% ≥ 45%）」时也落进
+                #   下面的「棕色门面积不足近阈」abort —— 判近却按不近报原因，且不补按。
+                #   近判据命中但门提示仍不弹：True = 有界补按一次 F 再等确认；仍失败
+                #   则按「视觉已贴门…仍缺进楼证据」准确报因。False / 旧测试桩不传此键
+                #   ⇒ 逐字节保持 b21 旧行为（近读数也报「不足近阈」）。
+                if m.get("ok") and m.get("near"):
+                    if bool(self.cfg.get("gate_visual_near_retry_enabled", False)):
+                        ratio = float(m.get("ratio", 0.0)) * 100.0
+                        near_ratio = float(
+                            self.cfg.get("gate_visual_near_ratio", 0.45)) * 100.0
+                        if self._gate_visual_near_retries < 1:
+                            self._gate_visual_near_retries += 1
+                            self._door_t0 = time.monotonic()
+                            self._door_sent = True
+                            self._door_sent_t = self._door_t0
+                            self._missed_ring_probed = False
+                            if not act(
+                                    ctx,
+                                    "按F(门口视觉贴门补按·棕色面积%.0f%%)" % ratio,
+                                    bool(READY.get("interact")),
+                                    ctx.inp.key_tap, "f"):
+                                return self.abort(ctx, act, "门口视觉贴门补按 F 被权限拦下")
+                            return self._publish(
+                                ctx, "at_gate",
+                                "视觉已贴门（棕色面积 %.1f%% ≥ 近阈 %.0f%%）→ "
+                                "补按 F 一次，等待门进度证据"
+                                % (ratio, near_ratio), map_closed=True)
+                        if self._approach_tries < int(
+                                self.cfg.get("door_approach_max", 3)):
+                            return self._approach_step(ctx, act, door)
+                        return self.abort(
+                            ctx, act,
+                            "视觉已贴门（棕色面积 %.1f%% ≥ %.0f%%）但补按与逼近后"
+                            "仍缺进楼证据；禁止伪报进楼" % (ratio, near_ratio))
+                vmax = int(self.cfg.get("gate_visual_retry_max", 1))
+                if m.get("ok") and not m.get("near") and self._gate_visual_tries < vmax:
+                    return self._visual_approach_step(ctx, act, door)
+                # ★ 2026-12-06（b21）P0-C③：视觉小步次数耗尽仍判远 ⇒ **回落旧逼近链**，
+                #   而不是一锤 abort。11:53 局 2 步就从 0.5% 走到 19.4%（距门 101→53px），
+                #   方向是对的、只是步数不够 ⇒ 还有配额就继续逼近，别直接判死。
+                #   ⚠️ D006 回退：`gate_visual_fallback_approach_enabled=False` ⇒
+                #      逐字节保持 b18「一锤 abort」（既有
+                #      `test_far_brown_does_not_press_even_if_wait_full` 不传此键即旧行为）。
+                if (m.get("ok") and not m.get("near")
+                        and self._gate_visual_tries >= vmax
+                        and bool(self.cfg.get("gate_visual_fallback_approach_enabled", False))
+                        and self._approach_tries < int(self.cfg.get("door_approach_max", 3))):
+                    if self.log:
+                        self.log("[首入节点] 门口视觉小步已达上限仍远 → 回落传统逼近链")
+                    return self._approach_step(ctx, act, door)
+                if m.get("ok"):
+                    return self.abort(
+                        ctx, act,
+                        "门外到位但棕色门面积 %.1f%% 不足近阈 %.0f%%；小步 %d 次仍远；"
+                        "禁止伪报进楼"
+                        % (float(m.get("ratio", 0.0)) * 100.0,
+                           float(self.cfg.get("gate_visual_near_ratio", 0.45)) * 100.0,
+                           self._gate_visual_tries))
+                # 量面积失败（无帧 / ROI 异常）⇒ 老实退回旧的「等提示→有界逼近」链
             need = int(self.cfg.get("door_approach_max", 3))
             if self._approach_tries < need:
                 return self._approach_step(ctx, act, door)
@@ -917,6 +1483,81 @@ class EntryNode:
                         bool(panel.get("found")), bool(lm.get("found"))))
         return None
 
+    def _visual_approach_step(self, ctx, act, door):
+        """b18：门口视觉判「远/中」→ **只补一小步**（默认 +16px / 0.22s），再量一次。
+
+        与 `_approach_step` 的区别（真机 `journal_20261206_002557.log` 00:29:05~47）：
+          · 不做 `base+16n` 多轮 + `arrive_px=4` 的对点奔跑 —— 0.5s 脉冲在门口实际走
+            ~54px，**永远落不进 4px**（三轮末距 31.1/28.6/21.6px），白跑 40 秒；
+          · 这里只朝门 +x 走一步：16px 目标、`arrive_px=8`、`max_steps=2`、
+            `step_sec=0.22`，走完回 `_door_tick` **重新量棕色面积**，不连走。
+        """
+        self._gate_visual_tries += 1
+        base = tuple(self.cfg.get("gate_outside_base") or ())
+        if len(base) != 2:
+            return self.abort(ctx, act, "门口视觉逼近需要 gate_outside_base 才能定方向")
+        step = float(self.cfg.get("gate_visual_step_px", 16.0))
+        target_base = (float(base[0]) + step, float(base[1]))
+        if self.log:
+            self.log("[首入节点] 门口视觉判远 → 第 %d/%d 次小步"
+                     "（朝门 +%.0fpx，脉冲 %.2fs）"
+                     % (self._gate_visual_tries,
+                        int(self.cfg.get("gate_visual_retry_max", 1)), step,
+                        float(self.cfg.get("gate_visual_step_sec", 0.22))))
+
+        def resolve(frame, map_read):
+            """base→屏坐标：`walk_to` 用 player（屏坐标）与 target 直接相减。"""
+            lm = self.landmarks.read(frame, map_read, pin=self._pin)
+            if not lm.get("found"):
+                return None
+            if not lm.get("pinned") and not lm.get("solo"):
+                self._pin = tuple(lm["offset"])
+            dx, dy = lm["offset"]
+            return (target_base[0] + dx, target_base[1] + dy)
+
+        walker = self.walker
+        _orig_plan = walker.plan
+        # 逼近段禁 s：倒退只会远离门，y 向小偏差交给 arrive/dead 吸收。
+        walker.plan = lambda ex, ey, dead: (
+            lambda ks: tuple(k for k in ks if k != "s"))(_orig_plan(ex, ey, dead))
+        try:
+            res = walker.walk_to(ctx, act, resolve, reader=self.map_reader,
+                                 open_map=True, close_map=True,
+                                 stop_check=self.stop_check,
+                                 arrive_px=8.0,
+                                 # ★ b21 P0-C③：步数配置化（默认兼容旧值 2，生产为 4）。
+                                 max_steps=max(1, int(self.cfg.get("gate_visual_step_max_steps", 2))),
+                                 step_sec=float(self.cfg.get("gate_visual_step_sec", 0.22)))
+        finally:
+            walker.plan = _orig_plan
+        # ★ 2026-12-06（b21）P0-C①：`walk_to(close_map=True)` 自己关图、**不经过**
+        #   `self._close()` ⇒ 本次开图期间的 `_pin` 必须在这里立即作废，否则会带着
+        #   旧视窗平移量进入下一次开图（"跨开图沿用平移量 = 猜目标"）。
+        self._pin = None
+        if self.log:
+            self.log("[首入节点] 门口视觉小步 %d 结果：ok=%s steps=%s 走到 %s ｜ %s"
+                     % (self._gate_visual_tries, res.get("ok"), res.get("steps"),
+                        res.get("dist"), str(res.get("reason"))[:80]))
+        if not res.get("map_closed"):
+            return self.abort(ctx, act, "视觉小步后地图未确认关闭，禁止读门提示")
+        # 位置变了 ⇒ 若还没起过进度环，允许重新按一次 F（同 `_approach_step` 口径）。
+        if not self._saw_active and int(self.cfg.get("door_retry_max", 0)) > 0:
+            self._door_sent = False
+            self._door_sent_t = 0.0
+            self._door_sent_gone = 0
+            self._missed_ring_probed = False
+            self._missed_ring_probe_tries = 0
+            pol = getattr(ctx, "interact_policy", None)
+            if pol is not None:
+                pol._door_armed = True
+        # 位置变了 ⇒ 作废旧面积，下一拍重测
+        self._gate_visual_last = None
+        self._gate_visual_at = 0.0
+        self._door_t0 = time.monotonic()
+        return self._publish(ctx, "at_gate",
+                             "视觉小步 %d 完成；下一拍重新量棕色门面积"
+                             % self._gate_visual_tries, map_closed=True)
+
     def _approach_step(self, ctx, act, door):
         """有界逼近：开图 → 朝门方向走一小段 → 关图 → **下一拍复查提示**。
 
@@ -985,6 +1626,11 @@ class EntryNode:
                                  step_sec=float(self.cfg.get("door_approach_sec", 0.5)))
         finally:
             walker.plan = _orig_plan            # ★ 只在逼近段禁 s，恢复原 plan
+        # ★ 2026-12-06（b21）P0-C①：`walk_to(close_map=True)` 关图不经过 `self._close()`
+        #   ⇒ 本次开图期间的 `_pin` 必须立即作废，防旧平移量泄漏进下一次开图。
+        #   ⚠️ 下面的"最东到达位"估计还要用这个值（先存局部再清，两者都要）。
+        _pin_hist = self._pin
+        self._pin = None
         if self.log:
             self.log("[首入节点] 逼近 %d 结果：ok=%s steps=%s 走到 %s ｜ %s"
                      % (self._approach_tries, res.get("ok"), res.get("steps"),
@@ -995,9 +1641,9 @@ class EntryNode:
         # ★ 记下这轮**实际到达的最东位**（屏坐标 → base 坐标要减 offset；
         #   用 hist 里最后一点的玩家屏坐标近似 —— 差一个 offset 但单调性不变）
         _hist = res.get("hist") or []
-        if _hist and self._pin is not None:
+        if _hist and _pin_hist is not None:
             _last_player_x = float(_hist[-1][0])
-            _this_east = _last_player_x - float(self._pin[0])
+            _this_east = _last_player_x - float(_pin_hist[0])
             self._approach_east_max = max(float(getattr(self, "_approach_east_max", 0.0)),
                                           _this_east)
         # 下一拍复查提示（`_door_t0` 重置，给这一轮重新计时）

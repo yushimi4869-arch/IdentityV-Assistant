@@ -119,6 +119,27 @@ pub fn record(app: &AppHandle, level: &str, source: &str, message: &str, details
     );
 }
 
+/// Severity for a non-NDJSON stderr line.
+///
+/// The Python engine's FSM prints reach stderr as plain text
+/// (`[14:57:22] [GlobalRoute] …`) without a level tag, so they must stay
+/// neutral instead of being surfaced as errors. Only real failures are red.
+pub(crate) fn classify_stderr_line(line: &str) -> &'static str {
+    if line.contains("Traceback (most recent call last)")
+        || line.contains("ENGINE_ALREADY_RUNNING")
+        || line.contains("CONFIG_INVALID")
+        || line.contains("Error:")
+        || line.contains("[ERROR]")
+        || line.contains("[FATAL]")
+    {
+        "error"
+    } else if line.contains("Warning") || line.contains("[WARN]") || line.contains("[WARNING]") {
+        "warning"
+    } else {
+        "info"
+    }
+}
+
 pub fn stderr_record(line: &str, source: &str) -> Value {
     if let Ok(value) = serde_json::from_str::<Value>(line) {
         if value["type"] == "log"
@@ -134,7 +155,18 @@ pub fn stderr_record(line: &str, source: &str) -> Value {
         }
     }
     json!({"version":1,"type":"log","timestamp":chrono::Utc::now().to_rfc3339(),
-        "level":"error","source":source,"message":line,"data":{"important":true}})
+        "level":classify_stderr_line(line),"source":source,"message":line,"data":{"important":true}})
+}
+
+/// The human-readable message of an error-level stderr line, or `None`.
+/// Used for `ENGINE_CRASHED`; info/warning lines are deliberately ignored so
+/// an ordinary FSM progress line cannot become the reported crash reason.
+pub(crate) fn stderr_crash_line(line: &str) -> Option<String> {
+    let record = stderr_record(line, "engine.stderr");
+    if record["level"].as_str() != Some("error") {
+        return None;
+    }
+    record["message"].as_str().map(ToOwned::to_owned)
 }
 
 fn root() -> Result<PathBuf, String> {
@@ -265,8 +297,87 @@ mod tests {
         assert_eq!(event["level"], "debug");
         assert_eq!(event["source"], "window.automation");
         assert_eq!(
-            stderr_record("Traceback: fixture", "journal.stderr")["level"],
+            stderr_record(
+                "Traceback (most recent call last): fixture",
+                "journal.stderr"
+            )["level"],
             "error"
+        );
+    }
+
+    #[test]
+    fn fsm_plain_line_is_info() {
+        let line = "[14:57:22] [GlobalRoute] Entering match, waiting for statue";
+        assert_eq!(classify_stderr_line(line), "info");
+        let event = stderr_record(line, "engine.stderr");
+        assert_eq!(event["level"], "info");
+        assert_eq!(event["message"], line);
+    }
+
+    #[test]
+    fn python_user_warning_is_warning() {
+        let line = r"C:\engine\tasks\journal_task.py:81: UserWarning: template cache is cold";
+        assert_eq!(classify_stderr_line(line), "warning");
+        assert_eq!(
+            stderr_record("[WARNING] task feedback dropped", "engine.stderr")["level"],
+            "warning"
+        );
+    }
+
+    #[test]
+    fn tracebacks_and_failure_markers_are_errors() {
+        assert_eq!(
+            classify_stderr_line("Traceback (most recent call last):"),
+            "error"
+        );
+        assert_eq!(
+            classify_stderr_line("engine error: ENGINE_ALREADY_RUNNING"),
+            "error"
+        );
+        assert_eq!(
+            classify_stderr_line("ForegroundLostError: 目标游戏窗口不在前台"),
+            "error"
+        );
+        assert_eq!(
+            classify_stderr_line("[17:38:45] 转向通道预热: windows"),
+            "info"
+        );
+        assert_eq!(classify_stderr_line("CONFIG_INVALID overlay mode"), "error");
+        assert_eq!(
+            classify_stderr_line("[14:57:22] [ERROR] capture backend failed"),
+            "error"
+        );
+        assert_eq!(classify_stderr_line("[FATAL] engine aborted"), "error");
+    }
+
+    #[test]
+    fn structured_stderr_line_keeps_its_own_level() {
+        let event = stderr_record(
+            r#"{"version":1,"type":"log","timestamp":"now","level":"warning","source":"window.automation","message":"structured warning"}"#,
+            "engine.stderr",
+        );
+        assert_eq!(event["level"], "warning");
+        assert_eq!(event["message"], "structured warning");
+    }
+
+    #[test]
+    fn crash_reason_uses_error_lines_and_ignores_info() {
+        assert_eq!(stderr_crash_line("[17:38:45] 转向通道预热: windows"), None);
+        assert_eq!(
+            stderr_crash_line("Traceback (most recent call last): fixture").as_deref(),
+            Some("Traceback (most recent call last): fixture")
+        );
+        assert_eq!(
+            stderr_crash_line(
+                r#"{"version":1,"type":"log","timestamp":"now","level":"error","source":"engine","message":"ForegroundLostError: 目标游戏窗口不在前台"}"#
+            ).as_deref(),
+            Some("ForegroundLostError: 目标游戏窗口不在前台")
+        );
+        assert_eq!(
+            stderr_crash_line(
+                r#"{"version":1,"type":"log","timestamp":"now","level":"info","source":"engine","message":"预热完成"}"#
+            ),
+            None
         );
     }
 

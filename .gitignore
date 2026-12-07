@@ -21,3 +21,11 @@ config/user.json
 src-tauri/gen/
 /AGENTS.md
 /docs/agents/
+
+# 构建临时目录与界面截图
+.build-tmp/
+frontend/ui-refs/
+frontend/UI-VISUAL-HANDOFF.md
+work/
+
+engine/pytest-of-*/

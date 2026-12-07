@@ -99,12 +99,15 @@ class SlotItemReader:
 
     def read(self, img):
         """返回 `{ok, slots: {1..4: {kind, score}}, weapon_slot, weapon_guess,
-        sniff_slots, nv_slots}`。
+        weapon_confident, sniff_slots, nv_slots}`。
 
         `kind` ∈ weapon/sniff/nv/unknown；`weapon_slot` 仅当最高武器分 ≥ 阈值时给出，
         多个槽都像武器时取分数最高的一个（避免把两个相似图标都当成武器）。
+        `weapon_confident`：True = 来自真实武器模板匹配；False = unknown 兜底猜测
+        （`weapon_guess=True`）或没识别到武器。**`weapon_slot` 取值语义不变**。
         """
-        out = {"ok": False, "slots": {}, "weapon_slot": None, "weapon_guess": False,
+        out = {"ok": False, "slots": {}, "weapon_slot": None,
+               "weapon_guess": False, "weapon_confident": False,
                "sniff_slots": [], "nv_slots": [], "reason": ""}
         if img is None or getattr(img, "shape", None) is None or self._load_failed:
             out["reason"] = "no_frame_or_template"
@@ -124,6 +127,9 @@ class SlotItemReader:
         weapons = [(s, d["score"]) for s, d in out["slots"].items() if d["kind"] == "weapon"]
         if weapons:
             out["weapon_slot"] = max(weapons, key=lambda kv: kv[1])[0]
+            # ★ 2026-12-05 idv_b13_stability：真实武器模板匹配才算 confident；
+            #   unknown 兜底只是猜测（weapon_guess=True），不得当可靠武器槽。
+            out["weapon_confident"] = True
         else:
             # 未见过的武器兜底：只有一个“高分 unknown”才认，空槽 0.257 不认。
             guesses = [(s, d["score"]) for s, d in out["slots"].items()

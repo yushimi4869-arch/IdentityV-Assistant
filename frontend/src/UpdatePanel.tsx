@@ -4,7 +4,7 @@ import { createPortal } from "react-dom";
 import { isTauri } from "@tauri-apps/api/core";
 import { bridge } from "./bridge";
 import type { Settings } from "./types";
-import SettingRow, { SettingIcon } from "./SettingRow";
+import SettingRow, { SettingGroup, SettingIcon } from "./SettingRow";
 import { version as appVersion } from "../package.json";
 import DownloadProgress from "./DownloadProgress";
 import ReleaseNotes from "./ReleaseNotes";
@@ -165,10 +165,12 @@ export default function UpdatePanel({ settings, loaded, expanded, onSettingsChan
 
   return <>{modal}{expanded && <section className="panel update-panel" aria-labelledby="update-title">
     <h2 id="update-title">{t.title}</h2>
+    <SettingGroup>
     <SettingRow icon="clock" title={t.autoCheck} description={t.autoCheckHint} language={settings.app.language}><input type="checkbox" role="switch" checked={settings.app.check_updates_on_start} onChange={(event) => onSettingsChange({ ...settings.app, check_updates_on_start: event.target.checked })} /></SettingRow>
     <SettingRow icon="refresh" title={t.prerelease} description={t.prereleaseHint} language={settings.app.language}><input type="checkbox" role="switch" disabled={busy} checked={settings.app.update_prereleases} onChange={(event) => onSettingsChange({ ...settings.app, update_prereleases: event.target.checked })} /></SettingRow>
     <SettingRow icon="cloud" title={t.source} description={t.sourceHint} language={settings.app.language}><select disabled={busy} value={source} onChange={(event) => onSettingsChange({ ...settings.app, update_source: event.target.value as Settings["app"]["update_source"] })}>{Object.entries(sourceNames).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></SettingRow>
     <SettingRow icon="updateCheck" title={t.manual} description={t.manualHint} language={settings.app.language}><button disabled={(busy && !["downloading", "verifying", "installing"].includes(status.phase)) || !desktop || !loaded || (!listening && !connectionFailed)} onClick={() => { if (["ready", "downloading", "verifying", "installing"].includes(status.phase)) setShowPrompt(true); else check(); }}>{t.check}</button></SettingRow>
+    </SettingGroup>
     {!desktop && <p>{t.browser}</p>}
   </section>}</>;
 }

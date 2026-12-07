@@ -14,10 +14,10 @@
       {
         "label": "main",
         "title": "Identity V Assistant",
-        "width": 1000,
-        "height": 680,
+        "width": 1280,
+        "height": 840,
         "minWidth": 1000,
-        "minHeight": 680,
+        "minHeight": 700,
         "resizable": true,
         "decorations": false,
         "backgroundColor": "#f1e7d8"

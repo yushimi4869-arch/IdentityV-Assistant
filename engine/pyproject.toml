@@ -14,9 +14,21 @@ dependencies = [
 
 [project.optional-dependencies]
 windows = ["dxcam>=0.0.5", "pywin32>=306", "windows-capture>=2.0.1"]
-ocr = ["rapidocr-onnxruntime>=1.4"]
+ocr = [
+  "rapidocr-onnxruntime>=1.4",
+  "onnxruntime-directml>=1.20; sys_platform == 'win32'",
+]
 dev = ["pytest>=8.0"]
 build = ["pyinstaller>=6.16,<7"]
+
+[tool.uv]
+# On Windows, rapidocr-onnxruntime's transitive CPU `onnxruntime` package conflicts
+# with `onnxruntime-directml` (both unpack into `site-packages/onnxruntime/`).
+# Restrict CPU `onnxruntime` to non-Windows so Windows uses DirectML GPU acceleration
+# (with automatic CPUExecutionProvider fallback).
+override-dependencies = [
+  "onnxruntime; sys_platform != 'win32'",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

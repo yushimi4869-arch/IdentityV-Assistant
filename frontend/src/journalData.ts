@@ -17,6 +17,22 @@ export const defaultJournalSettings: JournalSettings = {
   auto_difficulty: true, s1_display: "pure",
   auto_enter: false, preview_position: { x: 0.5, y: 0.5, preset: "center" },
 };
+// Engine config.journal uses JournalSettings.from_config names; recognition
+// preferences live separately in journal_view so their `difficulty` (hard /
+// nightmare) can never be mistaken for the run difficulty (S0 / S1).
+export interface JournalRunSettings {
+  sec: number;
+  loop: number;
+  live_snap: boolean;
+  stage: "observe" | "dry_run" | "short" | "limited" | "normal";
+  /** Bounded startup foreground retry; 0 restores the old immediate-fail path. */
+  foreground_wait_sec?: number;
+  foreground_wait_poll_sec?: number;
+}
+export const defaultJournalRunSettings: JournalRunSettings = {
+  sec: 540, loop: 1, live_snap: false, stage: "limited",
+  foreground_wait_sec: 20, foreground_wait_poll_sec: 0.5,
+};
 export interface JournalMap { index: number; category: string; name: string; floors: Record<string, string>; display: Record<string, string> }
 export interface JournalPack { id: string; name: string; version: string; season_id: string; season_name: string; difficulty: string; maps: JournalMap[] }
 export interface JournalLibrary { directory: string; packs: JournalPack[]; errors: string[] }

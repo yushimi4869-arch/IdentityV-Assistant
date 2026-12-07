@@ -44,7 +44,35 @@ React 界面负责配置编辑、状态和提示；Rust 桌面壳负责配置、
 
 **截图可以读取被遮挡窗口，不代表游戏可以接受后台操作。** 任务使用真实 Windows SendInput，发送前核对前台窗口，并追踪按住的键鼠以便清理。没有默认 dry-run 模式。
 
-显式开启引擎（包括 F3）或启动任务会启用游戏窗口布局，默认 1600×900、右上角。单次诊断临时启动的引擎不启用布局。停止时释放输入并尝试恢复原窗口；监督层最多等待十秒清理。正常启动游戏保持原窗口位置和样式。
+显式开启引擎（包括 F3）或启动任务会启用游戏窗口布局，默认 1600×900、右上角。窗口布局默认保留游戏原边框样式，只调整客户区尺寸与位置；设置中开启“无边框布局”后，任务运行期间才移除边框；是否置顶由“游戏窗口置顶”开关决定。单次诊断临时启动的引擎不启用布局。任务结束回到空闲时立即恢复原窗口并停用布局（队列交接给下一任务时保持启用）；预检失败不会启用布局。停止时释放输入并尝试恢复原窗口；监督层最多等待十秒清理。正常启动游戏保持原窗口位置和样式。
+
+### 游戏窗口置顶（always_on_top）
+
+设置项 `game_window.always_on_top` 默认 `true`。开启时任务运行期间用 `HWND_TOPMOST` 把游戏窗口抬到最前；关闭后仍调整客户区尺寸与位置，但不写 `HWND_TOPMOST`，而是用 `HWND_NOTOPMOST` 一次撤销既往置顶。布局每拍复检时沿用同一开关，任务结束仍按保存的原始扩展样式恢复。
+
+### 引擎启动与单实例守卫
+
+引擎在构造前先取得命名互斥量 `Local\IdentityV-Assistant-Engine`；已存在时向 stderr 输出 `ENGINE_ALREADY_RUNNING: another engine instance is alive; close the other IVA window first` 并以退出码 3 结束。桌面壳把非零退出与 stderr 尾行报为 `last_error`，因此同时开两个助手窗口时，第二个会明确提示先关闭另一个，而不是互抢游戏窗口与全局快捷键。
+
+单任务启动按显式分支处理：未知任务返回 `TASK_UNKNOWN`；引擎处于运行/暂停且任务协程仍存活时返回 `TASK_ALREADY_RUNNING` 并在消息中带上任务名；若状态已是空闲但协程仍存活（旧会话遗留的 stale runner），先记录 warning、取消并在 5 秒内等待退出，再继续预检并启动。
+
+### 实时日志依附（overlay）
+
+设置项 `overlay.mode` 三选：`off`（关闭，不创建窗口）、`sidebar`（默认，游戏右侧外 380 px 侧边栏）、`corner`（游戏客户区左下角 520×232 遮罩）。overlay 是懒创建的独立透明置顶 WebView（label=`overlay`，无边框、跳过任务栏、不抢焦点），加载同一前端入口的 `?overlay=1`，内容为最近 14 行运行日志与加页手记指标。
+
+定位以引擎 `window_health`/心跳里的 hwnd 与客户区为准；Rust 每 250 ms 复核客户区、最小化与窗口销毁，游戏最小化或丢失时隐藏，恢复后重现。侧边栏不穿透鼠标，遮罩点击穿透；两种模式都按游戏所在显示器的 Work Area 夹取。
+
+显隐：任务开始/恢复/暂停时显示，任务结束/引擎停止时隐藏，任务页“实时日志依附”按钮可手动切换。`corner` 会覆盖部分游戏画面，因此引擎在该模式下强制优先使用 WGC 窗口捕捉；WGC 不可用时只记录一次 warning，并回落到配置的桌面捕捉后端（可能在识别帧里拍到遮罩）。
+
+状态通过 `overlay_state` 事件（`{visible, reason, mode}`）回传，`reason` 取 `mode_off`、`manual_off`、`manual_on`、`task_active`、`task_inactive`；显隐或原因变化时发送，启动与模式切换各补发一次。设置页据此显示“侧边栏已显示／已隐藏：任务未运行／已隐藏：手动关闭／已隐藏：模式 off”，用于区分“没跑所以隐藏”与“坏了不显示”；任务未运行时仍可手动预览。
+
+### 全局启动/停止快捷键（hotkeys）
+
+设置项 `hotkeys.start` / `hotkeys.stop` 默认 **Ctrl+Alt+J** 启动、**Ctrl+Alt+K** 停止，可在“设置 → 全局快捷键”改键。Rust 桌面壳通过 tauri-plugin-global-shortcut 注册，游戏前台或助手不在前台时也生效；保存设置后自动重新注册，无需重启。
+
+按键只决定“启动/停止”意图：Rust 向前端发 `hotkey` 事件（`{"action":"start"|"stop"}`），前端按当前引擎状态和任务页选中任务（默认 `journal`）转换成既有 `start_task` / `resume_task` / `stop_task` 命令，任务选择只有一处事实源。空闲或引擎服务停止时启动键启动选中任务（`start_task` 沿用现有逻辑拉起引擎）；任务暂停时恢复；任务运行中忽略启动键；停止键只停止运行或暂停中的任务。引擎快捷键 F3、地图识别 P、楼层切换 F6 不受影响。
+
+注册失败（组合键被其他程序占用、格式无效、启动与停止相同或与 F3 相同）时保留旧快捷键，向前端发 `HOTKEY_REGISTRATION_FAILED` 错误事件并在设置页提示；其余设置仍会保存，改键后可再次保存重试。重注册只注销本模块自己的两个组合键，不调用 `unregister_all`，避免连带注销引擎快捷键。
 
 ## 加页手记与地图格式
 
@@ -93,6 +121,18 @@ React 界面负责配置编辑、状态和提示；Rust 桌面壳负责配置、
 同一次识图复用截图的归一化边缘与缩放结果，精细匹配缓存最多 32 MiB，结束或取消后释放；这一复用不会改变搜索缩放范围或匹配分数。地图自动定位与几何阈值属于启发式判断：探索太少、遮挡、复杂 HUD、游戏缩放和相似结构可能产生漏检或相似候选。离线生成图片及模板局部测试不等于真实游戏识别率；请核对候选和识别区域后使用。
 
 区域尺寸检查同时作用于初选区域和裁去背景后的可见结构，短边不足 64 像素时不进行匹配，避免小图标借助周围空白通过检查。小地图探索范围太小时，可展开地图、放大或继续探索后重试；这一检查不能排除所有较大的 HUD 误识别。
+
+## 加页手记自动通关任务（journal）
+
+任务 id 为 `journal`，与登录进大厅等任务共用同一队列：按任务列表顺序执行，可暂停、恢复、停止。任务在引擎进程内加载 `idv-auto/` 内嵌快照（上游 IDV-auto，单向同步，见 ADR 0004），采集走既有 WGC 通道，输入走经过前台检查的 Windows SendInput；`idv-auto/` 内不修改、不回写。
+
+配置位于 `config.json` 的 `journal` 段，只放引擎运行键；地图识别偏好另存 `journal_view`，不会进入引擎。旧配置若仍把识图字段放在 `journal`，前端首次加载会迁移到 `journal_view`。引擎读取以下键：`sec`（单局预算秒，默认 540，限制 0.5–3600）、`loop`（连续轮数，默认 1，限制 1–10）、`difficulty`（默认 `S0`，接受 新手/novice/normal 等别名）、`stage`（灰度阶段，`observe`/`dry_run`/`short`/`limited`/`normal`，默认 `limited`）、`live_snap`（默认 `false`）。非法数值回落到默认并夹到范围；`stage` 非法时回落 `limited`。
+
+`task_progress` 事件字段：`task_id`、`stage`（prepare/waiting_lobby/entering/playing/evacuating/submitting/settling）、`fsm_state`、`difficulty`、`loop`、`completed_cycles`、`sec_budget`、`active_seconds`、`live_snap`、`blocked_actions`、`final`。后续版本计划补充 `bag_value`、`purple_confirmed`、`purple_max`、`muse_done`、`evac_remain_sec`；在引擎发出前，任务页对应指标保持空态（`—`、`0/2`），不推断数值。
+
+提权：游戏以管理员权限运行而助手不是管理员时，Windows UIPI 会静默丢弃 SendInput。启动检查返回 `ELEVATION_REQUIRED` 并阻止任务启动；此时关闭助手，右键“以管理员身份运行”后重试。Journal 还要求 1920×1080 客户区，分辨率不符返回 `RESOLUTION_UNSUPPORTED`；内嵌快照缺失时返回 `JOURNAL_RESOURCES_MISSING`。
+
+停止语义：`stop_task` 设置取消并清空后续队列；任务在下一个 tick 前退出，立即释放按住的键鼠，返回 `user_stopped`。暂停在下一 tick 边界释放全部按键并等待，恢复后继续；有效预算不计暂停时间。窗口丢失返回 `window_lost`；前台或输入检查失败按 `INPUT_FAILED` 结束。任务运行时引擎 stdout 只承载 NDJSON 协议，内嵌 `print` 从非主线程转到 stderr。
 
 ## 本地数据、日志与诊断
 

@@ -69,6 +69,10 @@ class WindowsWindowManager(WindowManager):
         user32.ShowWindow.restype = wintypes.BOOL
         user32.BringWindowToTop.argtypes = [wintypes.HWND]
         user32.BringWindowToTop.restype = wintypes.BOOL
+        user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+        user32.AttachThreadInput.restype = wintypes.BOOL
+        user32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+        user32.SwitchToThisWindow.restype = None
         user32.SendMessageTimeoutW.argtypes = [
             wintypes.HWND,
             wintypes.UINT,
@@ -91,6 +95,8 @@ class WindowsWindowManager(WindowManager):
 
         kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetCurrentThreadId.argtypes = []
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
         kernel32.QueryFullProcessImageNameW.argtypes = [
             wintypes.HANDLE,
             wintypes.DWORD,
@@ -296,17 +302,58 @@ class WindowsWindowManager(WindowManager):
         return responding
 
     def bring_to_front(self) -> None:
-        if self._window and self._user32:
-            if self._user32.IsIconic(self._window.hwnd):
-                self._user32.ShowWindow(self._window.hwnd, 9)
-            self._user32.BringWindowToTop(self._window.hwnd)
-            self._user32.SetForegroundWindow(self._window.hwnd)
+        """Restore and activate the game window, with the standard Win32 fallbacks.
 
-    def apply_automation_style(self) -> bool:
+        ``SetForegroundWindow`` is refused when the caller is a background
+        process (the engine runs under the shell).  The AttachThreadInput dance
+        temporarily shares the foreground thread's input state, which is the
+        documented way for a background helper to activate its target.  If even
+        that is refused, ``SwitchToThisWindow`` is the last-resort legacy path.
+        """
+        if not (self._window and self._user32):
+            return
+        user32 = self._user32
+        hwnd = self._window.hwnd
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)      # SW_RESTORE
+        user32.BringWindowToTop(hwnd)
+        if user32.SetForegroundWindow(hwnd):
+            return
+
+        foreground = user32.GetForegroundWindow()
+        current_thread = (
+            int(self._kernel32.GetCurrentThreadId()) if self._kernel32 else 0
+        )
+        foreground_thread = 0
+        if foreground:
+            foreground_thread = int(
+                user32.GetWindowThreadProcessId(foreground, None) or 0
+            )
+        attached = False
+        if current_thread and foreground_thread and current_thread != foreground_thread:
+            attached = bool(
+                user32.AttachThreadInput(current_thread, foreground_thread, True)
+            )
+        try:
+            if user32.SetForegroundWindow(hwnd):
+                return
+        finally:
+            if attached:
+                user32.AttachThreadInput(current_thread, foreground_thread, False)
+        user32.SwitchToThisWindow(hwnd, True)
+
+    def apply_automation_style(self, always_on_top: bool | None = None) -> bool:
         hwnd = self.current_hwnd()
         if not hwnd:
             return False
-        return self._style_controller.apply(hwnd, self.config.resolution, self.config.position)
+        topmost = self.config.always_on_top if always_on_top is None else always_on_top
+        return self._style_controller.apply(
+            hwnd,
+            self.config.resolution,
+            self.config.position,
+            borderless=self.config.borderless_layout,
+            always_on_top=topmost,
+        )
 
     def restore_automation_style(self) -> bool:
         return self._style_controller.restore()

@@ -82,9 +82,11 @@ def cone_angle(img, radar, R0=14, R1=48, k_mad=2.5):
     角度用**图像坐标**：0=右、+90=下 —— 与 `RadarReader.bearing_deg` 同一套。
     （assist 同源副本：剔除金黄圆盘与红怪光晕后，取环带亮像素的圆均值。）
     """
+    prev_disc = getattr(radar, "_last_disc", None)
     radar._last_disc = None                  # 禁止用上一帧的陈旧圆盘中心
     dc = radar.disc_center(img)
     if dc is None:
+        radar._last_disc = prev_disc
         return None
     cx, cy = dc
     x0, y0 = int(cx - R1), int(cy - R1)
@@ -113,6 +115,65 @@ def cone_angle(img, radar, R0=14, R1=48, k_mad=2.5):
     ang = float(np.degrees(np.arctan2(np.sin(a).mean(), np.cos(a).mean())))
     R = float(np.hypot(np.sin(a).mean(), np.cos(a).mean()))
     return ang, R
+
+
+def _cone_angle_sector(img, radar, R0=12, R1=36, half_width=32.0, min_dv=6.0):
+    """★ 2026-12-06 b29 P0-2（D006 可回退）：**角扇区亮区兜底朝向**。
+
+    `cone_angle` 是「环带亮像素圆均值」——暗场/贴脸时亮区分散，集中度 R<0.60 判不可信。
+    本兜底改判「哪一侧更亮」：在环带 `[R0,R1]` 内剔金盘与红标后，以 5° 为步长滑
+    `-180..175` 的扇区中心，取**扇区内 V 中位 − 全环带 V 中位**最大的扇区；
+    `>= min_dv` 才可信（返回 `(best_deg, 0.75)`，R 固定 0.75 以过 `AIM_MIN_R`）。
+    全程不用陈旧盘心：先清 `radar._last_disc` 再读本帧金盘。
+    """
+    prev_disc = getattr(radar, "_last_disc", None)
+    radar._last_disc = None                  # 禁止用上一帧的陈旧圆盘中心
+    dc = radar.disc_center(img)
+    if dc is None:
+        radar._last_disc = prev_disc
+        return None
+    cx, cy = dc
+    x0, y0 = int(cx - R1), int(cy - R1)
+    x1, y1 = int(cx + R1) + 1, int(cy + R1) + 1
+    if x0 < 0 or y0 < 0 or x1 > img.shape[1] or y1 > img.shape[0]:
+        return None
+    p = img[y0:y1, x0:x1]
+    hsv = cv2.cvtColor(p, cv2.COLOR_BGR2HSV)
+    V = hsv[:, :, 2].astype(float)
+    ys, xs = np.mgrid[y0:y1, x0:x1]
+    dist = np.hypot(xs - cx, ys - cy)
+    m = (dist >= R0) & (dist <= R1)
+    m &= ~(hud.hue_mask(hsv, _DISC_HUE, 90, 100) > 0)       # 剔金黄圆盘
+    red = hud.hue_mask(hsv, [(0, 14), (165, 180)], 55, 60)  # 剔红怪标记
+    red = cv2.dilate(red, np.ones((5, 5), np.uint8))
+    m &= ~(red > 0)
+    if m.sum() < 25:
+        return None
+    med = float(np.median(V[m]))
+    ang_pix = np.degrees(np.arctan2(ys - cy, xs - cx))
+    best_deg, best_sc = None, None
+    for deg in range(-180, 180, 5):
+        adiff = np.abs((ang_pix - float(deg) + 180.0) % 360.0 - 180.0)
+        sm = m & (adiff <= half_width)
+        if int(sm.sum()) < 25:
+            continue
+        sc = float(np.median(V[sm]) - med)
+        if best_sc is None or sc > best_sc:
+            best_sc, best_deg = sc, deg
+    if best_sc is None or best_sc < float(min_dv):
+        return None
+    return float(best_deg), 0.75
+
+
+def _cone_with_fallback(img, radar):
+    """读主视场锥；不可信（None 或 R<阈值）且开关开时用角扇区兜底（b29）。"""
+    c = cone_angle(img, radar)
+    if (c is None or c[1] < AIM_MIN_R) \
+            and bool(_p("fight_cone_sector_fallback_enabled", True)):
+        c2 = _cone_angle_sector(img, radar)
+        if c2 is not None:
+            return c2, True
+    return c, False
 
 
 _RADAR = None
@@ -156,6 +217,14 @@ def _aim_at_threat(ctx, img, log=None):
         aim_last = th
         bearing = th["bearing_deg"]
         c = cone_angle(img, radar)
+        # ★ 2026-12-06 b29 P0-2（D006）：主锥不可信（None 或 R<AIM_MIN_R）→ 角扇区兜底。
+        if (c is None or c[1] < AIM_MIN_R) \
+                and bool(_p("fight_cone_sector_fallback_enabled", True)):
+            c2 = _cone_angle_sector(img, radar)
+            if c2 is not None:
+                if log:
+                    log("[打怪] 主视场锥不可信 → 角扇区兜底朝向 %+.0f°" % c2[0])
+                c = c2
         if not c:
             if log:
                 log("[打怪] 读不到视场锥 → 本轮不转向")
@@ -185,7 +254,10 @@ def _aim_at_threat(ctx, img, log=None):
         if abs(d) <= tol:
             return "aligned", aim_last
         if use_pc_turn:
-            step_deg = max(-45.0, min(45.0, float(d)))
+            # ★ 2026-12-06 b29 P0-2（D006）：PC 单步上限由 45° 放宽到
+            #   `FIGHT["pc_aim_max_step_deg"]`（默认 90°，最多 4 段闭环仍 ≤360°）。
+            max_step = max(10.0, float(_p("pc_aim_max_step_deg", 90.0) or 90.0))
+            step_deg = max(-max_step, min(max_step, float(d)))
             expect = step_deg
             try:
                 motion.turn_deg(step_deg)
@@ -275,7 +347,7 @@ def _attack_click(ctx, act, inp, label, apt):
 
 
 def fight_threat(ctx, act, threats, *, log=None, weapon_slot=None,
-                 skill_r=None, skill_cd=None):
+                 weapon_confident=True, skill_r=None, skill_cd=None):
     """对雷达上的怪执行**一次打怪回合**（阻塞 ~2-6s）。返回 `(结果, note)`。
 
     结果 ∈ {"hit", "gone", "aim_failed", "gate"}：
@@ -283,6 +355,10 @@ def fight_threat(ctx, act, threats, *, log=None, weapon_slot=None,
       gone       动手前怪就消失（雷达抖动/已死）——**武器已切**，这一刀未发；
       aim_failed 方位没确认（unreliable/timeout/stuck）——不出刀，下一拍再试；
       gate       动作闸拦下（没真按）。
+
+    `weapon_confident=False`（全局路线识别到的是 unknown 兜底猜测槽）时**不按槽位键**：
+    已 armed 的保持当前手持直接瞄准/出刀；从未 armed 的也不赌槽位，日志写明
+    「无可靠武器槽 → 不切槽」。默认 True = 旧行为（现有直接调用方不受影响）。
 
     `skill_r`/`skill_cd` 为 None 时从 `config.FIGHT` 读（单一真源）。
     """
@@ -339,28 +415,101 @@ def fight_threat(ctx, act, threats, *, log=None, weapon_slot=None,
         pass
     # ① 切武器（保持形态：ctx 级标记防重复——主人口径"打完保持武器即可"）
     if not getattr(ctx, "_fight_weapon_armed", False):
-        try:
-            act(ctx, "打怪①：切武器（按槽位 %s）" % weapon_slot,
-                True, inp.key_tap, weapon_slot)
-        except Exception as e:                            # noqa: BLE001
-            return "gate", "切武器异常 %s" % e
-        try:
-            ctx._fight_weapon_armed = True
-        except Exception:                                 # noqa: BLE001
-            pass
-        time.sleep(0.35)               # 切槽位后等界面反应（assist SNIFF_SETTLE 同量级）
+        if not weapon_confident:
+            # ★ 2026-12-05 idv_b13_stability（D006 可回退）：槽位来自 unknown 猜测
+            #   （如 4:0.44 空槽）→ 绝不按槽位键，避免把空槽/道具当武器切走丢刀。
+            if log:
+                log("[打怪] 无可靠武器槽 → 不切槽（沿用当前手持，槽位猜测=%s）"
+                    % weapon_slot)
+        else:
+            try:
+                act(ctx, "打怪①：切武器（按槽位 %s）" % weapon_slot,
+                    True, inp.key_tap, weapon_slot)
+            except Exception as e:                        # noqa: BLE001
+                return "gate", "切武器异常 %s" % e
+            try:
+                ctx._fight_weapon_armed = True
+            except Exception:                             # noqa: BLE001
+                pass
+            time.sleep(0.35)           # 切槽位后等界面反应（assist SNIFF_SETTLE 同量级）
     # ★ 2026-11-30 agent-6（改动B · D006）：大地图贴身红标兜底威胁。
-    #   关图后小雷达不报（RadarReader 与 map_red 是两套独立源），_aim_at_threat 会
-    #   因 detect_threat=None 返回 lost/None → 旧逻辑判 gone 从不出刀。这里对
-    #   source=="map_red" 且 bearing_deg is None 的兜底威胁**跳过闭环转向**，直接走
-    #   强出刀保命（attack_r=60，dist=6.7 天然满足）。仅 p4_force_on_map_red=True 生效；
-    #   False=完全恢复旧行为（兜底威胁仍交给 _aim_at_threat → lost → gone）。
+    #   关图后小雷达不报（RadarReader 与 map_red 是两套独立源），旧逻辑会因
+    #   detect_threat=None 返回 lost/None → 判 gone 从不出刀。这里对**所有**
+    #   source=="map_red" 的贴身威胁直接强出刀保命（attack_r=60）；
+    #   ★ 2026-12-06 b29：带 bearing_deg 的先按大地图方位转向再出刀（见下）。
+    #   仅 p4_force_on_map_red=True 生效；False=完全恢复旧行为（交给 _aim_at_threat）。
     if (bool(_p("p4_force_on_map_red", True))
             and isinstance(threats, dict)
-            and threats.get("source") == "map_red"
-            and threats.get("bearing_deg") is None):
+            and threats.get("source") == "map_red"):
         near = threats.get("radius")
         if near is not None and float(near) <= attack_r:
+            # ★ 2026-12-06 b29 P0-2（D006 可回退）：**出刀前按大地图方位转向**。
+            #   b28 前 map_red 只认 bearing=None 盲挥；b29 让 _detect_map_threat 带方位角，
+            #   有方位角 → 读锥（角扇区兜底）按差值转向（≤pc_aim_max_step_deg/步、最多 2 步）；
+            #   无锥可读/无方位角且非首刀（blind_hit_idx≥1）→ 每刀右转 90° 扫射。
+            #   首刀且无方位角（blind_hit_idx=0）保持 0 转向，逐字节兼容旧 selftest。
+            _bearing = threats.get("bearing_deg")
+            _turn_on = bool(_p("map_red_turn_before_attack_enabled", True))
+            _motion = getattr(ctx, "motion", None)
+            try:
+                import config as _config
+                _pc = str(getattr(_config, "PLATFORM", "mumu")).lower() == "pc"
+            except Exception:                             # noqa: BLE001
+                _pc = False
+            if (_turn_on and _pc
+                    and callable(getattr(_motion, "turn_deg", None))):
+                _tol = float(_p("aim_tol_deg", AIM_TOL_DEG))
+                _max_step = max(10.0, float(_p("pc_aim_max_step_deg", 90.0) or 90.0))
+                _c = None
+                if _bearing is not None:
+                    _img = getattr(ctx, "frame", None)
+                    try:
+                        _r = ctx.grab()
+                        _img = (_r if (_r is not None and hasattr(_r, "shape"))
+                                else getattr(ctx, "frame", _img))
+                    except Exception:                     # noqa: BLE001
+                        pass
+                    if _img is not None:
+                        try:
+                            _c = _cone_with_fallback(_img, _radar())[0]
+                        except Exception:                 # noqa: BLE001
+                            _c = None
+                if _c and float(_c[1]) >= AIM_MIN_R:
+                    for _i in range(2):
+                        _d = (float(_bearing) - _c[0] + 180.0) % 360.0 - 180.0
+                        if abs(_d) <= _tol:
+                            break
+                        _step = max(-_max_step, min(_max_step, _d))
+                        try:
+                            act(ctx,
+                                "打怪④：map_red 按大地图方位转向 %+.0f°" % _step,
+                                True, _motion.turn_deg, _step)
+                        except Exception:                 # noqa: BLE001
+                            break
+                        if log:
+                            log("[打怪] map_red 按大地图方位 %+.0f° 转向 %+.0f°"
+                                % (float(_bearing), _step))
+                        if abs(_d) <= _max_step:
+                            break
+                        # 第二步前重抓一帧并重读锥（上一段转完后朝向已变）。
+                        try:
+                            _r2 = ctx.grab()
+                            _img2 = (_r2 if (_r2 is not None and hasattr(_r2, "shape"))
+                                     else getattr(ctx, "frame", None))
+                            _c2 = (_cone_with_fallback(_img2, _radar())[0]
+                                   if _img2 is not None else None)
+                        except Exception:                 # noqa: BLE001
+                            _c2 = None
+                        if not _c2 or float(_c2[1]) < AIM_MIN_R:
+                            break
+                        _c = _c2
+                elif int(threats.get("blind_hit_idx") or 0) >= 1:
+                    # 连刀盲挥（无锥可读 / 无方位角）：每刀右转 90°，扫射而非重复同一朝向。
+                    try:
+                        act(ctx, "打怪④：map_red 盲挥换向 +90°", True,
+                            _motion.turn_deg, 90.0)
+                    except Exception:                     # noqa: BLE001
+                        pass
             _apt = tuple(_p("attack_pt", ATTACK_PT))
             try:
                 _attack_click(ctx, act, inp,

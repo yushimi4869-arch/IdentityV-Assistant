@@ -37,6 +37,41 @@ PC_STATUE_RING_MIN = 0.025
 PC_STATUE_BADGE_ROI = (0.08, 0.18, 0.80, 0.76)
 PC_STATUE_BADGE_TH = 0.62
 PC_STATUE_DEFAULT_BADGE = (734.0, 487.0)
+#: 清「可拾取」面板后等待 UI 刷新（秒）。测试可 monkeypatch 为 0 免睡。
+PICKUP_CLEAR_SETTLE = 0.35
+#: 惰性单例：PickupReader 的 OCR 模型初始化较重，全进程复用一份。
+_PICKUP_READER = None
+
+
+def _read_statue_pickup(frame):
+    """读雕像 [F] 前是否压着「可拾取 · H 拾取全部」面板。
+
+    ★ 2026-12-06 b28 P0-4：全黑/None/尺寸不足的测试桩直接返回空结果，
+      零 OCR 开销；真实帧命中返回 ``{"found", "keys", "texts"}``。
+      读取异常 fail-closed 返回 found=False（绝不因 OCR 故障误按键）。
+    """
+    empty = {"found": False, "keys": [], "texts": []}
+    if frame is None or getattr(frame, "ndim", 0) != 3 \
+            or frame.shape[0] < 600 or frame.shape[1] < 1000:
+        return dict(empty)
+    try:
+        if int(frame.max()) == 0:
+            return dict(empty)
+    except Exception:                                      # noqa: BLE001
+        pass
+    global _PICKUP_READER
+    try:
+        if _PICKUP_READER is None:
+            from core import hud
+            _PICKUP_READER = hud.PickupReader()
+        r = _PICKUP_READER.read(frame)
+        if isinstance(r, dict):
+            return {"found": bool(r.get("found")),
+                    "keys": list(r.get("keys") or []),
+                    "texts": list(r.get("texts") or [])}
+    except Exception:                                      # noqa: BLE001
+        return dict(empty)
+    return dict(empty)
 
 
 def _statue_cfg_flag(name, default=True):
@@ -254,6 +289,65 @@ def interact_statue(ctx, act, log=None, timeout=RING_TIMEOUT, snap_cb=None):
         ctx._statue_badge_xy = badge_xy
     except Exception:                                      # noqa: BLE001
         pass
+
+    # ★ 2026-12-06 b28 P0-4（雕像按 F 前清「可拾取」面板 · D006 可回退）：
+    #   雕像旁击杀怪掉落的「破裂木板(2000)」会弹出「可拾取 · H 拾取全部」面板并
+    #   压在雕像 [F] 上，PC 端第一次 F 被面板抢去拾取木板 → 白等 6s 外圈超时并
+    #   消耗 1/2 重试配额。检出面板时先按 H 拾取全部（顺手白拿掉落物）；若按过 H
+    #   面板仍在（背包满无法拾取）才改按 ESC 关闭。无面板时零按键/零新增日志。
+    clear_on = _statue_cfg_flag("statue_clear_pickup_before_f_enabled", True)
+    try:
+        import config
+        clear_max = int((getattr(config, "GLOBAL_ROUTE", {}) or {}).get(
+            "statue_clear_pickup_max_presses", 2) or 0)
+    except Exception:                                      # noqa: BLE001
+        clear_max = 2
+    if clear_on and clear_max > 0:
+        pu = _read_statue_pickup(getattr(ctx, "frame", None))
+        if pu.get("found"):
+            if log:
+                log("[雕像] 雕像 [F] 前检出「可拾取」面板 keys=%s → 先清面板"
+                    % (pu.get("keys") or []))
+            pressed_h = False
+            for _i in range(clear_max):
+                key = "esc" if pressed_h else "h"
+                label = ("雕像：清拾取面板（ESC 关闭）" if key == "esc"
+                         else "雕像：清拾取面板（H 拾取全部）")
+                if act is not None:
+                    ok = act(ctx, label, True, ctx.inp.key_tap, key)
+                    if not ok:
+                        if log:
+                            log("[雕像] 清拾取面板按 %s 被拦 → 停止清理"
+                                % key.upper())
+                        break
+                else:
+                    try:
+                        ctx.inp.key_tap(key)
+                    except Exception as e:                 # noqa: BLE001
+                        if log:
+                            log("[雕像] 清拾取面板按 %s 异常：%s"
+                                % (key.upper(), e))
+                        break
+                pressed_h = pressed_h or key == "h"
+                time.sleep(PICKUP_CLEAR_SETTLE)
+                try:
+                    ctx.grab()
+                except Exception:                          # noqa: BLE001
+                    pass
+                pu = _read_statue_pickup(getattr(ctx, "frame", None))
+                if not pu.get("found"):
+                    if log:
+                        log("[雕像] 「可拾取」面板已清除 → 继续按 F 解锁")
+                    break
+                if key == "h" and log:
+                    log("[雕像] 按 H 后面板仍在（可能背包满）→ 下一拍改按 ESC 关闭")
+            if pc_on:
+                badge_xy, bscore, bscale = _norm_badge(
+                    _find_statue_badge(getattr(ctx, "frame", None)))
+                try:
+                    ctx._statue_badge_xy = badge_xy
+                except Exception:                          # noqa: BLE001
+                    pass
 
     # ★ 改动C 诊断：[F] 浮标打分日志（命中/未命中都打，未命中输出 best score）。
     if diag_on and log:

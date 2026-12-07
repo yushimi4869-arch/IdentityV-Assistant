@@ -67,7 +67,12 @@ async def run() -> int:
         # stdout is unavailable until the writer exists; stderr preserves IPC integrity.
         print(f"CONFIG_INVALID: {error}", file=sys.stderr)
         return 2
-    from app.engine import AutomationEngine
+    from app.engine import AutomationEngine, acquire_single_instance_guard
+    if not acquire_single_instance_guard():
+        # stdout is reserved for NDJSON; the shell surfaces this stderr line as last_error.
+        print("ENGINE_ALREADY_RUNNING: another engine instance is alive; "
+              "close the other IVA window first", file=sys.stderr)
+        return 3
     engine = AutomationEngine(config)
     await engine.run()
     return 0

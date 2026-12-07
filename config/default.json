@@ -3,9 +3,12 @@
   "tasks": {"enabled": ["login_lobby"]},
   "engine": {"memory_protection": false, "heartbeat_interval_seconds": 2.0},
   "game_window": {
-    "executable_path": "","resolution": "1600x900", "position": "top_right", "process_names": ["dwrg.exe", "IdentityV.exe"], "title_contains": ["第五人格", "Identity V"], "class_names": []},
+    "executable_path": "","resolution": "1600x900", "position": "top_right", "borderless_layout": false, "always_on_top": true, "focus_game_on_start": true, "refocus_game_when_running": true, "refocus_grace_sec": 1.0, "refocus_cooldown_sec": 3.0, "refocus_max_per_min": 10, "refocus_respect_user_switch": true, "process_names": ["dwrg.exe", "IdentityV.exe"], "title_contains": ["第五人格", "Identity V"], "class_names": []},
   "capture": {"backend": "wgc", "idle_fps": 3, "active_fps": 10},
+  "overlay": {"mode": "sidebar", "always_on_top": true, "reassert_sec": 1.0, "interactive": false},
+  "hotkeys": {"start": "Ctrl+Alt+J", "stop": "Ctrl+Alt+K", "overlay_toggle": "Ctrl+Alt+O", "overlay_toggle_enabled": true},
   "vision": {"template_threshold": 0.85, "state_confirmation_count": 2},
   "automation": {"login_platform": "android", "login_timeout_seconds": 300, "screenshot_after_click_ms": 500, "click_after_detection_ms": 500, "click_position_jitter_px": 14, "click_interval_jitter_ms": 120, "click_duration_jitter_ms": 15, "blackjack_infinite_loop": false, "hunter_match_infinite_loop": false, "hunter_rank_infinite_loop": false, "hide_seek_infinite_loop": false, "camera_turn_scale_percent": 100},
-  "debug": {"save_debug_screenshots": false, "save_failure_screenshots": true, "verbose_logs": false}
+  "debug": {"save_debug_screenshots": false, "save_failure_screenshots": true, "verbose_logs": false},
+  "journal": {"sec": 540, "loop": 1, "difficulty": "S0", "stage": "limited", "live_snap": false, "foreground_wait_sec": 20.0, "foreground_wait_poll_sec": 0.5}
 }

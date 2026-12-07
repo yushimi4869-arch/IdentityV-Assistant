@@ -280,8 +280,8 @@ class PCStatueRingTests(unittest.TestCase):
         import cv2
         import numpy as np
 
-        p01 = r"c:\Users\user\Documents\MuMu共享文件夹\Screenshots\随机箱子位置样本&总路线指引样本\01特殊区域解锁步骤-到雕像旁按下交互键.png"
-        p04 = r"c:\Users\user\Documents\MuMu共享文件夹\Screenshots\随机箱子位置样本&总路线指引样本\04特殊区域解锁步骤-共通步骤-F交互等外圈转一圈.png"
+        p01 = r"C:\Users\user\Documents\MuMu共享文件夹\Screenshots\随机箱子位置样本&总路线指引样本\01特殊区域解锁步骤-到雕像旁按下交互键.png"
+        p04 = r"C:\Users\user\Documents\MuMu共享文件夹\Screenshots\随机箱子位置样本&总路线指引样本\04特殊区域解锁步骤-共通步骤-F交互等外圈转一圈.png"
         if not (os.path.isfile(p01) and os.path.isfile(p04)):
             self.skipTest("外部雕像样本不存在")
         im01 = cv2.imdecode(np.fromfile(p01, dtype=np.uint8), cv2.IMREAD_COLOR)
@@ -512,6 +512,166 @@ class Fix184617StatueRoiTests(unittest.TestCase):
             self.assertIsNone(
                 center_rb,
                 "D006 回退 ROI 不得再命中浮标：score=%.4f" % score_rb)
+
+
+class _PickCtx:
+    """雕像 P0-4 单测桩：可变帧 + 记录按键/日志/抓帧次数。"""
+
+    def __init__(self, frame=None):
+        self.frame = frame if frame is not None else object()
+        self.logs = []
+        self.taps = []
+        self.grabs = 0
+
+    def log(self, msg):
+        self.logs.append(msg)
+
+    def grab(self):
+        self.grabs += 1
+
+    class _Inp:
+        def __init__(self, outer):
+            self.outer = outer
+
+        def key_tap(self, key):
+            self.outer.taps.append(key)
+
+    @property
+    def inp(self):
+        return _PickCtx._Inp(self)
+
+
+class FixB28StatuePickupClearTests(unittest.TestCase):
+    """2026-12-06 b28 P0-4：雕像按 F 前清「可拾取」面板（先 H 后按需 ESC）。"""
+
+    _BADGE_A = ((700.0, 480.0), 0.70, 0.85)
+    _BADGE_B = ((734.0, 487.0), 0.75, 0.90)
+
+    def _run(self, pickup_seq, badge_seq, *, use_act=True, clear_flag=None,
+             pickup_fn=None):
+        ctx = _PickCtx()
+        badge_i = {"i": 0}
+
+        def fake_find(_frame):
+            i = badge_i["i"]
+            badge_i["i"] = min(i + 1, len(badge_seq) - 1)
+            return badge_seq[i]
+
+        pick_i = {"i": 0}
+
+        def fake_pickup(_frame):
+            i = pick_i["i"]
+            pick_i["i"] += 1
+            return dict(pickup_seq[min(i, len(pickup_seq) - 1)])
+
+        def act(_ctx, _label, _ready, fn=None, *a, **kw):
+            if fn is not None:
+                fn(*a, **kw)
+            return True
+
+        orig = (st._find_statue_badge, st._read_statue_pickup,
+                st.wait_ring, st.PICKUP_CLEAR_SETTLE)
+        st._find_statue_badge = fake_find
+        st._read_statue_pickup = pickup_fn if pickup_fn is not None else fake_pickup
+        st.wait_ring = lambda *a, **k: True
+        st.PICKUP_CLEAR_SETTLE = 0.0
+        try:
+            if clear_flag is None:
+                ok = st.interact_statue(ctx, act if use_act else None,
+                                        log=ctx.log)
+            else:
+                import config
+                from unittest import mock
+                with mock.patch.dict(
+                        config.GLOBAL_ROUTE,
+                        {"statue_clear_pickup_before_f_enabled": clear_flag}):
+                    ok = st.interact_statue(ctx, act if use_act else None,
+                                            log=ctx.log)
+        finally:
+            (st._find_statue_badge, st._read_statue_pickup,
+             st.wait_ring, st.PICKUP_CLEAR_SETTLE) = orig
+        return ok, ctx
+
+    def test_pickup_panel_then_h_then_f_and_badge_relocated(self):
+        """面板在 → 先按 H 清掉 → 重定位浮标 → 再按 F；taps == ['h','f']。"""
+        ok, ctx = self._run(
+            [{"found": True, "keys": ["可拾取", "拾取全部"], "texts": []},
+             {"found": False, "keys": [], "texts": []}],
+            [self._BADGE_A, self._BADGE_B])
+        self.assertTrue(ok)
+        self.assertEqual(ctx.taps, ["h", "f"])
+        self.assertEqual(tuple(ctx._statue_badge_xy), self._BADGE_B[0],
+                         "清面板后必须重定位雕像浮标")
+        self.assertTrue(any("可拾取" in m and "清面板" in m
+                            for m in ctx.logs), ctx.logs)
+        self.assertTrue(any("面板已清除" in m for m in ctx.logs), ctx.logs)
+
+    def test_h_then_esc_when_panel_still_there(self):
+        """按 H 后背包满面板未消 → 第 2 次改按 ESC → 再按 F。"""
+        ok, ctx = self._run(
+            [{"found": True, "keys": ["可拾取"], "texts": []},
+             {"found": True, "keys": ["可拾取"], "texts": []},
+             {"found": False, "keys": [], "texts": []}],
+            [self._BADGE_A, self._BADGE_B])
+        self.assertTrue(ok)
+        self.assertEqual(ctx.taps, ["h", "esc", "f"])
+        self.assertTrue(any("改按 ESC" in m for m in ctx.logs), ctx.logs)
+        self.assertEqual(tuple(ctx._statue_badge_xy), self._BADGE_B[0])
+
+    def test_d006_off_no_h_esc_only_f(self):
+        """statue_clear_pickup_before_f_enabled=False → 直接按 F（旧行为），不读拾取面板。"""
+        def _boom(_frame):
+            raise AssertionError("D006 关闭时不许读拾取面板")
+
+        ok, ctx = self._run([{"found": True}], [self._BADGE_A],
+                            clear_flag=False, pickup_fn=_boom)
+        self.assertTrue(ok)
+        self.assertEqual(ctx.taps, ["f"])
+        self.assertFalse(any("拾取" in m or "面板" in m for m in ctx.logs),
+                         "D006 关闭不得出现任何清面板日志：%r" % ctx.logs)
+
+    def test_no_panel_zero_new_keys_and_zero_new_logs(self):
+        """无「可拾取」面板 → 按键/日志与 D006 关闭逐字节一致。"""
+        ok_on, ctx_on = self._run(
+            [{"found": False, "keys": [], "texts": []}], [self._BADGE_A])
+        ok_off, ctx_off = self._run(
+            [{"found": False, "keys": [], "texts": []}], [self._BADGE_A],
+            clear_flag=False)
+        self.assertTrue(ok_on)
+        self.assertTrue(ok_off)
+        self.assertEqual(ctx_on.taps, ["f"])
+        self.assertEqual(ctx_on.taps, ctx_off.taps)
+        self.assertEqual(ctx_on.logs, ctx_off.logs,
+                         "无面板时不得新增任何日志")
+        self.assertEqual(ctx_on.grabs, 0, "无面板时不得额外 grab")
+
+    def test_act_none_compat_direct_h_and_f(self):
+        """act=None 分支：直接 ctx.inp.key_tap，仍先 H 清面板再 F。"""
+        ok, ctx = self._run(
+            [{"found": True, "keys": ["拾取全部"]},
+             {"found": False, "keys": []}],
+            [self._BADGE_A, self._BADGE_B], use_act=False)
+        self.assertTrue(ok)
+        self.assertEqual(ctx.taps, ["h", "f"])
+
+    def test_real_statue_pre_frames_pickup_read(self):
+        """实拍 202002_043 有面板 / 202019_046 无面板（缺失则跳过）。"""
+        import cv2
+        base = os.path.join(
+            os.path.expanduser("~"), "AppData", "Local",
+            "IdentityV-Assistant", "journal", "live_snaps")
+        cases = (("202002_043_statue_f_pre.jpg", True),
+                 ("202019_046_statue_f_pre.jpg", False))
+        for name, expected in cases:
+            path = os.path.join(base, name)
+            if not os.path.exists(path):
+                self.skipTest("实拍帧缺失：%s" % path)
+            frame = cv2.imread(path)
+            self.assertIsNotNone(frame)
+            r = st._read_statue_pickup(frame)
+            self.assertEqual(bool(r.get("found")), expected,
+                             "%s 期望 found=%s，实际 %r"
+                             % (name, expected, r))
 
 
 if __name__ == "__main__":

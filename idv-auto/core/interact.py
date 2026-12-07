@@ -120,6 +120,11 @@ class InteractPolicy:
         self.evacuating = False       # 由 `_policy()` 每拍从 `ctx.evacuating` 同步（单一真源）
         self.indoor = False           # 由 `_policy()` 每拍从 `ctx.entry_node_done` 同步
         self._suppress_until = 0.0
+        # ★ 2026-12-06 P0-1（D006 可回退）：假阳性/超时退出 Loot 后的箱子坐标短黑名单。
+        #   元素 `(cx, cy, expire_at, radius_px)`；`sec/px` 由调用方动态读
+        #   `config.INTERACT` 传入 ⇒ 本类**构造签名不变**，冻结运行的 IVA
+        #   `engine/tasks/journal_task.py` 不传新关键字也能热同步生效。
+        self._chest_blacklist = []
         self.log = log
         # ---- 门：边沿触发的"武装"记忆 ----
         self._door_armed = True
@@ -139,6 +144,10 @@ class InteractPolicy:
         # ---- 拾取面板护栏（~127ms OCR → 节流轮询，只写结论）----
         self._pickup = None
         self._pickup_open = False
+        # ★ 2026-12-07 b30 P0-1（D006 可回退）：拾取面板**折叠态**（表头「拾取列表」）。
+        #   只由 `poll_pickup` 写；`should_engage` / `decide` **绝不**据此触发 ——
+        #   只有 `Loot` 在开箱后按 H 展开它（见 tasks/states.py::Loot）。
+        self._pickup_folded = False
         self._pickup_polled = 0.0
         self._pickup_disabled = not self.use_pickup
 
@@ -175,7 +184,13 @@ class InteractPolicy:
             #    （旧实现这里 return False，正是那段 45 秒空转的成因）
             return bool(self.pickup_enabled)
         b = badge or {}
-        return bool(b.get("found") and b.get("center"))
+        if not (b.get("found") and b.get("center")):
+            return False
+        # ★ 2026-12-06 P0-1（D006 可回退）：假阳性/超时退出的箱子坐标冷却期内不重入
+        #   （仅箱子分支检查；门/拾取面板在上面已各自返回，绝不受影响）。
+        if self.is_chest_blacklisted(b["center"], now):
+            return False
+        return True
 
     def give_up(self, now=None, sec=None):
         """「连按这么多次目标还在」→ 收手一段时间，**别再进交互状态**。
@@ -189,6 +204,46 @@ class InteractPolicy:
         now = time.time() if now is None else now
         self._suppress_until = now + (self.give_up_sec if sec is None else float(sec))
         return self._suppress_until
+
+    # ================= 箱子坐标短黑名单（2026-12-06 P0-1 · D006 可回退）=================
+    def blacklist_chest(self, center, now=None, sec=75.0, px=45.0):
+        """把 `center` 附近的箱子徽章拉黑 `sec` 秒（欧氏半径 `px`）。
+
+        ★ 为什么必需（10:28 局实锤）：`chest_progress_no_giveup_enabled=True` 绕过
+          `GIVE_UP` 后，拍数上限退出既没 `give_up(now)` 也无坐标冷却 ⇒ 退出后
+          **1 秒即重入同一假阳性箱**，最终被监管者击杀「迷失」。
+        ★ 只屏蔽**该坐标附近的箱子徽章**（`is_chest_blacklisted` 只在箱子分支查），
+          门 / 「可拾取」面板 / 其它位置的箱子都不受影响。
+        ⚠️ `sec<=0` 或 `px<=0` ⇒ 不拉黑（D006 回退）。
+        ⚠️ 顺手清理过期条目，列表不会无限增长。
+        """
+        if not center or len(center) < 2 or sec <= 0 or px <= 0:
+            return False
+        now = time.time() if now is None else float(now)
+        self._chest_blacklist = [e for e in self._chest_blacklist
+                                 if float(e[2]) > now]
+        self._chest_blacklist.append((float(center[0]), float(center[1]),
+                                      now + float(sec), float(px)))
+        return True
+
+    def is_chest_blacklisted(self, center, now=None):
+        """`center` 是否落在黑名单冷却内的某个箱子徽章半径里。
+
+        ⚠️ **纯只读**：不清理、不改 `self._chest_blacklist`（`should_engage`
+           每帧都调，别让它有副作用）。
+        """
+        if not self._chest_blacklist or not center or len(center) < 2:
+            return False
+        now = time.time() if now is None else float(now)
+        cx, cy = float(center[0]), float(center[1])
+        for (bx, by, exp, rpx) in self._chest_blacklist:
+            if now < exp and (cx - bx) ** 2 + (cy - by) ** 2 <= rpx * rpx:
+                return True
+        return False
+
+    def clear_chest_blacklist(self):
+        """清空坐标黑名单（新一局/新回合复位，防跨局残留）。"""
+        self._chest_blacklist.clear()
 
     # ================= 有状态决策 =================
     def decide(self, door, badge, now=None):
@@ -281,6 +336,12 @@ class InteractPolicy:
         b = badge or {}
         if not (b.get("found") and b.get("center")):
             return no_action()
+        # ★ 2026-12-06 P0-1（D006 可回退）：同一坐标的假阳性箱子在冷却内 → 不按 F，
+        #   否则 Explore 刚退出 1s 又会被送回同一箱（10:28 局「迷失」的成因）。
+        if self.is_chest_blacklisted(b["center"], now):
+            cx, cy = b["center"]
+            return no_action("chest",
+                             f"箱子徽章 ({cx:.0f},{cy:.0f}) 在假阳性黑名单冷却内 → 跳过")
         if now - self._last_chest < self.chest_cd:
             return no_action("chest", f"开箱按 F 冷却中（<{self.chest_cd:.1f}s）")
         self._last_chest = now
@@ -310,10 +371,14 @@ class InteractPolicy:
         try:
             if self._pickup is None:
                 self._pickup = hud.PickupReader(log=self.log)
-            self._pickup_open = bool(self._pickup.read(frame)["found"])
+            # ★ 2026-12-07 b30：一次 read 同时取 found / folded（折叠「拾取列表」表头）。
+            res = self._pickup.read(frame)
+            self._pickup_open = bool(res.get("found"))
+            self._pickup_folded = bool(res.get("folded"))
         except Exception as e:                                  # noqa: BLE001
             self._pickup_disabled = True
             self._pickup_open = False
+            self._pickup_folded = False
             if self.log:
                 self.log(f"[interact] 拾取面板判据不可用 → 停用这道护栏（{type(e).__name__}: {e}）")
         # ★ 面板**真的消失**了 → 连按计数归零（下一个物品重新给足尝试次数）。

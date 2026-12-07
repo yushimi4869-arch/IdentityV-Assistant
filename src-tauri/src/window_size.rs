@@ -8,9 +8,14 @@ struct Size {
     height: f64,
 }
 
-const DEFAULT: Size = Size {
+const MIN: Size = Size {
     width: 1000.0,
     height: 680.0,
+};
+
+const DEFAULT: Size = Size {
+    width: 1280.0,
+    height: 840.0,
 };
 
 #[derive(Default)]
@@ -27,8 +32,8 @@ fn decode(text: &str) -> Option<Size> {
     let size: Size = serde_json::from_str(text).ok()?;
     (size.width.is_finite()
         && size.height.is_finite()
-        && (DEFAULT.width..=16384.0).contains(&size.width)
-        && (DEFAULT.height..=16384.0).contains(&size.height))
+        && (MIN.width..=16384.0).contains(&size.width)
+        && (MIN.height..=16384.0).contains(&size.height))
     .then_some(size)
 }
 
@@ -45,8 +50,8 @@ pub fn restore(app: &AppHandle) -> Result<(), String> {
             .work_area()
             .size
             .to_logical::<f64>(monitor.scale_factor());
-        size.width = size.width.min(available.width).max(DEFAULT.width);
-        size.height = size.height.min(available.height).max(DEFAULT.height);
+        size.width = size.width.min(available.width).max(MIN.width);
+        size.height = size.height.min(available.height).max(MIN.height);
     }
     window
         .set_size(LogicalSize::new(size.width, size.height))
@@ -71,7 +76,7 @@ pub fn resized(window: &tauri::Window) {
         width: logical.width,
         height: logical.height,
     };
-    if size.width < DEFAULT.width || size.height < DEFAULT.height {
+    if size.width < MIN.width || size.height < MIN.height {
         return;
     }
     let app = window.app_handle();
@@ -114,10 +119,19 @@ pub fn reset_window_size(app: AppHandle) -> Result<(), String> {
         .get_webview_window("main")
         .ok_or("Main window is unavailable")?;
     window.unmaximize().map_err(|e| e.to_string())?;
+    let mut size = DEFAULT;
+    if let Some(monitor) = window.current_monitor().map_err(|e| e.to_string())? {
+        let available = monitor
+            .work_area()
+            .size
+            .to_logical::<f64>(monitor.scale_factor());
+        size.width = size.width.min(available.width).max(MIN.width);
+        size.height = size.height.min(available.height).max(MIN.height);
+    }
     window
-        .set_size(LogicalSize::new(DEFAULT.width, DEFAULT.height))
+        .set_size(LogicalSize::new(size.width, size.height))
         .map_err(|e| e.to_string())?;
-    *app.state::<WindowSizeState>().size.lock().unwrap() = Some(DEFAULT);
+    *app.state::<WindowSizeState>().size.lock().unwrap() = Some(size);
     flush(&app);
     Ok(())
 }

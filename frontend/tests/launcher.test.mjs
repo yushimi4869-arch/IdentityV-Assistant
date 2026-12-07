@@ -105,7 +105,7 @@ test("journal remembers map options silently but resets the temporary floor on r
     browser("wait", "--fn", "Boolean(document.querySelector('#journal-filter-body'))");
     assert.equal(JSON.parse(browser("eval", "document.querySelector('#journal-filter-body').hidden")), false);
     browser("find", "role", "button", "click", "--name", "三开", "--exact");
-    browser("wait", "--fn", "window.__launcherTest.calls.some(c => c.command === 'save_settings' && c.args.settings.journal?.door === 'triple')");
+    browser("wait", "--fn", "window.__launcherTest.calls.some(c => c.command === 'save_settings' && c.args.settings.journal_view?.door === 'triple')");
     assert.equal(JSON.parse(browser("eval", "Boolean(document.querySelector('.settings-saved-toast'))")), false);
     browser("eval", "window.__launcherTest.calls = []");
     browser("find", "role", "button", "click", "--name", "二楼", "--exact");

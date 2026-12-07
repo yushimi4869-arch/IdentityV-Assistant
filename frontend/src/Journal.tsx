@@ -59,9 +59,8 @@ export default function Journal({ language, settings: savedSettings, onSettingsC
 }) {
   const zh = language === "zh-CN";
   const [floor, setFloor] = useState("1");
-  const [collapsed, setCollapsed] = useState(false);
   const isS1 = savedSettings.season === "s1";
-  const settings = useMemo(() => ({ ...savedSettings, floor, collapsed, display: journalDisplay(savedSettings), ...(isS1 ? { door: "td" } : {}) }), [savedSettings, floor, collapsed, isS1]);
+  const settings = useMemo(() => ({ ...savedSettings, floor, collapsed: false, display: journalDisplay(savedSettings), ...(isS1 ? { door: "td" } : {}) }), [savedSettings, floor, isS1]);
   const seasonFloors: readonly (readonly [string, string, string])[] = isS1 ? s1Floors : quickFloors;
   const filterGroups = groups.filter(group => !isS1 || group.key !== "door").map(group => ({ ...group, options: group.key === "floor" && isS1 ? s1Floors : group.options }));
   const [library, setLibrary] = useState<JournalLibrary>({ directory: "", packs: [], errors: [] });
@@ -226,48 +225,86 @@ export default function Journal({ language, settings: savedSettings, onSettingsC
       onNotice([summary, ...result.errors].join("\n"), result.errors.length > 0);
     } catch (reason) { onNotice(String(reason), true); } finally { setBusy(false); }
   }
+  const [openMenu, setOpenMenu] = useState<string | null>(null);
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!openMenu) return;
+    const onPointer = (event: MouseEvent) => { if (!toolbarRef.current?.contains(event.target as Node)) setOpenMenu(null); };
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setOpenMenu(null); };
+    document.addEventListener("mousedown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => { document.removeEventListener("mousedown", onPointer); document.removeEventListener("keydown", onKey); };
+  }, [openMenu]);
+  const difficultyOptions = [
+    ...(!isS1 ? [{ key: "auto", label: zh ? "自动" : "Auto", selected: settings.auto_difficulty !== false, disabled: false }] : []),
+    ...groups[0].options.map(([value, chinese, english]) => ({ key: value, label: zh ? chinese : english, selected: settings.difficulty === value && (isS1 || settings.auto_difficulty === false), disabled: false })),
+  ];
+  const menus = [
+    {
+      key: "season", label: zh ? "赛季" : "Season", value: seasons.find(([id]) => id === settings.season)?.[1] ?? settings.season,
+      options: seasons.map(([id, name]) => ({ key: id, label: name, selected: id === settings.season, disabled: false })), note: "",
+    },
+    { key: "difficulty", label: zh ? "难度" : "Difficulty", value: difficultyOptions.find(option => option.selected)?.label ?? "", options: difficultyOptions, note: "" },
+    ...filterGroups.filter(group => group.key !== "difficulty").map(group => {
+      const key = group.key as "door" | "floor" | "display";
+      return {
+        key, label: zh ? group.zh : group.en,
+        value: group.options.find(([value]) => value === settings[key])?.[zh ? 1 : 2] ?? "",
+        options: group.options
+          .filter(([value]) => !(key === "floor" && value === "b1f" && settings.difficulty === "hard"))
+          .map(([value, chinese, english]) => ({ key: value, label: zh ? chinese : english, selected: settings[key] === value, disabled: isS1 && !hasS1Routes && key === "display" && value === "route" })),
+        note: isS1 && !hasS1Routes && key === "display" ? (zh ? "导入此难度的速刷地图包后可用" : "Import a route-map pack for this difficulty") : "",
+      };
+    }),
+  ];
+  const selectOption = (menu: string, value: string) => {
+    if (menu === "season") change({ season: value });
+    else if (menu === "difficulty") change(value === "auto" ? { auto_difficulty: true } : { difficulty: value, auto_difficulty: false });
+    else if (menu === "door") change({ door: value });
+    else if (menu === "floor") change({ floor: value });
+    else if (menu === "display") change({ display: value });
+  };
   return <div className="journal">
     {library.errors.length > 0 && <details className="journal-error"><summary>{zh ? "部分地图包读取失败" : "Some map packs could not be read"}</summary>{library.errors.map((item, index) => <p key={index}>{messageLanguage(item, language)}</p>)}</details>}
-    <div className={`journal-layout${settings.collapsed ? " journal-collapsed" : ""}`}>
-      <aside className="panel journal-filters">
-        <div className="journal-filter-heading">
-          <h2 aria-hidden={settings.collapsed}>{zh ? "地图筛选" : "Map filters"}</h2>
-          <button type="button" aria-expanded={!settings.collapsed} aria-controls="journal-filter-body" aria-label={zh ? (settings.collapsed ? "展开地图筛选" : "收起地图筛选") : (settings.collapsed ? "Expand filters" : "Collapse filters")} onClick={() => setCollapsed(!collapsed)}>{settings.collapsed ? "›" : "‹"}</button>
+    <div className="journal-toolbar" ref={toolbarRef}>
+      <div className="journal-menus">
+        {menus.map(menu => <div className={`journal-menu${openMenu === menu.key ? " is-open" : ""}`} key={menu.key}>
+          <button type="button" className="journal-menu-trigger" aria-haspopup="true" aria-expanded={openMenu === menu.key}
+            onClick={() => setOpenMenu(openMenu === menu.key ? null : menu.key)}>
+            <span className="journal-menu-label">{menu.label}</span>
+            <span className="journal-menu-value">{menu.value}</span>
+            <i className="journal-menu-caret" aria-hidden="true" />
+          </button>
+          {openMenu === menu.key && <div className="journal-menu-pop" role="menu">
+            {menu.options.map(option => <button key={option.key} type="button" role="menuitemradio" aria-checked={option.selected}
+              disabled={option.disabled} className={`journal-menu-option${option.selected ? " is-selected" : ""}`}
+              onClick={() => { setOpenMenu(null); selectOption(menu.key, option.key); }}>
+              <span>{option.label}</span>
+              {option.selected && <span className="journal-menu-tick" aria-hidden="true">✓</span>}
+            </button>)}
+            {menu.note && <p className="journal-menu-note">{menu.note}</p>}
+          </div>}
+        </div>)}
+      </div>
+      <div className="journal-toolbar-actions">
+        <label className="journal-auto-enter setting-toggle" title={zh ? "识别后自动打开最匹配地图" : "Open the best match after recognition"}>
+          <span>{zh ? "自动进入" : "Auto open"}</span>
+          <input type="checkbox" role="switch" checked={settings.auto_enter} onChange={event => onSettingsChange({ ...savedSettings, auto_enter: event.target.checked })} />
+        </label>
+        {recognizing
+          ? <button type="button" onClick={() => onCancelRecognition()}>{zh ? "取消识别" : "Cancel"}</button>
+          : <button type="button" className="primary" disabled={busy} onClick={onRecognize}>{isS1 ? (zh ? "识别当前楼层" : "Recognize floor") : (zh ? "识别一楼地图" : "Recognize 1F")}</button>}
+        <div className={`journal-menu journal-menu-more${openMenu === "more" ? " is-open" : ""}`}>
+          <button type="button" className="journal-more-trigger" aria-haspopup="true" aria-expanded={openMenu === "more"} aria-label={zh ? "更多地图操作" : "More map actions"} onClick={() => setOpenMenu(openMenu === "more" ? null : "more")}>⋯</button>
+          {openMenu === "more" && <div className="journal-menu-pop journal-menu-pop-end" role="menu">
+            <button type="button" role="menuitem" className="journal-menu-option" disabled={busy} onClick={() => { setOpenMenu(null); void importPack(); }}>{zh ? "导入地图包" : "Import map packs"}</button>
+            <button type="button" role="menuitem" className="journal-menu-option" disabled={busy} onClick={() => { setOpenMenu(null); void reload(); }}>{zh ? "刷新地图" : "Refresh maps"}</button>
+            <button type="button" role="menuitem" className="journal-menu-option" onClick={() => { setOpenMenu(null); void journalApi.openDirectory().catch((reason) => onNotice(String(reason), true)); }}>{zh ? "打开地图目录" : "Open map folder"}</button>
+            {library.directory && <p className="journal-menu-path">{library.directory}</p>}
+          </div>}
         </div>
-        <div id="journal-filter-body" ref={element => {if (element) element.inert = settings.collapsed;}} aria-hidden={settings.collapsed}><div className="journal-filter-content">
-          <label className="journal-season">{zh ? "赛季" : "Season"}
-            <select value={settings.season} onChange={(event) => change({ season: event.target.value })}>{seasons.map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select>
-          </label>
-          {filterGroups.map((group) => <fieldset key={group.key}>
-            <legend>{zh ? group.zh : group.en}</legend>
-            <div className="journal-options">
-              {!isS1 && group.key === "difficulty" && <button type="button" aria-pressed={settings.auto_difficulty !== false} className={settings.auto_difficulty !== false ? "primary" : ""} onClick={() => change({ auto_difficulty: true })}>{zh ? "自动" : "Auto"}</button>}
-              {group.options.filter(([value]) => !(group.key === "floor" && value === "b1f" && settings.difficulty === "hard")).map(([value, chinese, english]) => {
-                const selected = settings[group.key] === value && (isS1 || group.key !== "difficulty" || settings.auto_difficulty === false);
-                return <button type="button" key={value} disabled={isS1 && !hasS1Routes && group.key === "display" && value === "route"} aria-pressed={selected} className={selected ? "primary" : ""} onClick={() => change({ [group.key]: value, ...(!isS1 && group.key === "difficulty" ? { auto_difficulty: false } : {}) })}>{zh ? chinese : english}</button>;
-              })}
-            </div>
-            {isS1 && !hasS1Routes && group.key === "display" && <p className="journal-recognition-hint">{zh ? "导入此难度的速刷地图包后可用。" : "Import a route-map pack for this difficulty to enable this option."}</p>}
-          </fieldset>)}
-          <div className="journal-options journal-tools">
-            <button type="button" className="primary" disabled={busy || recognizing} onClick={onRecognize}>{isS1 ? (zh ? "识别当前楼层地图" : "Recognize current floor") : (zh ? "识别一楼地图" : "Recognize 1F map")}</button>
-            {recognizing && <button type="button" onClick={() => onCancelRecognition()}>{zh ? "取消识别" : "Cancel recognition"}</button>}
-          </div>
-          <label className="journal-auto-enter setting-toggle">
-            <span>{zh ? "自动进入最匹配地图" : "Automatically open the best match"}</span>
-            <input type="checkbox" role="switch" checked={settings.auto_enter} onChange={event => onSettingsChange({ ...savedSettings, auto_enter: event.target.checked })} />
-          </label>
-          <p className="journal-recognition-hint">{isS1
-            ? (zh ? `请先选择困难／噩梦；识别时自动判断地下1至3层，并显示对应层地图。游戏前台按 ${shortcut} 识别或重新截图，不切走游戏焦点。进入地图后按 ${floorShortcut} 切换楼层。` : `Select Hard or Nightmare first. Recognition detects B1–B3 and shows that floor. Press ${shortcut} in the game to recognize or restart without losing focus. ${floorShortcut} changes floors inside Enter map.`)
-            : (zh ? `游戏前台按 ${shortcut} 识别一楼，再次按键重新截图；不切走游戏焦点。自动模式检测难度，手动模式使用所选难度。进入地图后按 ${floorShortcut} 切换楼层。` : `Press ${shortcut} in the game to recognize 1F or restart without losing focus. Auto detects difficulty; manual mode uses your selection. ${floorShortcut} changes floors inside Enter map.`)}</p>
-          <div className="journal-options journal-tools">
-            <button type="button" disabled={busy} onClick={() => void importPack()}>{zh ? "导入地图包" : "Import map packs"}</button>
-            <button type="button" disabled={busy} onClick={() => void reload()}>{zh ? "刷新地图" : "Refresh maps"}</button>
-            <button type="button" onClick={() => { void journalApi.openDirectory().catch((reason) => onNotice(String(reason), true)); }}>{zh ? "打开地图目录" : "Open map folder"}</button>
-          </div>
-          {library.directory && <p className="journal-directory">{library.directory}</p>}
-        </div></div>
-      </aside>
+      </div>
+    </div>
       <section className="panel journal-viewer" aria-label={zh ? "地图浏览" : "Map viewer"} aria-busy={busy}>
         {recognition.status !== "idle" && <div className="journal-recognition">
           <div className="journal-recognition-heading"><h2>{isS1 ? (recognition.context?.floor ? (zh ? `地下${recognition.context.floor}层识图结果` : `B${recognition.context.floor} matches`) : (zh ? "当前楼层识图结果" : "Current-floor matches")) : (zh ? "一楼识图结果" : "First-floor matches")}</h2>
@@ -300,11 +337,10 @@ export default function Journal({ language, settings: savedSettings, onSettingsC
           })}</div>
           : recognizedKeys ? <div className="empty journal-empty"><p>{recognizing ? (zh ? "正在读取游戏地图，请稍候。" : "Reading the game map. Please wait.") : (zh ? "没有可显示的候选，可重新识别或返回全部地图。" : "No candidates to display. Recognize again or show all maps.")}</p></div>
           : <div className="empty journal-empty"><span className="journal-empty-icon" aria-hidden="true">▤</span><h3>{zh ? "当前组合暂无地图" : "No maps in this group"}</h3><p>{zh ? "请导入地图包，或选择其他赛季、难度、门型及楼层。" : "Import a map pack or choose another season, difficulty, door type or floor."}</p></div>}
-        <footer className={`journal-footer${selectedKey !== null ? " journal-detail-footer" : ""}`} aria-live="polite"><div><span>{recognizing ? (zh ? "识别中，候选尚未确定" : "Recognition in progress; candidates are not final") : selectedKey !== null ? selectedName : zh ? `当前组合共 ${maps.length} 张地图` : `${maps.length} maps in this group`}</span><small>{summary}</small></div>
+        <footer className={`journal-footer${selectedKey !== null ? " journal-detail-footer" : ""}`} aria-live="polite"><div><span>{recognizing ? (zh ? "识别中，候选尚未确定" : "Recognition in progress; candidates are not final") : selectedKey !== null ? selectedName : zh ? `当前组合共 ${maps.length} 张地图` : `${maps.length} maps in this group`}</span><small>{liveContext ? summary : `${shortcut} ${zh ? "识别一楼" : "recognize 1F"} · ${floorShortcut} ${zh ? "切换楼层" : "switch floor"}`}</small></div>
           {selectedKey !== null && <div className="journal-detail-actions">{floorSwitch()}<button ref={enterButton} type="button" className="primary" disabled={!detailUrl || !!detailError || !selectedMap} onClick={() => setPreview("open")}>{zh ? "进入地图" : "Enter map"}</button></div>}
         </footer>
       </section>
-    </div>
     {preview !== "closed" && createPortal(<dialog ref={previewDialog} className={`journal-full-preview${preview === "closing" ? " is-closing" : ""}`} aria-label={zh ? `${selectedName}全窗口预览` : `${selectedName} full-window preview`} onCancel={event => {event.preventDefault(); setPreview("closing");}}>
       {detailUrl ? <JournalPreviewMap key={detailKey} src={detailUrl} name={selectedName} zh={zh} position={settings.preview_position}
         onPositionChange={preview_position => onSettingsChange({ ...savedSettings, preview_position: {...preview_position, preset: "custom"} })}

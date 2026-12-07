@@ -1,0 +1,1148 @@
+"""JournalTask: run IDV-auto's "加页手记" FSM inside the engine process.
+
+Injection choice (documented per the task contract)
+---------------------------------------------------
+IDV-auto's ``main.py`` builds its context from module-level factory functions
+(``_open_capture`` / ``_open_input``) and then drives ``StateMachine.run_once``
+in a plain loop.  We deliberately do **not** monkeypatch those factories: the
+upstream launcher hooks are tightly coupled to MuMu/PostMessage, and patching
+module globals would race with any other engine task.  Instead we take the
+**construction-argument** path exactly as ``main.py::_run_connected`` does:
+
+    Context(cap, inp, cfg=..., quota=..., motion=..., strict=False)
+    StateMachine(ctx, "Prepare") + register every class in tasks.states.ALL
+
+with ``cap``/``inp`` replaced by :mod:`app.journal_adapters`.  No upstream file
+is modified, nothing is imported from ``main.py``, and no subprocess is used.
+The vendored tree is loaded under an isolated ``idv_auto.*`` namespace, so
+``config``/``core``/``tasks`` imports inside it never collide with the engine's
+own packages (see :class:`IdvAutoLoader`).
+
+Threading model
+---------------
+The FSM is synchronous (states call blocking ``sleep`` inside actions).  It runs
+in one dedicated thread.  The asyncio side only bridges ``TaskControl``:
+
+* pause  -> at the next tick boundary the thread releases every held key
+            (``motion.stop()`` + ``input.release_all()``) and waits;
+* cancel -> the thread stops before its next input, the async side releases
+            keys immediately, and the task returns ``USER_STOPPED``;
+* progress -> the thread publishes a snapshot; the async monitor emits
+            ``task_progress`` so heartbeats and the UI stay live.
+
+stdout purity
+-------------
+IDV-auto logs with ``print`` from its own state/badge threads.  The engine's
+NDJSON protocol owns stdout.  While this task is active, ``sys.stdout`` is
+wrapped so that writes from **non-main threads** are diverted to stderr; the
+asyncio main thread (the only writer of protocol messages) passes through
+untouched.  That covers the FSM thread plus any helper threads IDV-auto spawns.
+"""
+from __future__ import annotations
+
+import asyncio
+import builtins
+import contextlib
+import importlib.machinery
+import json
+import os
+import sys
+import threading
+import time
+import types
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+
+from app.context import AutomationContext
+from app.journal_adapters import (
+    CaptureAdapter,
+    InputAdapter,
+    JournalAborted,
+    JournalResolutionError,
+    JournalWindowLost,
+)
+from config.schema import EngineConfig
+from core.enums import ErrorCode, TaskFinishReason
+from core.resources import resource_root
+from input.windows_sendinput import ForegroundLostError, WindowsSendInput
+from tasks.base import AutomationTask, TaskControl
+
+
+# --------------------------------------------------------------------------
+# settings
+# --------------------------------------------------------------------------
+_STAGES = ("observe", "dry_run", "short", "limited", "normal")
+_DEFAULT_JOURNAL = {
+    "sec": 540.0,
+    "loop": 1,
+    "difficulty": "S0",
+    "stage": "limited",
+    "live_snap": False,
+    "foreground_wait_sec": 20.0,
+    "foreground_wait_poll_sec": 0.5,
+}
+
+
+def _number(value: Any, default: float, minimum: float, maximum: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return max(minimum, min(maximum, float(value)))
+
+
+def _integer(value: Any, default: int, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return max(minimum, min(maximum, value))
+
+
+def _difficulty(value: Any) -> str:
+    """Normalize the game-side difficulty label; defaults to S0 新手."""
+    text = str(value or "").strip()
+    aliases = {"s0": "S0", "新手": "S0", "novice": "S0", "normal": "S0",
+               "s1": "S1", "hard": "S1", "困难": "S1", "nightmare": "S1", "噩梦": "S1"}
+    return aliases.get(text.casefold(), "S0")
+
+
+@dataclass(frozen=True)
+class JournalSettings:
+    sec: float = 540.0
+    loop: int = 1
+    difficulty: str = "S0"
+    stage: str = "limited"
+    live_snap: bool = False
+    foreground_wait_sec: float = 20.0
+    foreground_wait_poll_sec: float = 0.5
+
+    @classmethod
+    def from_config(cls, config: EngineConfig) -> "JournalSettings":
+        raw = getattr(config, "journal", None)
+        if callable(getattr(raw, "model_dump", None)):
+            raw = raw.model_dump()
+        if not isinstance(raw, dict):
+            raw = {}
+        stage = str(raw.get("stage", _DEFAULT_JOURNAL["stage"]))
+        if stage not in _STAGES:
+            stage = _DEFAULT_JOURNAL["stage"]
+        return cls(
+            sec=_number(raw.get("sec"), _DEFAULT_JOURNAL["sec"], 0.5, 3600.0),
+            loop=_integer(raw.get("loop"), _DEFAULT_JOURNAL["loop"], 1, 10),
+            difficulty=_difficulty(raw.get("difficulty", _DEFAULT_JOURNAL["difficulty"])),
+            stage=stage,
+            live_snap=bool(raw.get("live_snap", _DEFAULT_JOURNAL["live_snap"])),
+            foreground_wait_sec=_number(
+                raw.get("foreground_wait_sec"),
+                _DEFAULT_JOURNAL["foreground_wait_sec"], 0.0, 120.0),
+            foreground_wait_poll_sec=_number(
+                raw.get("foreground_wait_poll_sec"),
+                _DEFAULT_JOURNAL["foreground_wait_poll_sec"], 0.05, 2.0),
+        )
+
+
+# --------------------------------------------------------------------------
+# isolated vendored imports
+# --------------------------------------------------------------------------
+_VENDOR_PREFIX = "idv_auto"
+_VENDOR_TOPS = frozenset({"config", "core", "tasks", "tools"})
+_ORIGINAL_IMPORT: Callable[..., Any] | None = None
+_ACTIVE_LOADER: "IdvAutoLoader | None" = None
+
+
+def _resolve_relative(package: str, name: str, level: int) -> str:
+    parts = package.split(".") if package else []
+    if level > 1:
+        parts = parts[: -(level - 1)]
+    base = ".".join(parts)
+    if name:
+        return f"{base}.{name}" if base else name
+    return base
+
+
+def _idv_import(name: str, globals: Any = None, locals: Any = None,
+               fromlist: tuple[str, ...] = (), level: int = 0):
+    """Process-wide import hook; only rewrites calls made from idv_auto modules."""
+    loader = _ACTIVE_LOADER
+    if loader is None:
+        return _ORIGINAL_IMPORT(name, globals, locals, fromlist, level)  # type: ignore[misc]
+    return loader.handle_import(name, globals, locals, fromlist, level)
+
+
+class IdvAutoLoader:
+    """Load the vendored IDV-auto tree without clobbering engine module names."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = Path(root)
+        self._modules: dict[str, types.ModuleType] = {}
+        self._lock = threading.RLock()
+
+    # ---- import hook plumbing ----
+    def install(self) -> None:
+        global _ORIGINAL_IMPORT, _ACTIVE_LOADER
+        with self._lock:
+            if _ORIGINAL_IMPORT is None:
+                _ORIGINAL_IMPORT = builtins.__import__
+            _ACTIVE_LOADER = self
+            if builtins.__import__ is not _idv_import:
+                builtins.__import__ = _idv_import
+
+    def handle_import(self, name: str, globals: Any, locals: Any,
+                      fromlist: tuple[str, ...], level: int):
+        if level:
+            package = str((globals or {}).get("__package__") or "")
+            if not (package == _VENDOR_PREFIX or package.startswith(_VENDOR_PREFIX + ".")):
+                return _ORIGINAL_IMPORT(name, globals, locals, fromlist, level)  # type: ignore[misc]
+            target = _resolve_relative(package, name, level)
+            return self._import_qualified(target, fromlist)
+        package = str((globals or {}).get("__package__") or "")
+        if package == _VENDOR_PREFIX or package.startswith(_VENDOR_PREFIX + "."):
+            if name.split(".")[0] in _VENDOR_TOPS:
+                return self._import_qualified(f"{_VENDOR_PREFIX}.{name}", fromlist)
+        if name.startswith(_VENDOR_PREFIX + "."):
+            return self._import_qualified(name, fromlist)
+        return _ORIGINAL_IMPORT(name, globals, locals, fromlist, level)  # type: ignore[misc]
+
+    def _import_qualified(self, name: str, fromlist: tuple[str, ...]):
+        module = self.load(name)
+        if fromlist:
+            for item in fromlist:
+                if item == "*":
+                    continue
+                submodule = f"{name}.{item}"
+                if self._locate(submodule):
+                    setattr(module, item, self.load(submodule))
+            return module
+        # ``import core.state`` binds the top package, like real Python.
+        if name.count(".") > 1:
+            return self.load(".".join(name.split(".")[:2]))
+        return module
+
+    def _locate(self, name: str) -> tuple[Path, bool] | None:
+        if not name.startswith(_VENDOR_PREFIX):
+            return None
+        parts = name.split(".")[1:]
+        if not parts:
+            return self.root, True
+        directory = self.root.joinpath(*parts)
+        if directory.is_dir():
+            init = directory / "__init__.py"
+            return (directory, True) if init.is_file() else None
+        candidate = self.root.joinpath(*parts).with_suffix(".py")
+        if candidate.is_file():
+            return candidate, False
+        return None
+
+    def load(self, name: str) -> types.ModuleType:
+        with self._lock:
+            cached = sys.modules.get(name)
+            if isinstance(cached, types.ModuleType) and getattr(cached, "__loader__", None) is self:
+                return cached
+            located = self._locate(name)
+            if located is None:
+                raise ModuleNotFoundError(f"no vendored module named {name!r}")
+            path, is_package = located
+            module = types.ModuleType(name)
+            module.__loader__ = self
+            module.__file__ = str(path / "__init__.py" if is_package else path)
+            module.__package__ = name if is_package else name.rpartition(".")[0]
+            spec = importlib.machinery.ModuleSpec(
+                name, self, origin=module.__file__, is_package=is_package)
+            module.__spec__ = spec
+            if is_package:
+                module.__path__ = [str(path)]
+            sys.modules[name] = module
+            self._modules[name] = module
+            try:
+                source = (path / "__init__.py" if is_package else path).read_text(encoding="utf-8-sig")
+                exec(compile(source, module.__file__, "exec"), module.__dict__)
+            except BaseException:
+                sys.modules.pop(name, None)
+                self._modules.pop(name, None)
+                raise
+            return module
+
+
+@dataclass
+class IdvAutoModules:
+    loader: IdvAutoLoader
+    config: types.ModuleType
+    state: types.ModuleType
+    motion: types.ModuleType
+    guard: types.ModuleType
+    interact: types.ModuleType
+    states: types.ModuleType
+
+
+def load_idv_auto(root: Path | None = None) -> IdvAutoModules:
+    """Import the vendored payload once per process under ``idv_auto.*``."""
+    path = Path(root) if root is not None else resource_root() / "idv-auto"
+    if not path.is_dir():
+        raise JournalResourcesMissing(path)
+    global _ACTIVE_LOADER
+    if _ACTIVE_LOADER is None:
+        loader = IdvAutoLoader(path)
+        loader.install()
+    else:
+        if _ACTIVE_LOADER.root != path:
+            raise RuntimeError("only one vendored idv-auto root may be loaded per process")
+        loader = _ACTIVE_LOADER
+    return IdvAutoModules(
+        loader=loader,
+        config=loader.load("idv_auto.config"),
+        state=loader.load("idv_auto.core.state"),
+        motion=loader.load("idv_auto.core.motion"),
+        guard=loader.load("idv_auto.core.guard"),
+        interact=loader.load("idv_auto.core.interact"),
+        states=loader.load("idv_auto.tasks.states"),
+    )
+
+
+class JournalResourcesMissing(FileNotFoundError):
+    """The vendored idv-auto payload is absent from a checkout/frozen bundle."""
+
+
+# --------------------------------------------------------------------------
+# stdout purity
+# --------------------------------------------------------------------------
+class _ThreadSplitStream:
+    """Route non-main-thread writes to stderr; the protocol thread keeps stdout."""
+
+    def __init__(self, primary, secondary: Callable[[], Any]) -> None:
+        self.primary = primary
+        self._secondary = secondary
+
+    def write(self, text: str) -> int:
+        target = self.primary if threading.current_thread() is threading.main_thread() else self._secondary()
+        return target.write(text)
+
+    def flush(self) -> None:
+        for stream in (self.primary, self._secondary()):
+            with contextlib.suppress(Exception):
+                stream.flush()
+
+    def writelines(self, lines) -> None:
+        for line in lines:
+            self.write(line)
+
+    def isatty(self) -> bool:
+        return False
+
+    @property
+    def encoding(self) -> str:
+        return getattr(self.primary, "encoding", "utf-8")
+
+    @property
+    def errors(self) -> str:
+        return getattr(self.primary, "errors", "strict")
+
+    def fileno(self) -> int:
+        return self.primary.fileno()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.primary, name)
+
+
+class ProtocolStdoutGuard:
+    """Context manager used for the whole FSM lifetime."""
+
+    def __init__(self) -> None:
+        self._previous = None
+        self._stream = None
+
+    def __enter__(self) -> "ProtocolStdoutGuard":
+        self._previous = sys.stdout
+        self._stream = _ThreadSplitStream(self._previous, lambda: sys.stderr)
+        sys.stdout = self._stream
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        if sys.stdout is self._stream and self._previous is not None:
+            sys.stdout = self._previous
+
+
+# --------------------------------------------------------------------------
+# runtime
+# --------------------------------------------------------------------------
+_STAGE_TO_PROGRESS = {
+    "Prepare": "prepare",
+    "LobbyWait": "waiting_lobby",
+    "EnterGate": "entering",
+    "EntryNode": "entering",
+    "Explore": "playing",
+    "FollowLine": "playing",
+    "Loot": "playing",
+    "Combat": "playing",
+    "Extract": "evacuating",
+    "MapNav": "evacuating",
+    "Evacuate": "evacuating",
+    "Submit": "submitting",
+    "Settle": "settling",
+}
+
+
+def _progress_stage(fsm_state: str) -> str:
+    return _STAGE_TO_PROGRESS.get(str(fsm_state), "playing")
+
+
+def _wait_for_foreground(
+    ensure_foreground: Callable[[], Any],
+    *,
+    wait_sec: float,
+    poll_sec: float,
+    cancelled: Callable[[], bool],
+    stopped: Callable[[], bool],
+    clock: Callable[[], float],
+    sleep: Callable[[float], Any],
+) -> bool:
+    """Poll ``ensure_foreground`` until it succeeds, the wait expires, or stop.
+
+    The FSM thread is synchronous, so cancellation is checked on a short slice
+    (50 ms) while the actual focus retry stays on the configured 0.5 s cadence.
+    Returns True only when the foreground was recovered.
+    """
+    if wait_sec <= 0:
+        return False
+    poll = max(0.01, float(poll_sec))
+    deadline = clock() + float(wait_sec)
+    next_attempt = clock() + poll
+    while True:
+        if cancelled() or stopped():
+            return False
+        now = clock()
+        if now >= deadline:
+            return False
+        sleep_for = min(0.05, max(0.0, deadline - now), max(0.0, next_attempt - now))
+        sleep(max(0.0, sleep_for))
+        if cancelled() or stopped():
+            return False
+        now = clock()
+        if now >= deadline:
+            return False
+        if now < next_attempt:
+            continue
+        try:
+            ensure_foreground()
+            return True
+        except ForegroundLostError:
+            next_attempt = clock() + poll
+
+
+# Empty states for the five run-progress fields; also the tolerant defaults when
+# the vendored route controller is absent or a read fails.
+_PROGRESS_METRICS: dict[str, Any] = {
+    "bag_value": 0,
+    "purple_confirmed": 0,
+    "purple_max": 2,
+    "muse_done": False,
+    "evac_remain_sec": None,
+}
+
+
+class IdvAutoJournalRuntime:
+    """Owns the vendored Context/StateMachine and its adapters."""
+
+    def __init__(self, ctx: AutomationContext, settings: JournalSettings, *,
+                 clock: Callable[[], float] | None = None,
+                 sleep: Callable[[float], Any] | None = None) -> None:
+        self.engine_ctx = ctx
+        self.settings = settings
+        self._stop = threading.Event()
+        self._clock = clock or time.monotonic
+        self._sleep = sleep or time.sleep
+        self._fsm_started_at: float | None = None
+        self._finish_reason: str | None = None
+        self._error: BaseException | None = None
+        self._lock = threading.Lock()
+        self._snapshot: dict[str, Any] = {
+            "stage": "prepare", "fsm_state": "Prepare", "completed_cycles": 0,
+            "difficulty": settings.difficulty, "loop": settings.loop,
+            "sec_budget": int(settings.sec), "live_snap": settings.live_snap,
+            "blocked_actions": 0, **_PROGRESS_METRICS,
+        }
+        self.modules: IdvAutoModules | None = None
+        self._route_module: types.ModuleType | None = None
+        self._route_load_failed = False
+        self.journal_ctx = None
+        self.state_machine = None
+        self.capture = None
+        self.input = None
+        self.motion = None
+        self.quota = None
+        self._sampler = None
+        self._previous_backend = None
+        self._start_rounds = 0
+        self._recorded_rounds = 0
+        self._round_started_at: str | None = None
+        self._round_started_mono: float | None = None
+        self._round_peaks: dict[str, Any] | None = None
+        self._last_tick = 0.0
+        self._ticks = 0
+        self._snap_at = 0.0
+        self._live_snap_count = 0
+        self._runtime_dir = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "IdentityV-Assistant" / "journal"
+
+    # ---- lifecycle ----
+    def prepare(self) -> None:
+        modules = load_idv_auto(resource_root() / "idv-auto")
+        self.modules = modules
+        config = modules.config
+        self._configure(config)
+        window = self.engine_ctx.window.find_window()
+        if window is None:
+            raise JournalWindowLost("configured game window was not found")
+        previous = self.engine_ctx.input.backend
+        if not isinstance(previous, WindowsSendInput):
+            self.engine_ctx.input.backend = WindowsSendInput(window.hwnd)
+        self._previous_backend = previous
+
+        self.capture = CaptureAdapter(self.engine_ctx.capture, self.engine_ctx.window,
+                                      should_stop=self._should_stop)
+        self.input = InputAdapter(self.engine_ctx.input, self.engine_ctx.window,
+                                  should_stop=self._should_stop,
+                                  guard=dict(config.PC_FOREGROUND_GUARD),
+                                  log=None)
+        self.motion = modules.motion.KeyMotion.from_config(
+            self.input, config.PC_MOTION, touch_cfg=config.PC_TOUCH, log=self._say)
+        self.quota = modules.guard.Quota(
+            daily_max=max(1, int(getattr(config, "DAILY_ROUND_LIMIT", 30))),
+            stage=self.settings.stage,
+            log_path=str(self._runtime_dir / "logs" / "rounds.jsonl"))
+        self._start_rounds = self.quota.rounds_today
+        self._recorded_rounds = self.quota.rounds_today
+
+        log_path = self._runtime_dir / "logs" / f"journal_{time.strftime('%Y%m%d_%H%M%S')}.log"
+        ctx = modules.state.Context(
+            self.capture, self.input,
+            cfg=dict(guide_debounce=getattr(config, "GUIDE_DEBOUNCE", {})),
+            log_path=str(log_path), quota=self.quota, motion=self.motion, strict=False)
+        ctx.entry_start_waypoint = 0
+        ctx.entry_node_kick_needed = True
+        self.journal_ctx = ctx
+
+        try:
+            sampler = modules.interact.BadgeSampler(
+                poll=float(config.INTERACT["chest_poll"]),
+                stale=float(config.INTERACT["chest_stale"]), log=ctx.log)
+            ctx.badge_sampler = sampler
+            sampler.start()
+            self._sampler = sampler
+        except Exception as error:      # templates missing must not kill navigation
+            ctx.log(f"[journal] 徽章采样不可用：{type(error).__name__}: {error}")
+        try:
+            chest_cd, pickup_cd = modules.interact.resolve_interact_cds(config.INTERACT)
+            ctx.interact_policy = modules.interact.InteractPolicy(
+                door_cd=config.INTERACT["door_cd"], chest_cd=chest_cd,
+                chest_stale=config.INTERACT["chest_stale"],
+                pickup_poll=config.INTERACT["pickup_poll"],
+                pickup_enabled=config.INTERACT.get("pickup_enabled", False),
+                pickup_cd=pickup_cd,
+                pickup_give_up=config.INTERACT.get("pickup_give_up", 6),
+                log=ctx.log)
+        except Exception as error:
+            ctx.log(f"[journal] 交互策略不可用：{type(error).__name__}: {error}")
+
+        sm = modules.state.StateMachine(ctx, "Prepare")
+        for cls in modules.states.ALL:
+            sm.register(cls())
+        self.state_machine = sm
+        ctx.log("=== journal 引擎内启动 ===")
+        ctx.log(f"采集: 引擎 CaptureManager（1920x1080 守卫） 输入: {self.input.name}")
+        ctx.log(f"灰度阶段: {self.quota.stage} —— {self.quota.stage_desc()}")
+        ctx.log(f"难度: {self.settings.difficulty} ｜ 预算 {int(self.settings.sec)}s ｜ 循环 {self.settings.loop} 局")
+        ctx.log(f"转向通道预热: {self.motion.warm_up_touch()}")
+        self._publish()
+
+    def _configure(self, config: types.ModuleType) -> None:
+        """Mirror the known-good flags from IDV-auto work/local_normal_route.py."""
+        log_dir = self._runtime_dir / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        config.LOG_DIR = str(log_dir)
+        config.SHOT_DIR = str(self._runtime_dir / "shots")
+        config.TEMPLATE_DIR = str(resource_root() / "idv-auto" / "templates")
+        config.PC_INPUT_BACKGROUND = False
+        config.PC_FOREGROUND_GUARD.update(enabled=True, attempts=4, wait_sec=0.35, restore_window=True)
+        route = dict(getattr(config, "GLOBAL_ROUTE", {}) or {})
+        route.update(
+            enabled=True, room_loop_enabled=True, simple_route_enabled=False,
+            purple_patrol_route_enabled=True, room_loop_anchor_timeout_sec=75.0,
+            room_loop_q_timeout_sec=60.0, room_loop_max_target_retries=2,
+            stuck_replan_sec=4.5, stuck_replan_max=3,
+            live_snap_enabled=bool(self.settings.live_snap),
+            live_snap_dir=str(self._runtime_dir / "live_snaps"),
+            live_snap_interval_sec=10.0, live_snap_max_files=120,
+        )
+        config.GLOBAL_ROUTE.clear()
+        config.GLOBAL_ROUTE.update(route)
+        config.FIGHT["on"] = True
+        config.SNIFF["enabled"] = False
+        config.ENTRY_NODE["enabled"] = True
+        config.LOADOUT["enabled"] = True
+        # Keep every evidence directory inside the runtime folder, never the package.
+        for name in dir(config):
+            value = getattr(config, name, None)
+            if isinstance(value, dict) and isinstance(value.get("evid_dir"), str):
+                text = value["evid_dir"]
+                if not os.path.isabs(text):
+                    value["evid_dir"] = str(self._runtime_dir / text)
+
+    # ---- thread-side ----
+    def tick(self) -> None:
+        if self._stop.is_set():
+            raise JournalAborted("journal task stopped")
+        started = time.monotonic()
+        self.journal_ctx.grab()
+        self.ensure_foreground()
+        self._save_live_snap()
+        if self._fsm_started_at is None:
+            # First FSM state entry; the startup foreground window is measured
+            # from here so a slow first action cannot shorten later retries.
+            self._fsm_started_at = self._clock()
+        self.state_machine.run_once()
+        self._track_round()
+        self._ticks += 1
+        self._publish()
+        remaining = float(getattr(self.modules.config, "LOOP_TICK", 0.04)) - (time.monotonic() - started)
+        if remaining > 0:
+            time.sleep(remaining)
+
+    def ensure_foreground(self) -> None:
+        """Check/restore the game foreground through the hardened adapter."""
+        if self.input is None:
+            return
+        self.input.ensure_foreground(log=self._say)
+
+    @property
+    def fsm_started_at(self) -> float | None:
+        return self._fsm_started_at
+
+    # ---- per-round ledger ----
+    def _track_round(self) -> None:
+        """Capture one history row per round; never raises into the FSM thread.
+
+        The vendored FSM only knows the round outcome/value (``ctx._round_result``);
+        the five live metrics exist only while the round is active, so peaks are
+        sampled every tick and frozen when ``quota.rounds_today`` advances.
+        """
+        try:
+            quota = self.quota
+            if quota is None or self.journal_ctx is None:
+                return
+            if quota.round_active:
+                if self._round_started_at is None:
+                    active = getattr(quota, "_active_round", None) or {}
+                    self._round_started_at = str(active.get("t") or datetime.now().isoformat(timespec="seconds"))
+                    self._round_started_mono = time.monotonic()
+                    self._round_peaks = {"bag_value": 0, "purple_confirmed": 0,
+                                         "purple_max": 2, "muse_done": False}
+                self._sample_peaks()
+                return
+            if self._round_started_at is None:
+                return
+            if quota.rounds_today > self._recorded_rounds:
+                self._sample_peaks()
+                self._write_history_row()
+            self._round_started_at = None
+            self._round_started_mono = None
+            self._round_peaks = None
+        except Exception as error:      # the ledger must never stop a run
+            with contextlib.suppress(Exception):
+                self._say(f"[journal] 跑局记录失败：{type(error).__name__}: {error}")
+
+    def _sample_peaks(self) -> None:
+        peaks = self._round_peaks
+        if peaks is None:
+            return
+        metrics = self._progress_metrics()
+        with contextlib.suppress(Exception):
+            peaks["bag_value"] = max(int(peaks["bag_value"]), int(metrics.get("bag_value") or 0))
+        with contextlib.suppress(Exception):
+            peaks["purple_confirmed"] = max(int(peaks["purple_confirmed"]),
+                                           int(metrics.get("purple_confirmed") or 0))
+        with contextlib.suppress(Exception):
+            peaks["purple_max"] = max(1, int(metrics.get("purple_max") or peaks["purple_max"]))
+        with contextlib.suppress(Exception):
+            peaks["muse_done"] = bool(peaks["muse_done"] or metrics.get("muse_done"))
+
+    def _write_history_row(self) -> None:
+        ctx = self.journal_ctx
+        result = dict(getattr(ctx, "_round_result", None) or {})
+        peaks = dict(self._round_peaks or {})
+        raw = str(result.get("outcome") or "").strip().lower()
+        if raw in ("success", "win", "成功"):
+            outcome = "success"
+        elif raw in ("fail", "failure", "失败"):
+            outcome = "fail"
+        else:
+            outcome = "unknown"
+        value = result.get("value")
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            value = peaks.get("bag_value") or 0
+        duration = None
+        if self._round_started_at:
+            try:
+                started = datetime.fromisoformat(self._round_started_at)
+                duration = max(0, int((datetime.now() - started).total_seconds()))
+            except ValueError:
+                duration = None
+        if duration is None and self._round_started_mono is not None:
+            duration = max(0, int(round(time.monotonic() - self._round_started_mono)))
+        row = {
+            "started_at": self._round_started_at,
+            "ended_at": datetime.now().isoformat(timespec="seconds"),
+            "duration_sec": duration,
+            "outcome": outcome,
+            "value": max(0, int(value)),
+            "bag_peak": max(0, int(peaks.get("bag_value") or 0)),
+            "purple_confirmed": max(0, int(peaks.get("purple_confirmed") or 0)),
+            "purple_max": max(1, int(peaks.get("purple_max") or 2)),
+            "muse_done": bool(peaks.get("muse_done")),
+            "difficulty": str(self.settings.difficulty),
+            "settle_keys": list(result.get("settle_keys") or []),
+        }
+        path = self._runtime_dir / "journal_history.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows: list[dict[str, Any]] = []
+        if path.is_file():
+            with contextlib.suppress(Exception):
+                rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+                        if line.strip()]
+        rows.append(row)
+        rows = rows[-500:]
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text("".join(json.dumps(item, ensure_ascii=False) + "\n" for item in rows),
+                             encoding="utf-8")
+        os.replace(temporary, path)
+        self._recorded_rounds = self.quota.rounds_today if self.quota else self._recorded_rounds
+        self._say(f"[journal] 跑局记录 +1：{row['outcome']} · {row['duration_sec']}s · "
+                  f"价值 {row['value']} · 紫箱 {row['purple_confirmed']}/{row['purple_max']}")
+
+    def _save_live_snap(self) -> None:
+        if not self.settings.live_snap:
+            return
+        now = time.monotonic()
+        if self._snap_at and now - self._snap_at < 10.0:
+            return
+        if self._live_snap_count >= 120:
+            return
+        frame = getattr(self.journal_ctx, "frame", None)
+        if frame is None or getattr(frame, "ndim", 0) < 2:
+            return
+        try:
+            import cv2
+            directory = self._runtime_dir / "live_snaps"
+            directory.mkdir(parents=True, exist_ok=True)
+            ok, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+            if not ok:
+                return
+            path = directory / "latest.jpg"
+            path.write_bytes(buffer.tobytes())
+            self._live_snap_count += 1
+            self._snap_at = now
+        except Exception:
+            pass
+
+    # ---- progress metrics ----
+    def _route_controller(self) -> Any:
+        """The vendored ``core.global_route`` singleton that ``tasks.states`` drives.
+
+        ``Context`` has no navigator/route attribute in ``core/state.py``; every
+        state reaches the :class:`GlobalRouteController` through
+        ``core.global_route.controller()`` (module-level ``_CONTROLLER``).  We
+        only read that existing singleton, so a not-yet-created controller or a
+        failed import yields empty metrics instead of forcing construction.
+        """
+        if self._route_module is None:
+            if self._route_load_failed:
+                return None
+            modules = self.modules
+            if modules is None:
+                return None
+            try:
+                self._route_module = modules.loader.load("idv_auto.core.global_route")
+            except Exception:       # metrics must never break the tick loop
+                self._route_load_failed = True
+                return None
+        return getattr(self._route_module, "_CONTROLLER", None)
+
+    def _progress_metrics(self) -> dict[str, Any]:
+        """Tolerant snapshot of the five run-progress fields (never raises)."""
+        metrics = dict(_PROGRESS_METRICS)
+        try:
+            ctrl = self._route_controller()
+        except Exception:
+            return metrics
+        if ctrl is None:
+            return metrics
+        for key, attr, default in (
+                ("bag_value", "_bag_peak", 0),
+                ("purple_confirmed", "_purple_looted", 0),
+                ("purple_max", "purple_chest_max", 2)):
+            try:
+                metrics[key] = max(0, int(getattr(ctrl, attr, default) or default))
+            except Exception:
+                metrics[key] = default
+        try:
+            metrics["muse_done"] = bool(getattr(ctrl, "_muse_done", False))
+        except Exception:
+            metrics["muse_done"] = False
+        try:
+            deadline = getattr(ctrl, "_raid_deadline_at", None)
+            if deadline is not None:
+                # The countdown anchor is stored against ``controller.clock``
+                # (time.time by default, injectable in tests), not monotonic.
+                clock = getattr(ctrl, "clock", time.time)
+                now = clock() if callable(clock) else clock
+                metrics["evac_remain_sec"] = max(
+                    0.0, round(float(deadline) - float(now), 1))
+        except Exception:
+            metrics["evac_remain_sec"] = None
+        return metrics
+
+    def _publish(self) -> None:
+        ctx = self.journal_ctx
+        state = self.state_machine.current if self.state_machine else "Prepare"
+        # A fresh run must not inherit a previous run's controller leftovers;
+        # Prepare.enter() resets them on the first FSM tick (tasks/states.py L996).
+        metrics = self._progress_metrics() if self._ticks else dict(_PROGRESS_METRICS)
+        with self._lock:
+            self._snapshot.update({
+                "stage": _progress_stage(state),
+                "fsm_state": state,
+                "completed_cycles": max(0, (self.quota.rounds_today if self.quota else 0) - self._start_rounds),
+                "blocked_actions": int(getattr(ctx, "blocked", 0) or 0) if ctx else 0,
+                "intent_count": len(getattr(ctx, "intents", []) or []) if ctx else 0,
+                **metrics,
+            })
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._snapshot)
+
+    def mark_finished(self, reason: str, error: BaseException | None = None) -> None:
+        with self._lock:
+            if self._finish_reason is None:
+                self._finish_reason = reason
+            if error is not None:
+                self._error = error
+
+    @property
+    def finished(self) -> bool:
+        return self._finish_reason is not None
+
+    @property
+    def finish_reason(self) -> str | None:
+        return self._finish_reason
+
+    @property
+    def error(self) -> BaseException | None:
+        return self._error
+
+    def request_stop(self) -> None:
+        self._stop.set()
+
+    def _should_stop(self) -> bool:
+        return self._stop.is_set()
+
+    def release(self) -> None:
+        for label, action in (
+                ("motion", lambda: self.motion.stop() if self.motion else None),
+                ("input", lambda: self.input.release_all() if self.input else None),
+                ("controller", self.engine_ctx.input.release_all)):
+            try:
+                action()
+            except Exception as error:      # cleanup must never mask the stop reason
+                self._say(f"[journal][退出] {label} 释放失败：{type(error).__name__}: {error}")
+
+    def close(self) -> None:
+        self.request_stop()
+        self.release()
+        if self._sampler is not None:
+            with contextlib.suppress(Exception):
+                self._sampler.stop()
+        if self.motion is not None:
+            with contextlib.suppress(Exception):
+                self.motion.close()
+        if self._previous_backend is not None:
+            with contextlib.suppress(Exception):
+                self.engine_ctx.input.backend = self._previous_backend
+        self._say("[journal] 收工")
+
+    def _say(self, message: str) -> None:
+        ctx = self.journal_ctx
+        if ctx is not None:
+            ctx.log(message)
+        else:
+            print(message, file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------
+# task
+# --------------------------------------------------------------------------
+class JournalTask(AutomationTask):
+    """Engine task id ``journal`` -- IDV-auto 加页手记 PVE automation."""
+
+    task_id = "journal"
+
+    def __init__(self, runtime_factory: Callable[[AutomationContext, JournalSettings], Any] | None = None,
+                 *, clock: Callable[[], float] | None = None,
+                 sleep: Callable[[float], Any] | None = None) -> None:
+        self._runtime_factory = runtime_factory or IdvAutoJournalRuntime
+        self._clock = clock or time.monotonic
+        self._sleep = sleep or time.sleep
+        self.runtime = None
+        self.stage = "prepare"
+        self.cycles = 0
+
+    async def run(self, ctx: AutomationContext, control: TaskControl) -> TaskFinishReason:
+        settings = JournalSettings.from_config(ctx.config)
+        await self._log(ctx, "info",
+                        f"journal 启动：难度 {settings.difficulty}，预算 {int(settings.sec)}s，"
+                        f"循环 {settings.loop} 局，live_snap={'on' if settings.live_snap else 'off'}")
+        runtime = self._runtime_factory(ctx, settings)
+        self.runtime = runtime
+        stop = threading.Event()
+        started = self._clock()
+        last_state: str | None = None
+        last_emit = 0.0
+        reason = TaskFinishReason.ENGINE_ERROR
+        thread: threading.Thread | None = None
+
+        with ProtocolStdoutGuard():
+            try:
+                await asyncio.to_thread(runtime.prepare)
+                await self._progress(ctx, runtime, settings, started, control)
+                thread = threading.Thread(target=self._fsm_loop,
+                                          args=(runtime, control, stop, settings, started),
+                                          name="journal-fsm", daemon=True)
+                thread.start()
+                while True:
+                    if control.cancelled.is_set():
+                        if hasattr(runtime, "request_stop"):
+                            runtime.request_stop()
+                        reason = TaskFinishReason.USER_STOPPED
+                        break
+                    finish = getattr(runtime, "finish_reason", None)
+                    if finish:
+                        if finish == "error":
+                            reason = await self._fail(
+                                ctx, ErrorCode.ENGINE_CRASHED,
+                                getattr(runtime, "error", None) or RuntimeError("journal runtime failed"))
+                        elif finish == "foreground_lost":
+                            reason = await self._fail(
+                                ctx, ErrorCode.INPUT_FAILED,
+                                getattr(runtime, "error", None)
+                                or ForegroundLostError("目标游戏窗口不在前台"))
+                        else:
+                            reason = self._reason_for(finish)
+                        break
+                    if thread is not None and not thread.is_alive():
+                        reason = (TaskFinishReason.ENGINE_ERROR
+                                  if getattr(runtime, "error", None) else TaskFinishReason.COMPLETED)
+                        break
+                    snapshot = runtime.snapshot()
+                    state_key = snapshot.get("fsm_state")
+                    if state_key != last_state or time.monotonic() - last_emit >= 2.0:
+                        await self._progress(ctx, runtime, settings, started, control)
+                        last_state = state_key
+                        last_emit = time.monotonic()
+                    await asyncio.sleep(0.05)
+            except JournalResolutionError as error:
+                reason = await self._fail(ctx, ErrorCode.RESOLUTION_UNSUPPORTED, error)
+            except JournalWindowLost as error:
+                reason = TaskFinishReason.WINDOW_LOST
+                await self._log(ctx, "warning", f"窗口丢失：{error}")
+            except ForegroundLostError as error:
+                reason = await self._fail(ctx, ErrorCode.INPUT_FAILED, error)
+            except JournalResourcesMissing as error:
+                reason = await self._fail(ctx, ErrorCode.JOURNAL_RESOURCES_MISSING, error)
+            except asyncio.CancelledError:
+                # stop_task cancels the runner after setting control.cancelled;
+                # finish the cleanup and report USER_STOPPED like a normal stop.
+                reason = TaskFinishReason.USER_STOPPED
+            except BaseException as error:      # noqa: BLE001 - surface, never swallow
+                reason = await self._fail(ctx, ErrorCode.ENGINE_CRASHED, error)
+            finally:
+                stop.set()
+                if hasattr(runtime, "request_stop"):
+                    runtime.request_stop()
+                await self._release(runtime)
+                if thread is not None:
+                    await self._join(thread)
+                await self._release(runtime)      # in-flight tick may have pressed a key
+                self.stage = "finished" if reason is TaskFinishReason.COMPLETED else "stopped"
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(runtime.close)
+                with contextlib.suppress(Exception):
+                    await self._progress(ctx, runtime, settings, started, control, final=True)
+
+        await self._log(ctx, "info", f"journal 结束：{reason.value}")
+        return reason
+
+    # ---- thread loop ----
+    def _fsm_loop(self, runtime: Any, control: TaskControl, stop: threading.Event,
+                  settings: JournalSettings, started: float) -> None:
+        paused = False
+        while not stop.is_set():
+            if control.cancelled.is_set():
+                if hasattr(runtime, "request_stop"):
+                    runtime.request_stop()
+                break
+            if not control.resumed.is_set():
+                if not paused:
+                    paused = True
+                    self._safe_release(runtime)
+                    self._say_safe(runtime, "[journal] 暂停：已先释放所有按键")
+                stop.wait(0.03)
+                continue
+            if paused:
+                paused = False
+                self._say_safe(runtime, "[journal] 恢复：继续 tick")
+            if getattr(runtime, "finished", False):
+                break
+            active = self._clock() - started - control.paused_seconds
+            if active >= settings.sec:
+                runtime.mark_finished("budget")
+                break
+            snapshot = runtime.snapshot()
+            if int(snapshot.get("completed_cycles", 0) or 0) >= settings.loop:
+                runtime.mark_finished("rounds")
+                break
+            try:
+                runtime.tick()
+            except JournalAborted:
+                break
+            except ForegroundLostError as error:
+                if not self._startup_foreground_phase(runtime, settings):
+                    # Outside the startup window (or the wait is disabled): keep
+                    # the exact pre-change path, which marked a generic "error".
+                    runtime.mark_finished("error", error)
+                    break
+                if self._wait_for_startup_foreground(runtime, control, stop, settings):
+                    continue
+                if control.cancelled.is_set():
+                    break
+                runtime.mark_finished(
+                    "foreground_lost",
+                    ForegroundLostError(
+                        f"游戏窗口始终不在前台（等待 {settings.foreground_wait_sec:g}s）"))
+                break
+            except JournalWindowLost as error:
+                runtime.mark_finished("window_lost", error)
+                break
+            except BaseException as error:      # noqa: BLE001
+                runtime.mark_finished("error", error)
+                break
+
+    # ---- helpers ----
+    def _startup_foreground_phase(self, runtime: Any, settings: JournalSettings) -> bool:
+        """True before the first FSM state and for 20 s after it (bounded wait)."""
+        if settings.foreground_wait_sec <= 0:
+            return False
+        started_at = getattr(runtime, "fsm_started_at", None)
+        if started_at is None:
+            return True
+        return self._clock() - float(started_at) <= settings.foreground_wait_sec
+
+    def _wait_for_startup_foreground(self, runtime: Any, control: TaskControl,
+                                     stop: threading.Event,
+                                     settings: JournalSettings) -> bool:
+        ensure = getattr(runtime, "ensure_foreground", None)
+        if not callable(ensure):
+            return False
+        self._say_safe(
+            runtime,
+            f"[journal][WARNING] 游戏窗口不在前台，请切到游戏窗口；"
+            f"最多等待 {settings.foreground_wait_sec:g}s")
+        return _wait_for_foreground(
+            ensure,
+            wait_sec=settings.foreground_wait_sec,
+            poll_sec=settings.foreground_wait_poll_sec,
+            cancelled=control.cancelled.is_set,
+            stopped=stop.is_set,
+            clock=self._clock,
+            sleep=self._sleep,
+        )
+
+    @staticmethod
+    def _reason_for(finish: str) -> TaskFinishReason:
+        return {
+            "rounds": TaskFinishReason.COMPLETED,
+            "budget": TaskFinishReason.COMPLETED,
+            "window_lost": TaskFinishReason.WINDOW_LOST,
+            "capture_failed": TaskFinishReason.ENGINE_ERROR,
+            "error": TaskFinishReason.ENGINE_ERROR,
+        }.get(finish, TaskFinishReason.COMPLETED)
+
+    async def _fail(self, ctx: AutomationContext, code: ErrorCode,
+                    error: BaseException) -> TaskFinishReason:
+        message = f"{type(error).__name__}: {error}"
+        await self._log(ctx, "error", message)
+        with contextlib.suppress(Exception):
+            await ctx.emit("error", code=code.value, message=message,
+                           recoverable=False, details={"source": self.task_id})
+        return TaskFinishReason.ENGINE_ERROR
+
+    async def _log(self, ctx: AutomationContext, level: str, message: str) -> None:
+        with contextlib.suppress(Exception):
+            await ctx.emit("log", level=level, source=self.task_id, message=message,
+                           data={"important": True})
+
+    async def _progress(self, ctx: AutomationContext, runtime: Any, settings: JournalSettings,
+                        started: float, control: TaskControl, final: bool = False) -> None:
+        snapshot = runtime.snapshot()
+        self.stage = str(snapshot.get("stage", self.stage))
+        self.cycles = int(snapshot.get("completed_cycles", self.cycles) or 0)
+        active = max(0.0, self._clock() - started - control.paused_seconds)
+        bag_value = snapshot.get("bag_value")
+        purple_confirmed = snapshot.get("purple_confirmed")
+        purple_max = snapshot.get("purple_max")
+        muse_done = snapshot.get("muse_done")
+        payload = {
+            "task_id": self.task_id,
+            "stage": self.stage,
+            "fsm_state": snapshot.get("fsm_state"),
+            "difficulty": settings.difficulty,
+            "loop": settings.loop,
+            "completed_cycles": self.cycles,
+            "sec_budget": int(settings.sec),
+            "active_seconds": round(active, 1),
+            "live_snap": settings.live_snap,
+            "blocked_actions": snapshot.get("blocked_actions", 0),
+            "bag_value": 0 if bag_value is None else bag_value,
+            "purple_confirmed": 0 if purple_confirmed is None else purple_confirmed,
+            "purple_max": 2 if purple_max is None else purple_max,
+            "muse_done": muse_done if isinstance(muse_done, bool) else False,
+            "evac_remain_sec": snapshot.get("evac_remain_sec"),
+            "final": final,
+        }
+        with contextlib.suppress(Exception):
+            await ctx.emit("task_progress", **payload)
+
+    @staticmethod
+    def _safe_release(runtime: Any) -> None:
+        release = getattr(runtime, "release", None)
+        if release:
+            with contextlib.suppress(Exception):
+                release()
+
+    @staticmethod
+    def _say_safe(runtime: Any, message: str) -> None:
+        try:
+            runtime._say(message)
+        except Exception:
+            print(message, file=sys.stderr, flush=True)
+
+    async def _release(self, runtime: Any) -> None:
+        release = getattr(runtime, "release", None)
+        if release:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(release)
+
+    @staticmethod
+    async def _join(thread: threading.Thread) -> None:
+        if not thread.is_alive():
+            return
+        try:
+            await asyncio.to_thread(thread.join, 10.0)
+        except asyncio.CancelledError:
+            await asyncio.to_thread(thread.join, 5.0)

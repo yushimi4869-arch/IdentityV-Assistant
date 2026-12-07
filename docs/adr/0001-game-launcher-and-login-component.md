@@ -69,3 +69,9 @@ A failed launch-time update check continues with an already installed component 
 ### 0.2.1: tolerate brief post-launch health stalls
 
 After initial readiness, monitor continuous probe failure for at least ten seconds before reporting the proxy unavailable. Show checking during that interval and reset it after a successful probe. This supersedes the three-failed-probes rule: recorded game launches briefly stalled the one-second health endpoint, then recovered a few seconds after the error. Process exit and invalid proxy mode/version still fail immediately; initial startup timeout, ownership and cancellation checks remain unchanged.
+
+### 2026-12-05 amendment: preserve the game frame and restore when idle
+
+Application window layout now defaults to preserving the game's existing frame. Resizing the client area, positioning the window and raising it while a task runs remain, but removing the frame, border and edge styles requires the explicit `game_window.borderless_layout` opt-in (default false). Without that opt-in, `GWL_STYLE` and `GWL_EXSTYLE` are not modified.
+
+Task start is the single activation point for the task flow. Preflight no longer enables layout, so a start rejected by the elevation or resolution gate leaves the game window untouched. When a task finishes and returns the engine to idle, it restores the saved window state and disables further layout application; handing the queue to the next task keeps the layout active. Explicit engine activation and shutdown restoration above remain, but idle after a completed task no longer retains the layout.

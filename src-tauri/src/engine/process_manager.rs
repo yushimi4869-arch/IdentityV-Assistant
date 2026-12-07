@@ -66,6 +66,19 @@ impl PendingDiagnostic {
     }
 }
 
+fn exit_message(last_error_line: Option<&str>, code: Option<i32>) -> String {
+    match last_error_line
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        Some(line) => line.to_string(),
+        None => match code {
+            Some(code) => format!("engine exited unexpectedly (code {code})"),
+            None => "engine exited unexpectedly".into(),
+        },
+    }
+}
+
 struct EngineState {
     process: Option<EngineProcess>,
     process_generation: u64,
@@ -76,6 +89,7 @@ struct EngineState {
     last_heartbeat: Option<chrono::DateTime<Utc>>,
     heartbeat_timeout_seconds: f64,
     last_error: Option<String>,
+    last_error_line: Option<String>,
     pending_tasks: Vec<String>,
     active_task_id: Option<String>,
     diagnostic: Option<PendingDiagnostic>,
@@ -115,6 +129,7 @@ impl Default for EngineSupervisor {
                 last_heartbeat: None,
                 heartbeat_timeout_seconds: 10.0,
                 last_error: None,
+                last_error_line: None,
                 pending_tasks: Vec::new(),
                 active_task_id: None,
                 diagnostic: None,
@@ -294,6 +309,7 @@ impl EngineSupervisor {
             let mut state = self.inner.lock().await;
             state.status = "starting".into();
             state.last_error = None;
+            state.last_error_line = None;
             state.last_heartbeat = None;
             state.process_generation += 1;
             state.process_generation
@@ -475,12 +491,18 @@ impl EngineSupervisor {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let record = crate::logs::stderr_record(&line, "engine.stderr");
-                if record["level"] == "error" {
-                    let mut state = supervisor.inner.lock().await;
-                    if state.process_generation == process_generation {
-                        state.last_error = Some(line.clone());
+                let crash_line = crate::logs::stderr_crash_line(&line);
+                // Keep the raw tail for diagnostics, but only error-level lines
+                // may become the ENGINE_CRASHED reason. An ordinary info line
+                // (e.g. the last "转向通道预热") must never masquerade as a crash.
+                let mut state = supervisor.inner.lock().await;
+                if state.process_generation == process_generation {
+                    state.last_error = Some(line.clone());
+                    if let Some(crash_line) = crash_line {
+                        state.last_error_line = Some(crash_line);
                     }
                 }
+                drop(state);
                 crate::logs::emit(&app, record);
             }
         });
@@ -512,9 +534,8 @@ impl EngineSupervisor {
                                 if !state.pending_tasks.is_empty() {
                                     state.task_status = "paused".into();
                                 }
-                                let message = state.last_error.clone().unwrap_or_else(|| {
-                                    format!("Automation service exited with {status}")
-                                });
+                                let message =
+                                    exit_message(state.last_error_line.as_deref(), status.code());
                                 state.last_error = Some(message.clone());
                                 Some(message)
                             }
@@ -552,6 +573,7 @@ impl EngineSupervisor {
             Some("ready") => {
                 state.status = "idle".into();
                 state.last_error = None;
+                state.last_error_line = None;
                 if let Some(interval) = message
                     .get("heartbeat_interval_seconds")
                     .and_then(Value::as_f64)
@@ -605,6 +627,7 @@ impl EngineSupervisor {
                 state.status = "running".into();
                 state.task_status = "running".into();
                 state.last_error = None;
+                state.last_error_line = None;
             }
             Some("task_finished") => {
                 let reason = message
@@ -662,14 +685,7 @@ impl EngineSupervisor {
         };
         let pending_tasks = task_queue_from_command(&command);
         if let Some(tasks) = &pending_tasks {
-            if tasks.is_empty()
-                || tasks.iter().any(|task| {
-                    !matches!(
-                        task.as_str(),
-                        "login_lobby" | "blackjack" | "hunter_match" | "hunter_rank" | "hide_seek"
-                    )
-                })
-            {
+            if tasks.is_empty() || tasks.iter().any(|task| !is_known_task(task)) {
                 return Err("Unknown or empty task queue".into());
             }
         }
@@ -845,6 +861,7 @@ impl EngineSupervisor {
             state.status = "stopped".into();
             state.last_heartbeat = None;
             state.last_error = None;
+            state.last_error_line = None;
             return Ok(());
         }
         let _ = self.send(json!({"type": "shutdown"})).await;
@@ -889,6 +906,7 @@ impl EngineSupervisor {
         state.task_status = "idle".into();
         state.last_heartbeat = None;
         state.last_error = None;
+        state.last_error_line = None;
         state.pending_tasks.clear();
         state.active_task_id = None;
         Ok(())
@@ -965,6 +983,21 @@ impl EngineSupervisor {
             let _ = process.child.wait().await;
         }
     }
+}
+
+/// Task ids the shell may send; journal joined the engine's task factories but
+/// was missing here, which rejected every journal start before it reached stdin.
+const KNOWN_TASKS: [&str; 6] = [
+    "login_lobby",
+    "blackjack",
+    "hunter_match",
+    "hunter_rank",
+    "hide_seek",
+    "journal",
+];
+
+fn is_known_task(id: &str) -> bool {
+    KNOWN_TASKS.contains(&id)
 }
 
 fn task_queue_from_command(command: &Value) -> Option<Vec<String>> {
@@ -1077,12 +1110,29 @@ fn protocol_error(code: &str, message: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{
-        engine_command, installed_engine_path, task_queue_from_command, EngineProcess,
-        EngineSupervisor, PendingDiagnostic,
+        engine_command, exit_message, installed_engine_path, is_known_task,
+        task_queue_from_command, EngineProcess, EngineSupervisor, PendingDiagnostic,
     };
     use serde_json::json;
     use std::process::Stdio;
     use tokio::{process::Command, sync::oneshot};
+
+    #[test]
+    fn crash_reason_prefers_the_last_error_line_over_an_info_tail() {
+        assert_eq!(
+            exit_message(Some("ForegroundLostError: 目标游戏窗口不在前台"), Some(1)),
+            "ForegroundLostError: 目标游戏窗口不在前台"
+        );
+        assert_eq!(
+            exit_message(None, Some(1)),
+            "engine exited unexpectedly (code 1)"
+        );
+        assert_eq!(
+            exit_message(Some("   "), Some(2)),
+            "engine exited unexpectedly (code 2)"
+        );
+        assert_eq!(exit_message(None, None), "engine exited unexpectedly");
+    }
 
     #[test]
     fn restore_rejects_active_or_queued_tasks_and_holds_lifecycle_until_done() {
@@ -1172,6 +1222,14 @@ mod tests {
             command.as_std().get_args().collect::<Vec<_>>(),
             [script.as_os_str()]
         );
+    }
+
+    #[test]
+    fn journal_is_a_known_task() {
+        assert!(is_known_task("journal"));
+        assert!(is_known_task("login_lobby"));
+        assert!(!is_known_task("home_book"));
+        assert!(!is_known_task(""));
     }
 
     #[test]

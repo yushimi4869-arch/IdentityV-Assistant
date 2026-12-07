@@ -20,6 +20,7 @@
 from functools import cached_property
 
 import cv2
+import numpy as np
 
 from . import hud, vision
 
@@ -91,6 +92,59 @@ class Perception:
     def __init__(self, frame, cfg=None):
         self.frame = frame
         self.cfg = dict(cfg or {})
+        # ★ 2026-12-07 b30（D006 可回退）：**单帧共享全屏 OCR** 的惰性缓存。
+        #   `OCR_SHARE_FULLSCREEN_PER_FRAME=True` 时 settle/submit/ui_mode 共用一次
+        #   `OCR_FULLSCREEN`（IVA CPU-ORT 下每帧省 3~4 次 × 1.7s+）；`fullscreen_ocr_items`
+        #   供准备房间「封缄柜」直接复用。False ⇒ 每个 reader 各跑各的（逐字节旧行为）。
+        self._fs_ocr_done = False
+        self._fs_ocr_raw = None
+
+    # ---------- 单帧共享全屏 OCR（2026-12-07 b30 · D006 可回退） ----------
+    def _fullscreen_ocr_raw(self):
+        """本帧的全屏 OCR **原始结果**（`(box, txt, conf)` 列表），每帧只跑一次。
+
+        返回 `None` 有两种含义（都**不**标记 `_fs_ocr_done`）：
+          ① `config.OCR_SHARE_FULLSCREEN_PER_FRAME=False`（关闭共享）；
+          ② `self.frame` 不是真实图像（离线 mock 的 `object()` 桩）。
+        ⇒ 调用方拿到 `None` 时各自回退到 reader 自己的 OCR（100% 兼容旧行为）。
+        OCR 异常 ⇒ 记「已跑过、结果为空列表」并返回 `[]`（避免同帧重试多次拖垮主循环）。
+        """
+        if self._fs_ocr_done:
+            return self._fs_ocr_raw
+        try:
+            import config as _cfg
+            share = bool(getattr(_cfg, "OCR_SHARE_FULLSCREEN_PER_FRAME", True))
+        except Exception:                      # noqa: BLE001
+            share = True
+        f = self.frame
+        if not share or not (hasattr(f, "shape")
+                             and int(getattr(f, "ndim", 0) or 0) >= 2):
+            return None
+        try:
+            res = hud.get_ocr(hud.OCR_FULLSCREEN)(np.ascontiguousarray(f))[0]
+        except Exception:                      # noqa: BLE001
+            res = None
+        self._fs_ocr_raw = res if res is not None else []
+        self._fs_ocr_done = True
+        return self._fs_ocr_raw
+
+    def fullscreen_ocr_items(self):
+        """把本帧共享的全屏 OCR 结果转成 `{"text","cx","cy"}` 列表。
+
+        ★ 2026-12-07 b30：`GlobalRoute._step_prep_safebox` 找「封缄柜」时直接复用
+          这份结果（不额外抓帧、不再跑第二次 `OCR_FULLSCREEN`）。
+        返回 `None` = 本帧没有可共享的 OCR（关闭共享 / 非真实帧）→ 调用方走旧路径。
+        """
+        raw = self._fullscreen_ocr_raw()
+        if raw is None:
+            return None
+        items = []
+        for r in raw:
+            box, txt = r[0], r[1]
+            items.append({"text": str(txt or ""),
+                          "cx": sum(pt[0] for pt in box) / 4.0,
+                          "cy": sum(pt[1] for pt in box) / 4.0})
+        return items
 
     # ---------- 撤离链路 ----------
     @cached_property
@@ -158,8 +212,19 @@ class Perception:
 
         ⚠️ **贵**：全屏 OCR（CPU 上约 1.7s/次）→ 调用方必须节流。
         返回 found / keys / verdict / value / anchors（命中键的文本框中心）/ texts。
+
+        ★ 2026-12-07 b30：同帧共享全屏 OCR（`_fullscreen_ocr_raw`）—— 同一帧上
+          settle/submit/ui_mode 只跑一次 OCR；`raw=None`（关闭共享/mock 帧）时
+          自动回退到 `SettleReader` 自己的 OCR（100% 兼容旧行为与桩 reader）。
         """
-        return hud.SettleReader().read(self.frame)
+        r = hud.SettleReader()
+        raw = self._fullscreen_ocr_raw()
+        if raw is not None:
+            try:
+                return r.read(self.frame, raw=raw)
+            except TypeError:
+                pass
+        return r.read(self.frame)
 
     @cached_property
     def submit(self):
@@ -167,8 +232,17 @@ class Perception:
 
         ⚠️ **贵**：全屏 OCR（≈1.7s）→ 调用方必须节流。
         返回 found / keys / texts。见 `hud.SubmitReader` 与 D028。
+
+        ★ 2026-12-07 b30：同帧共享全屏 OCR（见 `settle` 的注释）。
         """
-        return hud.SubmitReader().read(self.frame)
+        r = hud.SubmitReader()
+        raw = self._fullscreen_ocr_raw()
+        if raw is not None:
+            try:
+                return r.read(self.frame, raw=raw)
+            except TypeError:
+                pass
+        return r.read(self.frame)
 
     @cached_property
     def submit_btn(self):
@@ -188,8 +262,16 @@ class Perception:
         比 `in_match()` 那种"有没有局内特征"的投票硬得多。
 
         ⚠️ **贵**：全屏 OCR（约 1.7s）→ 调用方必须节流。
+        ★ 2026-12-07 b30：同帧共享全屏 OCR（见 `settle` 的注释）。
         """
-        return hud.UiModeReader().read(self.frame)
+        r = hud.UiModeReader()
+        raw = self._fullscreen_ocr_raw()
+        if raw is not None:
+            try:
+                return r.read(self.frame, raw=raw)
+            except TypeError:
+                pass
+        return r.read(self.frame)
 
     @cached_property
     def prep(self):

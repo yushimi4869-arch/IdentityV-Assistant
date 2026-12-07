@@ -131,15 +131,15 @@
   ],
   "skipped": [
     {
-      "path": "D:\\autogames\\IDV-auto\\pngshots\\map_f9\\map_other_room.png",
+      "path": "D:\\IDV-auto\\pngshots\\map_f9\\map_other_room.png",
       "reason": "map_other_room.png: 视图 'myloc' ≠ 'fullview'，拒绝混入主图"
     },
     {
-      "path": "D:\\autogames\\IDV-auto\\pngshots\\map_f9\\map_room_chests.png",
+      "path": "D:\\IDV-auto\\pngshots\\map_f9\\map_room_chests.png",
       "reason": "map_room_chests.png: 视图 'myloc' ≠ 'fullview'，拒绝混入主图"
     },
     {
-      "path": "D:\\autogames\\IDV-auto\\pngshots\\regions\\红色区域0-开启夜视仪-关掉地图G样本-更远距离全览样本.png",
+      "path": "D:\\IDV-auto\\pngshots\\regions\\红色区域0-开启夜视仪-关掉地图G样本-更远距离全览样本.png",
       "reason": "红色区域0-开启夜视仪-关掉地图G样本-更远距离全览样本.png: 视图 None ≠ 'fullview'，拒绝混入主图"
     }
   ],

@@ -12,6 +12,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import config
@@ -388,6 +390,493 @@ class SettleTildeTests(unittest.TestCase):
             sm.run_once()
         keys = [e for e in c.inp.events if e[0] == "key_tap"]
         self.assertEqual(keys, [], "翻页后计数必须重置（不因旧页的累计而立刻按 ~）")
+
+
+class B25PollSettleSkipMapOpenTests(unittest.TestCase):
+    """★ 2026-12-06 b25（D006 可回退）：`Context.poll_settle` 开图态毫秒级预筛。
+
+    事故（`journal_20261206_155415.log`，IVA 纯 CPU-ORT）：开全览地图时
+    `hud_alive=False` ⇒ 每 3.0s 强跑 1920×1080 全屏结算 OCR（1.70~4.63s/次），
+    与单步 WASD 形成「≥3.8s > 3.0s」正反馈死循环。`MapReader.is_open` 实测 1.79ms，
+    且 7/7 真实结算图全返 False ⇒ 用它先筛、开图直接短路；绝不误跳过任何真结算画面。
+    """
+
+    ROOT = Path(__file__).resolve().parents[1]
+
+    class _TrapPercept:
+        """`settle` 是**会记账的属性**：访问一次 = 真跑了一次全屏 OCR。"""
+
+        def __init__(self, found=True):
+            self.hud_alive = False
+            self._found = found
+            self.settle_reads = 0
+
+        @property
+        def settle(self):
+            self.settle_reads += 1
+            return {"found": self._found}
+
+    def _ctx(self, frame):
+        c = state.Context(None)          # 真 Context（cap=None 也构得出来）
+        c.frame = frame
+        c._settle_t = 0.0                # 绕开 3.0s 节流（时间由测试控制）
+        return c
+
+    @staticmethod
+    def _img(path):
+        from core import capture
+        return capture.imread_true(str(path))
+
+    def _settle_frames(self):
+        frames = (sorted(self.ROOT.glob("pngshots/settle*/*.png"))
+                  + sorted(self.ROOT.glob("pngshots/evac1/s14*.png")))
+        return frames
+
+    def test_real_map_frame_short_circuits_without_settle_ocr(self):
+        """实拍开图帧：poll_settle 返回 False 且**完全不访问 p.settle**。"""
+        from core.hud import MapReader
+        path = self.ROOT / "pngshots" / "map_f9" / "map_room_chests.png"
+        if not path.exists():
+            self.skipTest("实拍开图帧缺失：%s" % path)
+        frame = self._img(path)
+        self.assertTrue(MapReader().is_open(frame), "该实拍帧必须是开图态")
+        c = self._ctx(frame)
+        trap = self._TrapPercept()
+        c.perceive = lambda: trap
+        self.assertFalse(c.poll_settle())
+        self.assertEqual(trap.settle_reads, 0,
+                         "开图态绝不访问 p.settle（1.7~4.6s 全屏 OCR）")
+        self.assertIsInstance(c._map_open_reader, MapReader,
+                              "MapReader 必须惰性构造并缓存")
+        # 节流窗过后第二拍：仍短路，且复用同一个缓存 reader。
+        c._settle_t = 0.0
+        reader = c._map_open_reader
+        self.assertFalse(c.poll_settle())
+        self.assertEqual(trap.settle_reads, 0)
+        self.assertIs(c._map_open_reader, reader)
+
+    def test_mock_map_reader_true_skips_even_on_stub_frame(self):
+        """不依赖样本的接线钉子：`MapReader.is_open=True` ⇒ 不跑 OCR。"""
+        class _StubReader:
+            def is_open(self, _frame):
+                return True
+
+        frame = SimpleNamespace(shape=(1080, 1920, 3), ndim=3)
+        c = self._ctx(frame)
+        trap = self._TrapPercept()
+        c.perceive = lambda: trap
+        with patch("core.hud.MapReader", _StubReader):
+            self.assertFalse(c.poll_settle())
+        self.assertEqual(trap.settle_reads, 0)
+
+    def test_real_settle_frames_are_never_skipped(self):
+        """真实结算图钉子：7 张全部 `is_open=False`（预筛绝不误跳真结算）。"""
+        from core.hud import MapReader
+        frames = self._settle_frames()
+        if len(frames) < 7:
+            self.skipTest("真实结算图不足 7 张（当前 %d）：%s"
+                          % (len(frames), [p.name for p in frames]))
+        reader = MapReader()
+        for p in frames:
+            with self.subTest(frame=p.name):
+                self.assertFalse(reader.is_open(self._img(p)),
+                                 "真结算图被误判为开图：%s" % p)
+        # 其中一张真结算帧走 poll_settle：必须落到 `p.settle`（证明没被预筛短路）。
+        c = self._ctx(self._img(frames[0]))
+        trap = self._TrapPercept(found=False)
+        c.perceive = lambda: trap
+        self.assertFalse(c.poll_settle())
+        self.assertEqual(trap.settle_reads, 1,
+                         "真结算帧必须照旧访问 p.settle（宁可不跳过也不漏结算）")
+
+    def test_d006_off_runs_settle_ocr_even_when_map_open(self):
+        """D006：`poll_skip_map_open=False` ⇒ 即使 is_open=True 也照旧访问 p.settle。"""
+        path = self.ROOT / "pngshots" / "map_f9" / "map_room_chests.png"
+        if not path.exists():
+            self.skipTest("实拍开图帧缺失：%s" % path)
+        c = self._ctx(self._img(path))
+        trap = self._TrapPercept()
+        c.perceive = lambda: trap
+        with patch.dict(config.SETTLE, {"poll_skip_map_open": False,
+                                       # b29：同时关小雷达金盘预筛，隔离本项旧行为。
+                                       "poll_skip_radar_disc": False}):
+            self.assertTrue(c.poll_settle())
+        self.assertEqual(trap.settle_reads, 1)
+
+    def test_non_image_stub_frame_is_safe_and_falls_through(self):
+        """非图像桩帧（`object()`）：安全不崩，并正常走 p.settle 全屏 OCR。"""
+        c = self._ctx(object())
+        trap = self._TrapPercept()
+        c.perceive = lambda: trap
+        self.assertTrue(c.poll_settle())
+        self.assertEqual(trap.settle_reads, 1)
+        self.assertIsNone(c._map_open_reader, "非图像帧不得构造 MapReader")
+
+
+class FixB29PollSettleRadarDiscTests(unittest.TestCase):
+    """★ 2026-12-06 b29（D006 可回退）：`poll_settle` 小雷达金盘毫秒级预筛。
+
+    全览/3D 帧 `hud_alive=False` 时，若小雷达金黄圆盘还在 ⇒ 只是 HUD 被挡（局内），
+    绝不可能是结算页 ⇒ 见盘直接短路，不跑 1.7~4.6s 全屏 OCR。每拍强制清 `_last_disc`，
+    绝不用上一帧陈旧盘心放行/误跳；预筛异常一律回落 OCR（宁可不跳也不漏结算）。
+    """
+
+    ROOT = Path(__file__).resolve().parents[1]
+
+    class _TrapPercept:
+        def __init__(self, found=True):
+            self.hud_alive = False
+            self._found = found
+            self.settle_reads = 0
+
+        @property
+        def settle(self):
+            self.settle_reads += 1
+            return {"found": self._found}
+
+    class _StubReader:
+        """`disc_center` 记录入口时的 `_last_disc`，用于证明每拍确实清了缓存。"""
+
+        def __init__(self, discs):
+            self._last_disc = ("stale-ctor",)
+            self._discs = list(discs)
+            self.calls = 0
+            self.seen_last = []
+
+        def disc_center(self, _frame):
+            self.calls += 1
+            self.seen_last.append(self._last_disc)
+            return self._discs[self.calls - 1]
+
+    class _RaisingReader:
+        def __init__(self):
+            self._last_disc = None
+
+        def disc_center(self, _frame):
+            raise RuntimeError("boom")
+
+    def _ctx(self, frame):
+        c = state.Context(None)
+        c.frame = frame
+        c._settle_t = 0.0
+        return c
+
+    @staticmethod
+    def _stub_frame():
+        return SimpleNamespace(shape=(1080, 1920, 3), ndim=3)
+
+    def test_disc_present_skips_settle_when_enabled(self):
+        """见盘 → 返回 False 且完全不访问 p.settle；惰性构造并缓存 reader。"""
+        c = self._ctx(self._stub_frame())
+        trap = self._TrapPercept(found=True)
+        c.perceive = lambda: trap
+        with patch("core.hud.RadarReader",
+                   lambda: self._StubReader([(129.0, 171.0)])), \
+                patch.dict(config.SETTLE, {"poll_skip_map_open": False,
+                                           "poll_skip_radar_disc": True}):
+            self.assertFalse(c.poll_settle())
+        self.assertEqual(trap.settle_reads, 0,
+                         "见金盘 ⇒ 局内帧，绝不访问 p.settle（1.7~4.6s OCR）")
+        self.assertIsNotNone(c._radar_disc_reader, "RadarReader 必须惰性构造并缓存")
+        self.assertIsNone(c._radar_disc_reader.seen_last[0],
+                          "调用 disc_center 前必须强制清 _last_disc（防陈旧盘心）")
+
+    def test_d006_off_runs_settle_even_with_disc(self):
+        """D006：`poll_skip_radar_disc=False` ⇒ 即使见盘也照旧跑全屏 OCR。"""
+        c = self._ctx(self._stub_frame())
+        trap = self._TrapPercept(found=True)
+        c.perceive = lambda: trap
+        with patch("core.hud.RadarReader",
+                   lambda: self._StubReader([(129.0, 171.0)])), \
+                patch.dict(config.SETTLE, {"poll_skip_map_open": False,
+                                           "poll_skip_radar_disc": False}):
+            self.assertTrue(c.poll_settle())
+        self.assertEqual(trap.settle_reads, 1)
+
+    def test_no_disc_runs_settle(self):
+        """无盘（结算/大厅）⇒ 不短路，照旧访问 p.settle。"""
+        c = self._ctx(self._stub_frame())
+        trap = self._TrapPercept(found=True)
+        c.perceive = lambda: trap
+        with patch("core.hud.RadarReader",
+                   lambda: self._StubReader([None])), \
+                patch.dict(config.SETTLE, {"poll_skip_map_open": False,
+                                           "poll_skip_radar_disc": True}):
+            self.assertTrue(c.poll_settle())
+        self.assertEqual(trap.settle_reads, 1)
+
+    def test_consecutive_disc_then_no_disc_clears_cache(self):
+        """盘→无盘两连拍：第二拍仍先清 `_last_disc`，不得靠缓存误跳结算。"""
+        c = self._ctx(self._stub_frame())
+        trap = self._TrapPercept(found=True)
+        c.perceive = lambda: trap
+        reader = self._StubReader([(129.0, 171.0), None])
+        with patch("core.hud.RadarReader", lambda: reader), \
+                patch.dict(config.SETTLE, {"poll_skip_map_open": False,
+                                           "poll_skip_radar_disc": True}):
+            self.assertFalse(c.poll_settle())          # 第一拍：见盘跳过
+            reader._last_disc = ("stale",)             # 模拟上一帧残留
+            c._settle_t = 0.0
+            self.assertTrue(c.poll_settle())           # 第二拍：无盘 → 照旧 OCR
+        self.assertEqual(reader.calls, 2)
+        self.assertIsNone(reader.seen_last[1],
+                          "第二拍调用前必须再次强制清 _last_disc")
+        self.assertEqual(trap.settle_reads, 1)
+
+    def test_real_latest_jpg_without_disc_runs_settle(self):
+        """实拍 latest.jpg（无金盘）⇒ 绝不短路，照旧访问 p.settle。"""
+        import cv2
+        p = Path(os.path.expanduser("~")) / "AppData" / "Local" / \
+            "IdentityV-Assistant" / "journal" / "live_snaps" / "latest.jpg"
+        if not p.exists():
+            self.skipTest("实拍帧缺失：%s" % p)
+        img = cv2.imread(str(p))
+        self.assertIsNotNone(img)
+        c = self._ctx(img)
+        trap = self._TrapPercept(found=True)
+        c.perceive = lambda: trap
+        with patch.dict(config.SETTLE, {"poll_skip_map_open": False,
+                                       "poll_skip_radar_disc": True}):
+            self.assertTrue(c.poll_settle())
+        self.assertEqual(trap.settle_reads, 1)
+        self.assertIsNotNone(c._radar_disc_reader)
+
+    def test_reader_exception_falls_closed_to_settle_ocr(self):
+        """预筛异常（disc_center 抛错）⇒ 不得吞掉结算判定，必须照旧 OCR。"""
+        c = self._ctx(self._stub_frame())
+        trap = self._TrapPercept(found=True)
+        c.perceive = lambda: trap
+        with patch("core.hud.RadarReader", self._RaisingReader), \
+                patch.dict(config.SETTLE, {"poll_skip_map_open": False,
+                                           "poll_skip_radar_disc": True}):
+            self.assertTrue(c.poll_settle())
+        self.assertEqual(trap.settle_reads, 1)
+
+    def test_non_image_stub_frame_never_builds_radar_reader(self):
+        """非图像桩帧（`object()`）：安全不崩，不构造 RadarReader，正常走 OCR。"""
+        c = self._ctx(object())
+        trap = self._TrapPercept(found=True)
+        c.perceive = lambda: trap
+        with patch.dict(config.SETTLE, {"poll_skip_map_open": False,
+                                       "poll_skip_radar_disc": True}):
+            self.assertTrue(c.poll_settle())
+        self.assertEqual(trap.settle_reads, 1)
+        self.assertIsNone(c._radar_disc_reader, "非图像帧不得构造 RadarReader")
+
+
+class FixB31BagValueSpikeGuardTests(unittest.TestCase):
+    """★ 2026-12-07 b31（D006 可回退）：背包价值单帧 OCR 毛刺闸。
+
+    事故：单帧 OCR 把 17000 误读成 617000，`Explore.update()` 立刻
+    `_peak = 617000` 且写 `ctx.backpack_peak` ⇒ 早局直接污染阈值撤离与开箱确认。
+    新行为：超阈跳变先挂起（不拉峰值），下一拍读数与挂起值相差 ≤ 阈才双拍复核
+    确认；`bag_value_spike_guard_enabled=False` ⇒ 逐字节旧行为（立即 max）。
+    """
+
+    EXP_DEFAULTS = {"bag_value_spike_guard_enabled": True,
+                    "bag_value_max_single_jump": 80000}
+
+    class _TrapPercept:
+        """`backpack_value` 可逐拍改值（模拟单帧 OCR 毛刺的真机帧）。"""
+
+        def __init__(self):
+            self.hud_alive = True
+            self._backpack = 0
+            self.prep_reads = 0
+            self.backpack_reads = 0
+            self.settings_reads = 0
+            self.threats = None
+            self.door = {}
+            self.nav_button = {"found": False}
+            self.submit = {"found": False}
+            self.settle = {"found": False}
+            self.radar_present = False
+            self.guides = ()
+            self.eye = {"found": False}
+
+        def set_bag(self, v):
+            self._backpack = v
+
+        @property
+        def prep(self):
+            self.prep_reads += 1
+            return {"prep": False, "cur": 0, "tot": 15000}
+
+        @property
+        def backpack_value(self):
+            self.backpack_reads += 1
+            return self._backpack
+
+        @property
+        def settings_page(self):
+            self.settings_reads += 1
+            return {"found": False}
+
+    class _FakeGR:
+        """零设备桩：`tick` 只记账并占用本拍（让 update 在 GR 分支安全返回）。"""
+
+        def __init__(self):
+            self.map_open = False
+            self.ticks = 0
+
+        def should_exempt_stall(self):
+            return False
+
+        def tick(self, ctx, now, act, percept=None, ready=None):
+            self.ticks += 1
+            return True, None
+
+    class _Pol:
+        def __init__(self):
+            self.polls = 0
+
+        def poll_pickup(self, *_a, **_k):
+            self.polls += 1
+            return None
+
+    class _StubBackpack:
+        def __init__(self, val):
+            self.val = val
+
+        def read(self, _frame):
+            return self.val
+
+    # ------------------------------------------------ 桩
+    def _explore(self):
+        from tasks import states as _states
+        exp = _states.Explore()
+        exp._prep_hold = False
+        exp._last_prep = 0.0
+        exp._last_check = 0.0
+        exp._last_settings = None
+        exp._last_hp = None
+        exp._peak = None
+        exp._bag_spike_pending = None
+        exp._evac_step = lambda ctx, p: None
+        # 撤离判据另行测试：本类只验峰值/毛刺，屏蔽 Extract 抢跳，
+        # 保证每拍都真正走完背包块再落到 GR 桩返回。
+        exp._try_extract = lambda ctx: None
+        return exp
+
+    def _run_explore(self, exp, trap, ctx, exp_cfg=None):
+        """跑一拍 `Explore.update()`（关图态：背包 OCR 必读）。"""
+        cfg = dict(self.EXP_DEFAULTS)
+        cfg.update(exp_cfg or {})
+        gr, pol = self._FakeGR(), self._Pol()
+        ctx.perceive = lambda: trap
+        # P4 只在「已进楼确认」后接管；置 True 让 GR 桩稳定占用本拍。
+        ctx.entry_node_done = True
+        # 每拍重置节流：让背包读取必定发生（本类只关心背包块逻辑）。
+        exp._last_check = 0.0
+        with patch.dict(config.GLOBAL_ROUTE,
+                             {"enabled": True,
+                              "explore_skip_map_ocr_enabled": False,
+                              "explore_skip_fight_ocr_enabled": False,
+                              "explore_skip_exit_submit_ocr_enabled": False}), \
+                patch.dict(config.EXPLORE, cfg), \
+                patch("core.global_route.controller", return_value=gr), \
+                patch("tasks.states._policy", return_value=pol), \
+                patch("tasks.states._sniff_tick", return_value=False):
+            self.assertIsNone(exp.update(ctx),
+                              "GR 桩占用本拍 ⇒ update 必须返回 None")
+        return ctx
+
+    # ------------------------------------------------ ① 配置默认
+    def test_config_defaults(self):
+        self.assertIs(config.EXPLORE["bag_value_spike_guard_enabled"], True)
+        self.assertEqual(int(config.EXPLORE["bag_value_max_single_jump"]), 80000)
+
+    # ------------------------------------------------ ② Explore 单帧毛刺
+    def test_single_frame_spike_does_not_raise_peak(self):
+        exp, trap, ctx = self._explore(), self._TrapPercept(), FakeContext()
+        trap.set_bag(17000)
+        self._run_explore(exp, trap, ctx)
+        self.assertEqual(exp._peak, 17000)
+        trap.set_bag(617000)                       # 单帧 OCR 毛刺
+        self._run_explore(exp, trap, ctx)
+        self.assertEqual(exp._peak, 17000, "单帧 617000 绝不能拉高峰值")
+        self.assertEqual(exp._bag_spike_pending, 617000, "必须先挂起待复核")
+        self.assertIsNone(getattr(ctx, "backpack_peak", None),
+                          "毛刺不得写 ctx.backpack_peak")
+        trap.set_bag(17000)                        # 下一拍回归真值
+        self._run_explore(exp, trap, ctx)
+        self.assertEqual(exp._peak, 17000)
+        self.assertIsNone(exp._bag_spike_pending, "回落后必须清挂起")
+        self.assertIsNone(getattr(ctx, "backpack_peak", None))
+
+    def test_two_consecutive_readings_confirm_peak(self):
+        exp, trap, ctx = self._explore(), self._TrapPercept(), FakeContext()
+        trap.set_bag(0)
+        self._run_explore(exp, trap, ctx)
+        self.assertEqual(exp._peak, 0)
+        trap.set_bag(95000)
+        self._run_explore(exp, trap, ctx)
+        self.assertEqual(exp._peak, 0, "首拍超阈只挂起，不拉峰值")
+        self.assertEqual(exp._bag_spike_pending, 95000)
+        trap.set_bag(95000)                        # 第二拍一致 ⇒ 复核通过
+        self._run_explore(exp, trap, ctx)
+        self.assertEqual(exp._peak, 95000)
+        self.assertIsNone(exp._bag_spike_pending)
+        self.assertIn("双拍复核通过", "\n".join(ctx.logs))
+
+    def test_normal_jump_updates_immediately(self):
+        exp, trap, ctx = self._explore(), self._TrapPercept(), FakeContext()
+        trap.set_bag(10000)
+        self._run_explore(exp, trap, ctx)
+        trap.set_bag(25000)                        # +15000 ≤ 80000
+        self._run_explore(exp, trap, ctx)
+        self.assertEqual(exp._peak, 25000, "阈内增量必须立即生效")
+        self.assertIsNone(exp._bag_spike_pending)
+
+    def test_d006_off_accepts_spike_immediately(self):
+        exp, trap, ctx = self._explore(), self._TrapPercept(), FakeContext()
+        off = {"bag_value_spike_guard_enabled": False}
+        trap.set_bag(17000)
+        self._run_explore(exp, trap, ctx, exp_cfg=off)
+        trap.set_bag(617000)
+        self._run_explore(exp, trap, ctx, exp_cfg=off)
+        self.assertEqual(exp._peak, 617000,
+                         "D006 关 ⇒ 逐字节旧行为：立即 max")
+        self.assertIsNone(exp._bag_spike_pending)
+
+    # ------------------------------------------------ ③ Loot 单帧毛刺
+    def _loot_increased(self, val, base=17000, peak=17000, exp_cfg=None):
+        from tasks import states as _states
+        loot = _states.Loot()
+        loot._bag_val_enter = base
+        ctx = FakeContext()
+        ctx.frame = np.zeros((4, 4, 3), dtype=np.uint8)
+        ctx.backpack_peak = peak
+        cfg = dict(self.EXP_DEFAULTS)
+        cfg.update(exp_cfg or {})
+        with patch("core.hud.BackpackReader",
+                        lambda: self._StubBackpack(val)), \
+                patch.dict(config.EXPLORE, cfg):
+            pair = loot._bag_value_increased(ctx)
+        return pair, ctx
+
+    def test_loot_rejects_single_frame_spike(self):
+        (inc, base, now), ctx = self._loot_increased(617000)
+        self.assertFalse(inc, "单帧 17000→617000 不得判「已捡进背包」")
+        self.assertEqual(base, 17000)
+        self.assertIsNone(now)
+        self.assertEqual(ctx.backpack_peak, 17000,
+                         "毛刺不得写 ctx.backpack_peak")
+        self.assertIn("忽略毛刺", "\n".join(ctx.logs))
+
+    def test_loot_d006_off_accepts_spike(self):
+        (inc, base, now), ctx = self._loot_increased(
+            617000, exp_cfg={"bag_value_spike_guard_enabled": False})
+        self.assertTrue(inc, "D006 关 ⇒ 旧行为：直接判已捡进背包")
+        self.assertEqual(base, 17000)
+        self.assertEqual(now, 617000)
+        self.assertEqual(ctx.backpack_peak, 617000)
+
+    def test_loot_normal_increase_still_accepts(self):
+        (inc, base, now), ctx = self._loot_increased(25000)
+        self.assertTrue(inc)
+        self.assertEqual(now, 25000)
+        self.assertEqual(ctx.backpack_peak, 25000)
 
 
 if __name__ == "__main__":

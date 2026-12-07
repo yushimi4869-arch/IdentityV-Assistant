@@ -131,6 +131,14 @@ class Context:
         self._percept = None
         self._settle_t = 0.0          # 「本局已结束」全局轮询的时间戳
         self._settle_last = False
+        # ★ 2026-12-06（b25 · D006 可回退）：开图态预筛用的 `MapReader` 惰性单例。
+        #   见 `poll_settle` / `config.SETTLE["poll_skip_map_open"]`：只读模板匹配
+        #   （实测 1.79ms），比 1920×1080 全屏 CPU OCR（1.70~4.63s）便宜三个数量级。
+        self._map_open_reader = None
+        # ★ 2026-12-06（b29 P0-3 · D006 可回退）：小雷达金盘预筛用的 `RadarReader` 惰性单例。
+        #   见 `poll_settle` / `config.SETTLE["poll_skip_radar_disc"]`：单次 HSV+连通域
+        #   （毫秒级），见金盘 = 局内 HUD 只是被挡，绝不可能是结算页。
+        self._radar_disc_reader = None
         # 指引线信号的**去抖**（见 core/vision.py::Debounce 与 config.GUIDE_DEBOUNCE）。
         # ★ 放在 Context 而不是各状态里：**信号是共享的**，Explore 与 FollowLine
         #   必须看到**同一个**去抖后的值，否则又会出现"一边说有、一边说没有"的横跳。
@@ -311,6 +319,8 @@ class Context:
             **先用毫秒级的 `hud_bright` 预筛**，只有"HUD 不亮"时才跑全屏 OCR（1.7s）。
             局内帧 HUD 是亮的 → 连 OCR 都不进。实测 HUD 亮点数：
             结算=0 / 地图=0 / 局内 369~5978。
+            ★ b25：HUD 不亮还可能是**全览地图盖住**（开图时 `hud_alive=False`）——
+            先跑 1.79ms 的 `MapReader.is_open`，开图就短路，不跑全屏结算 OCR。
         """
         import time
         now = time.time()
@@ -323,6 +333,63 @@ class Context:
         p = self.perceive()
         if p.hud_alive:
             return False
+        # ★★★ 2026-12-06（b25 · D006 可回退）：**开图态毫秒级预筛** ★★★
+        #   事故（`journal_20261206_155415.log`，IVA 纯 CPU-ORT）：开全览地图时
+        #   `hud_alive=False`（地图盖住 HUD）⇒ 每 3.0s 强跑全屏 `p.settle` OCR
+        #   （1.70~4.63s/次），与单步 WASD 形成「≥3.8s > 3.0s」正反馈，每步吃 4s。
+        #   `MapReader.is_open` 实测 1.79ms，且全仓 7/7 结算图全返 False、
+        #   本局 46/46 开图帧全返 True ⇒ 开图时直接短路，绝不漏真结算。
+        #   D006：`SETTLE["poll_skip_map_open"]=False` ⇒ 不预筛，逐字节旧行为。
+        try:
+            import config as _cfg
+            skip_map = bool((getattr(_cfg, "SETTLE", {}) or {})
+                            .get("poll_skip_map_open", True))
+        except Exception:                            # noqa: BLE001
+            skip_map = True
+        if skip_map:
+            # 只对真实图像（numpy 桩：有 shape 且 ndim≥2）预筛；离线 mock 的
+            # `object()` 桩没有 shape ⇒ 安全短路，绝不抛异常或误判开图。
+            frame = self.frame
+            if (hasattr(frame, "shape")
+                    and int(getattr(frame, "ndim", 0) or 0) >= 2):
+                try:
+                    reader = self._map_open_reader
+                    if reader is None:
+                        from .hud import MapReader
+                        reader = MapReader()
+                        self._map_open_reader = reader
+                    if reader.is_open(frame):
+                        return False
+                except Exception:                    # noqa: BLE001
+                    # 宁可不跳过也不漏结算：预筛异常一律按「不是开图」继续走 OCR。
+                    pass
+        # ★★★ 2026-12-06（b29 P0-3 · D006 可回退）：**小雷达金盘毫秒级预筛** ★★★
+        #   同一次事故的第二道闸：全览/3D 帧 `hud_alive=False` 时若小雷达金黄圆盘还在，
+        #   说明只是 HUD 被挡（局内），不可能是结算页 ⇒ 见盘直接短路，不跑全屏 OCR。
+        #   ⚠️ 每拍都强制清 `_last_disc`：绝不用上一帧陈旧盘心放行/误跳。
+        #   D006：`SETTLE["poll_skip_radar_disc"]=False` ⇒ 不预筛，逐字节旧行为。
+        try:
+            import config as _cfg2
+            skip_disc = bool((getattr(_cfg2, "SETTLE", {}) or {})
+                             .get("poll_skip_radar_disc", True))
+        except Exception:                            # noqa: BLE001
+            skip_disc = True
+        if skip_disc:
+            frame = self.frame
+            if (hasattr(frame, "shape")
+                    and int(getattr(frame, "ndim", 0) or 0) >= 2):
+                try:
+                    reader = self._radar_disc_reader
+                    if reader is None:
+                        from .hud import RadarReader
+                        reader = RadarReader()
+                        self._radar_disc_reader = reader
+                    reader._last_disc = None         # 本帧必须新鲜盘心（禁用陈旧缓存）
+                    if reader.disc_center(frame) is not None:
+                        return False
+                except Exception:                    # noqa: BLE001
+                    # 预筛异常 → 按「没看到盘」继续走 OCR（宁可不跳也不漏结算）。
+                    pass
         self._settle_last = p.settle["found"]
         return self._settle_last
 

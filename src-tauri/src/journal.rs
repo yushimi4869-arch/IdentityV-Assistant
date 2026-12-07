@@ -633,6 +633,108 @@ pub fn journal_open_directory() -> Result<String, String> {
     #[cfg(windows)]
     Ok(root.display().to_string())
 }
+#[tauri::command]
+pub fn journal_history() -> Result<Vec<serde_json::Value>, String> {
+    let path = history_path()?;
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let text = fs::read_to_string(&path).map_err(|e| format!("读取跑局记录失败：{e}"))?;
+    let mut rows: Vec<serde_json::Value> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    if rows.len() > 200 {
+        rows = rows.split_off(rows.len() - 200);
+    }
+    rows.reverse();
+    Ok(rows)
+}
+
+#[tauri::command]
+pub fn journal_clear_history() -> Result<(), String> {
+    let path = history_path()?;
+    if path.is_file() {
+        fs::remove_file(&path).map_err(|e| format!("清空跑局记录失败：{e}"))?;
+    }
+    let temporary = path.with_file_name(format!(
+        "{}.tmp",
+        path.file_name().and_then(|name| name.to_str()).unwrap_or("journal_history.jsonl")
+    ));
+    if temporary.is_file() {
+        let _ = fs::remove_file(temporary);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn journal_export_history() -> Result<String, String> {
+    let rows = journal_history()?;
+    if rows.is_empty() {
+        return Err("还没有可导出的对局".into());
+    }
+    let folder = journal_root()?.join("exports");
+    fs::create_dir_all(&folder).map_err(io)?;
+    let name = format!(
+        "journal-history-{}.csv",
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
+    );
+    let path = folder.join(name);
+    let mut csv = String::from("\u{feff}开始时间,结束时间,时长(秒),结果,撤离价值,背包峰值,紫箱,缪斯\n");
+    for row in rows.iter().rev() {
+        let outcome = match row.get("outcome").and_then(|value| value.as_str()) {
+            Some("success") => "成功撤离",
+            Some("fail") => "失败",
+            _ => "未知",
+        };
+        let text = |key: &str| {
+            row.get(key)
+                .map(|value| match value {
+                    serde_json::Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default()
+        };
+        let purple = format!(
+            "{}/{}",
+            text("purple_confirmed"),
+            text("purple_max")
+        );
+        let muse = if row.get("muse_done").and_then(|value| value.as_bool()).unwrap_or(false) {
+            "完成"
+        } else {
+            "未完成"
+        };
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{},{}\n",
+            text("started_at"),
+            text("ended_at"),
+            text("duration_sec"),
+            outcome,
+            text("value"),
+            text("bag_peak"),
+            purple,
+            muse
+        ));
+    }
+    fs::write(&path, csv).map_err(io)?;
+    Ok(path.display().to_string())
+}
+
+fn journal_root() -> Result<PathBuf, String> {
+    let root = crate::config::user_path()?
+        .parent()
+        .ok_or("无法定位应用数据目录")?
+        .join("journal");
+    fs::create_dir_all(&root).map_err(io)?;
+    Ok(root)
+}
+
+fn history_path() -> Result<PathBuf, String> {
+    Ok(journal_root()?.join("journal_history.jsonl"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

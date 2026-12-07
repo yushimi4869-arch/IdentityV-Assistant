@@ -8,6 +8,7 @@ window.isTauri = new URLSearchParams(location.search).has("desktop");
 window.__launcherTest = { calls: [], newsFailure: true, selectedGamePath: "D:\\Games\\IdentityV\\dwrg.exe" };
 window.__launcherTest.loadFailure = new URLSearchParams(location.search).has("loadFail");
 window.__launcherTest.emitLog = (payload) => emit("engine-event", { type: "log", level: "info", data: { important: true }, ...payload });
+window.__launcherTest.emitEngine = (payload) => emit("engine-event", payload);
 window.__launcherTest.emitComponentProgress = (payload) => emit("component-update-progress", payload);
 window.__launcherTest.emitRecognitionProgress = (payload) => emit("journal-recognition-progress", payload);
 window.__launcherTest.emitRecognitionPreview = (payload) => emit("journal-recognition-preview", payload);

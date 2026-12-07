@@ -44,7 +44,35 @@ The default backend is WGC, capturing the game client area by window handle. Onl
 
 **Capturing an obscured window does not mean input can run in the background.** Tasks send real Windows SendInput after checking foreground ownership, tracking held keys/buttons for cleanup. There is no default dry-run mode.
 
-Explicit engine startup, including F3, or task startup activates the game layout: 1600×900 at the top right by default. Temporary engine startup for diagnostics does not activate layout. Shutdown releases input and attempts to restore the original window, with up to ten seconds for supervised cleanup. Ordinary game launch preserves existing window style and placement.
+Explicit engine startup, including F3, or task startup activates the game layout: 1600×900 at the top right by default. The layout keeps the game's original frame by default and only adjusts the client size and position. When "Borderless layout" is enabled in Settings, the frame is removed while a task runs; whether the window is raised is controlled by "Keep game window on top". Temporary engine startup for diagnostics does not activate layout. A task returning to idle restores the original window and disables layout immediately; a queued handoff to the next task keeps it active. A rejected preflight does not activate layout. Shutdown releases input and attempts to restore the original window, with up to ten seconds for supervised cleanup. Ordinary game launch preserves existing window style and placement.
+
+### Keep game window on top (always_on_top)
+
+`game_window.always_on_top` defaults to `true`. When on, the layout raises the game with `HWND_TOPMOST` while a task runs; when off it still resizes and positions the client area but never writes `HWND_TOPMOST`, using `HWND_NOTOPMOST` once to revoke an earlier raise. The heartbeat re-check uses the same switch, and task end still restores the saved extended style.
+
+### Engine startup and the single-instance guard
+
+Before the engine object is built, the process takes the named mutex `Local\IdentityV-Assistant-Engine`; if it already exists it prints `ENGINE_ALREADY_RUNNING: another engine instance is alive; close the other IVA window first` to stderr and exits with code 3. The shell reports the non-zero exit and stderr tail as `last_error`, so a second assistant window asks the user to close the other one instead of competing for the game window and global shortcuts.
+
+A single-task start is explicit: an unknown task returns `TASK_UNKNOWN`; a live runner while the engine is running or paused returns `TASK_ALREADY_RUNNING` with the task name in the message; a live runner while the engine already reports idle (a stale runner from an earlier session) is warned about, cancelled and awaited for up to five seconds before preflight and start continue.
+
+### Live log overlay
+
+`overlay.mode` has three choices: `off` (no window), `sidebar` (default, a 380 px sidebar outside the game's right edge), and `corner` (a 520×232 mask inside the game client area's bottom-left corner). The overlay is a lazily created transparent always-on-top WebView (label `overlay`, undecorated, skip-taskbar, never activated) loading the same frontend entry with `?overlay=1`. It shows the latest 14 run-log lines plus journal metrics.
+
+Positioning uses the hwnd and client rect from engine `window_health`/heartbeat events; Rust re-checks the client rect, minimized state and window destruction every 250 ms, hiding while the game is minimized or gone and reappearing on restore. The sidebar is not click-through; the corner mask is. Both clamp to the Work Area of the game's monitor.
+
+Visibility: shown on task start/resume/pause, hidden on task finish or engine stop; the Tasks page button toggles it manually. Because `corner` covers part of the game view, tasks in that mode force WGC window capture first. If WGC is unavailable, one warning is logged and capture falls back to the configured desktop backend, which may include the mask in recognition frames.
+
+State is emitted as `overlay_state` (`{visible, reason, mode}`), where `reason` is `mode_off`, `manual_off`, `manual_on`, `task_active` or `task_inactive`. It is sent whenever visibility or the reason changes, plus once at startup and on mode switches. Settings shows "Sidebar is visible / Hidden: no task is running / Hidden: manually closed / Hidden: mode off", separating "hidden because idle" from "hidden because broken"; manual preview still works while no task is running.
+
+### Global start/stop shortcuts (hotkeys)
+
+`hotkeys.start` / `hotkeys.stop` default to **Ctrl+Alt+J** to start and **Ctrl+Alt+K** to stop, and can be changed under Settings → Global shortcuts. The Rust shell registers them with tauri-plugin-global-shortcut, so they work while the game is foreground or the assistant is not. Saving settings re-registers them without a restart.
+
+The key only expresses start/stop intent: Rust emits a `hotkey` event (`{"action":"start"|"stop"}`), and the frontend turns it into the existing `start_task` / `resume_task` / `stop_task` command using the engine status and the task selected on the Tasks page (default `journal`), keeping task selection in one place. When idle or when the engine service is stopped, start launches the selected task (the existing `start_task` path already starts the service); when paused it resumes; while running it is ignored. Stop only stops a running or paused task. The engine shortcut F3, map recognition P and floor switching F6 are unaffected.
+
+If registration fails (the combination is taken by another program, malformed, start equals stop, or equals F3), the previous shortcuts stay registered, a `HOTKEY_REGISTRATION_FAILED` error event reaches the frontend and Settings shows a notice; other settings are still saved and the user can change the key and save again. Re-registration releases only this module's two combinations instead of calling `unregister_all`, so the engine shortcut is preserved.
 
 ## Journal and map-pack format
 
@@ -93,6 +121,18 @@ A separate read-only process captures through WGC, without starting the automati
 Each recognition reuses normalized query edges and resized images, with a 32 MiB refinement cache released on completion or cancellation. This reuse does not change the scale search or match scores. Localization and geometry thresholds are heuristics. Limited exploration, occlusion, complex HUDs, game scaling and similar structures can cause missed or ambiguous matches. Generated fixtures and template-crop checks do not establish real gameplay accuracy. Check the candidates and recognized region before using the result.
 
 The minimum region size applies both to proposals and to visible geometry after background cropping. Regions with a shorter side below 64 pixels are rejected so padding cannot make a small icon pass validation. Expand or zoom the map, or explore further, when the visible minimap is too small. This check does not exclude every larger HUD false match.
+
+## Journal auto-run task (journal)
+
+The task id is `journal` and shares the normal queue: it runs in task-list order and supports pause, resume and stop. It loads the embedded `idv-auto/` snapshot (upstream IDV-auto, one-way sync; see ADR 0004) inside the engine process. Capture uses the existing WGC channel and input uses foreground-checked Windows SendInput. `idv-auto/` is never edited or written back in place.
+
+Configuration lives in the `config.json` `journal` section, which holds engine run keys only; map-recognition preferences live in `journal_view` and never reach the engine. If an old config still keeps recognition fields under `journal`, the UI migrates them to `journal_view` on first load. The engine reads: `sec` (per-round budget in seconds, default 540, clamped to 0.5–3600), `loop` (rounds, default 1, clamped to 1–10), `difficulty` (default `S0`; accepts 新手/novice/normal aliases), `stage` (rollout stage: `observe`/`dry_run`/`short`/`limited`/`normal`, default `limited`) and `live_snap` (default `false`). Invalid numbers fall back to the default and are clamped; an unknown stage falls back to `limited`.
+
+`task_progress` payload fields: `task_id`, `stage` (prepare/waiting_lobby/entering/playing/evacuating/submitting/settling), `fsm_state`, `difficulty`, `loop`, `completed_cycles`, `sec_budget`, `active_seconds`, `live_snap`, `blocked_actions` and `final`. Later versions will add `bag_value`, `purple_confirmed`, `purple_max`, `muse_done` and `evac_remain_sec`; until then the task page keeps those metrics empty (`—`, `0/2`) instead of inferring progress.
+
+Elevation: when the game runs elevated and the assistant does not, Windows UIPI silently drops SendInput. Preflight returns `ELEVATION_REQUIRED` and blocks the start; close the assistant, run it as administrator and retry. Journal also requires a 1920×1080 client area; a mismatch returns `RESOLUTION_UNSUPPORTED`, and a missing snapshot returns `JOURNAL_RESOURCES_MISSING`.
+
+Stop semantics: `stop_task` sets cancellation and clears the remaining queue; the task exits before its next tick, releases every held key immediately and returns `user_stopped`. Pause releases all keys at the next tick boundary and waits; resume continues, and the active budget excludes paused time. Window loss returns `window_lost`; foreground or input-check failures end with `INPUT_FAILED`. While the task runs, engine stdout carries only the NDJSON protocol; embedded `print` calls from non-main threads go to stderr.
 
 ## Local data, logs and diagnostics
 

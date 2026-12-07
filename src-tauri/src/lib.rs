@@ -3,6 +3,7 @@ mod config;
 mod desktop;
 mod diagnostic_files;
 mod engine;
+mod hotkeys;
 mod journal;
 mod journal_dialog;
 mod journal_recognition;
@@ -10,11 +11,14 @@ mod journal_shortcut;
 mod launcher;
 mod launcher_news;
 mod logs;
+mod overlay;
 mod power;
+mod refocus;
 mod support;
 mod support_bundle;
 mod update_source;
 mod updates;
+mod window_focus;
 mod window_size;
 
 use engine::EngineSupervisor;
@@ -32,8 +36,11 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
+                .with_handler(|app, shortcut, event| {
                     if event.state() != ShortcutState::Pressed {
+                        return;
+                    }
+                    if hotkeys::dispatch(app, shortcut) {
                         return;
                     }
                     let app = app.clone();
@@ -58,12 +65,15 @@ pub fn run() {
                 .build(),
         )
         .manage(EngineSupervisor::default())
+        .manage(hotkeys::HotkeyState::default())
         .manage(journal_recognition::RecognitionState::default())
         .manage(launcher::Launcher::default())
         .manage(power::PowerManager::default())
         .manage(updates::UpdateManager::default())
         .manage(desktop::DesktopSettings::default())
         .manage(window_size::WindowSizeState::default())
+        .manage(overlay::OverlayState::default())
+        .manage(refocus::RefocusState::default())
         .manage(support::SupportState::default())
         .manage(support_bundle::BundleState::default())
         .invoke_handler(tauri::generate_handler![
@@ -111,6 +121,9 @@ pub fn run() {
             journal::journal_import_pack,
             journal::journal_read_image,
             journal::journal_open_directory,
+            journal::journal_history,
+            journal::journal_clear_history,
+            journal::journal_export_history,
             journal_recognition::journal_recognize,
             journal_recognition::journal_cancel_recognition,
             journal_recognition::journal_save_feedback,
@@ -121,6 +134,10 @@ pub fn run() {
             commands::diagnostics::test_template,
             commands::diagnostics::input_test,
             commands::diagnostics::read_debug_frame,
+            overlay::overlay_status,
+            overlay::overlay_set_mode,
+            overlay::overlay_toggle,
+            hotkeys::hotkeys_reload,
         ])
         .setup(|app| {
             logs::prune().map_err(std::io::Error::other)?;
@@ -137,6 +154,15 @@ pub fn run() {
             if let Err(error) = journal_shortcut::start(app.handle().clone(), &settings) {
                 logs::emit(app.handle(), json!({"version":1,"type":"error","timestamp":chrono::Utc::now().to_rfc3339(),"code":"RECOGNITION_SHORTCUT_FAILED","message":error,"recoverable":true,"details":{}}));
             }
+            if let Err(error) = overlay::initialize(app.handle(), &settings) {
+                logs::emit(app.handle(), json!({"version":1,"type":"error","timestamp":chrono::Utc::now().to_rfc3339(),"code":"OVERLAY_INIT_FAILED","message":error,"recoverable":true,"details":{}}));
+            }
+            if let Err(error) = refocus::initialize(app.handle(), &settings) {
+                logs::emit(app.handle(), json!({"version":1,"type":"error","timestamp":chrono::Utc::now().to_rfc3339(),"code":"REFOCUS_INIT_FAILED","message":error,"recoverable":true,"details":{}}));
+            }
+            // Registration failures are reported by the module with the
+            // shortcuts that remain active; startup continues without them.
+            let _ = hotkeys::initialize(app.handle(), &settings);
             let system = settings["app"]["prevent_system_sleep"]
                 .as_bool()
                 .unwrap_or(false);

@@ -346,6 +346,114 @@ def plan_keys(ex, ey, vec_w=None, vec_d=None, dead_px=25.0, key_map=None):
     return list(best_keys or [])
 
 
+def key_quant_residual_deg(ex, ey, vec_w):
+    """目标方向相对 **8 向键位**的量化残差（0~22.5°，纯函数，便于回归）。
+
+    8 个组合的方向 = 相机基 (vec_w, right_of(vec_w)) 的 0°/±45°/±90°/±135°/180°。
+    目标正好落在这 8 条线上 ⇒ 残差 0；落在两条线正中间 ⇒ 残差 22.5°（最坏）。
+
+    ── 为什么需要它（`journal_20261205_230916.log` 23:11:36~39）─────────────
+      相机残留 −19°（`W=(+35,-12)`）时，向东的目标只能用 `w`（偏 −19°）或
+      `d+w`（偏 −64°）近似 ⇒ 每拍都有 ~19° 的系统性侧向误差；2 秒 `a+w` 把 y
+      从 653 冲到 512、越过目标 568 整整 56px，随后被判「目标在身后 128°」。
+      残差大 ⇒ **单拍必须缩短**（误差 ∝ 步长），否则"直走"必然变成锯齿+过冲。
+
+    返回 `None` = 输入不可用（调用方按旧行为）。
+    """
+    if vec_w is None:
+        return None
+    try:
+        wx, wy = float(vec_w[0]), float(vec_w[1])
+        tx, ty = float(ex), float(ey)
+    except (TypeError, IndexError, ValueError):
+        return None
+    wn = math.hypot(wx, wy)
+    tn = math.hypot(tx, ty)
+    if wn <= 0 or tn <= 0 or not (math.isfinite(wn) and math.isfinite(tn)):
+        return None
+    cross = (wx * ty - wy * tx) / (wn * tn)     # >0 = 目标在相机右侧（同 turn 符号）
+    dot = (wx * tx + wy * ty) / (wn * tn)
+    bearing = math.degrees(math.atan2(cross, dot))   # -180~180，右正左负
+    return abs(bearing - 45.0 * round(bearing / 45.0))
+
+
+def backward_turn_plan(ex, ey, keys, vec_w, vec_d=None, *, enabled=True,
+                       deg_threshold=120.0, max_deg=180.0,
+                       turns_used=0, max_per_node=2, turn_available=True):
+    """**目标在身后**：这一拍该不该改成"先转镜头"（纯函数，便于回归）。
+
+    触发条件（三条同时成立；任何一条不成立都返回原组合，D006 回退旧行为）：
+      ① 本拍 `plan_keys` 给出的组合含 `s`（= 要倒着走/倒退）；
+      ② 「目标方向 vs 当前 `vec_w`」夹角 **>** `deg_threshold`（默认 120°）；
+      ③ 本节点已转 `turns_used` < `max_per_node`，且转向原语可用
+         （`ctx.motion.turn_deg` 存在 + `turn_ready=True`）。
+
+    返回 dict：
+      · `turn`     是否该转；
+      · `deg`      要转的角度（带符号；`+` = 右转/顺时针，与 `KeyMotion.turn` 同）；
+      · `keys`     本拍要发的键（该转时恒为 `[]` —— **绝不发 s**）；
+      · `angle`    目标方向与 `vec_w` 的夹角（0~180，日志用）；
+      · `reason`   判定理由（日志用）。
+
+    ── 为什么是"先转镜头"而不是"选个斜的 s 组合" ───────────────────────────
+      事故（`journal_20261205_174437.log` 17:47:16~17:47:28）：相机朝东
+      （`W=(+37,-0)`），目标在正后方 ⇒ `plan_keys` 只能选 `s`（或其斜组合）。
+      游戏里 `s` = **倒退走**：速度慢、视野背对前进方向，随后在 (850,510)
+      连做 2 次绕障才过。正解是**先把镜头转到目标方向**，再用 `w` 正常走。
+
+    ── 角度符号怎么定（地图 y 向下，右 = 前旋转 +90°，见 `right_of`）──
+      `cross = wx * ty - wy * tx`：> 0 表示目标在相机**右侧**（+vec_d 一侧）
+      ⇒ 右转（`turn_deg` 正方向）；< 0 左转。恰好正后方（cross≈0）按右转处理
+      （180° 两边等价，取符号恒定便于复现）。
+      ⚠️ 只依赖 `vec_w`：`vec_d` 由 `resolve_vectors` 保证与 `vec_w` 正交（或
+         `right_of(vec_w)`），再用实测 `vec_d` 求符号只会把标定误差引进来。
+    """
+    out = dict(turn=False, deg=0.0, keys=list(keys or []), angle=0.0, reason="")
+    if not enabled:
+        out["reason"] = "backward_turn_enabled=False → 按旧组合"
+        return out
+    if "s" not in (keys or ()):
+        out["reason"] = "组合不含 s，无需转身"
+        return out
+    if vec_w is None or vec_d is None:
+        out["reason"] = "未标定轴向（vec_w/vec_d 缺失）→ 按旧组合"
+        return out
+    try:
+        wx, wy = float(vec_w[0]), float(vec_w[1])
+        tx, ty = float(ex), float(ey)
+    except (TypeError, IndexError, ValueError):
+        out["reason"] = "向量/误差不可用 → 按旧组合"
+        return out
+    wn = math.hypot(wx, wy)
+    tn = math.hypot(tx, ty)
+    if wn <= 0 or tn <= 0 or not (math.isfinite(wn) and math.isfinite(tn)):
+        out["reason"] = "零向量 → 按旧组合"
+        return out
+    ux, uy = wx / wn, wy / wn
+    angle = math.degrees(math.acos(max(-1.0, min(1.0, ux * tx / tn + uy * ty / tn))))
+    out["angle"] = angle
+    if angle <= float(deg_threshold) + 1e-9:
+        out["reason"] = "目标夹角 %.0f° ≤ %.0f° → 按旧组合" % (angle, float(deg_threshold))
+        return out
+    if int(turns_used) >= int(max_per_node):
+        out["reason"] = "本节点已转 %d/%d 次 → 回退按旧组合" % (
+            int(turns_used), int(max_per_node))
+        return out
+    if not turn_available:
+        out["reason"] = "转向原语不可用（turn_deg 缺失 / turn_ready=False）→ 回退按旧组合"
+        return out
+    cross = ux * ty - uy * tx
+    sign = 1.0 if cross >= 0 else -1.0
+    deg = sign * min(angle, float(max_deg))
+    if abs(deg) < 1e-9:
+        out["reason"] = "转身角为 0 → 按旧组合"
+        return out
+    out.update(turn=True, deg=deg, keys=[],
+               reason="目标在身后 %.0f°（>%.0f°）且 plan 选了 s ⇒ 先转镜头 %+.0f°"
+                      % (angle, float(deg_threshold), deg))
+    return out
+
+
 def plan_escape(vec_w, vec_d, toward):
     """**卡住时**该往哪一侧试（纯函数）：把目标方向投影到本局的 (前, 右) 基上。
 
@@ -1084,6 +1192,16 @@ class GlobalNavigator:
         self._angle_drift_streak = 0
         self.stuck_obstacle_guard_enabled = bool(
             c.get("stuck_obstacle_guard_enabled", True))
+        # ★ 2026-12-06 b22（12:49 局真机 · D006 可回退）：绕路暴涨守卫。
+        #   家具圆落在已被关门扇封死的窄门洞上时 A* **不失败**、却绕整圈（真机 70
+        #   路点暴涨）；旧 narrow_guard 只处理 A* 失败 ⇒ 增设绝对增量 + 相对倍率判据。
+        #   False = 逐字节旧 narrow_guard 行为（只处理 A* 失败）。
+        self.stuck_obstacle_detour_guard_enabled = bool(
+            c.get("stuck_obstacle_detour_guard_enabled", True))
+        self.stuck_obstacle_detour_min_delta_px = float(
+            c.get("stuck_obstacle_detour_min_delta_px", 180.0) or 0.0)
+        self.stuck_obstacle_detour_max_ratio = float(
+            c.get("stuck_obstacle_detour_max_ratio", 1.8) or 0.0)
         # ★ 2026-12-01 lead（115857 死路退避防循环 · D006）：弹出圆升级持久死路封带开关。
         self.stuck_deadend_persist_enabled = bool(
             c.get("stuck_deadend_persist_enabled", True))
@@ -1239,6 +1357,76 @@ class GlobalNavigator:
                 if self.log:
                     self.log("[节点导航] 窄道障碍保护：清空全部临时障碍圆 ok=%s 持久死路圆=%d"
                              % (bool(plan.get("ok")), len(self.persistent_blocked)))
+        # ★ 2026-12-06 b22（12:49 局真机 · D006 可回退）：绕路暴涨守卫（A* **成功**但
+        #   绕整圈：家具圆封死已被关门扇堵住的窄门洞）。按「绝对增量 ≥ min_delta 且
+        #   相对倍率 ≥ max_ratio」判暴涨，逐级减半 → 弹出 → 清空临时圆回退基线路径。
+        #   **绝不**写入 persistent_blocked：这是待 3D 顺手开门的闭门/咽喉，永久封带
+        #   会把 3D 逃生后的重规划也一并堵死。False / min_delta<=0 / ratio<=1.0 = 旧行为。
+        if (plan.get("ok") and preserve_dynamic_blocked
+                and self.stuck_obstacle_guard_enabled
+                and self.stuck_obstacle_detour_guard_enabled
+                and self.dynamic_blocked
+                and self.stuck_obstacle_detour_min_delta_px > 0
+                and self.stuck_obstacle_detour_max_ratio > 1.0):
+            plan_len = float(plan.get("length_px") or 0.0)
+            # 兼容不返回 length_px 的旧单测桩：<= min_delta 直接跳过，零额外 _plan 调用。
+            if plan_len > self.stuck_obstacle_detour_min_delta_px:
+                base_plan = self._plan(
+                    start_xy, goal,
+                    list(self.base_blocked) + list(self.persistent_blocked))
+                base_len = float(base_plan.get("length_px") or 0.0)
+                if base_plan.get("ok") and base_len > 0.0:
+                    def _detour_exploded(cand):
+                        try:
+                            cand_len = float(cand.get("length_px") or 0.0)
+                        except (TypeError, ValueError):
+                            return False
+                        return bool(
+                            cand.get("ok") and cand_len > 0.0
+                            and (cand_len - base_len)
+                            >= self.stuck_obstacle_detour_min_delta_px
+                            and (cand_len / base_len)
+                            >= self.stuck_obstacle_detour_max_ratio)
+
+                    if _detour_exploded(plan):
+                        guarded = False
+                        ox, oy, r = self.dynamic_blocked[-1]
+                        # ① 减半最新圆：窄家具圆常只是「太胖」，缩一半即可恢复过门。
+                        if float(r) > 6.5:
+                            self.dynamic_blocked[-1] = (
+                                ox, oy, max(6.0, float(r) * 0.5))
+                            plan = self._plan(start_xy, goal, self._all_blocked())
+                            if plan.get("ok") and not _detour_exploded(plan):
+                                guarded = True
+                                if self.log:
+                                    self.log("[节点导航] 窄道绕路保护：最新圆半径 %.1f→%.1f"
+                                             " ok=%s"
+                                             % (float(r), self.dynamic_blocked[-1][2],
+                                                bool(plan.get("ok"))))
+                        # ② 弹出最新圆（恢复原路，**不**升级 persistent_blocked）。
+                        if not guarded and self.dynamic_blocked:
+                            popped = self.dynamic_blocked.pop()
+                            plan = self._plan(start_xy, goal, self._all_blocked())
+                            if plan.get("ok") and not _detour_exploded(plan):
+                                guarded = True
+                                self.last_narrow_guard_cleared = True
+                                if self.log:
+                                    self.log("[节点导航] 窄道绕路保护：弹出最新障碍圆 "
+                                             "(%.1f,%.1f) r=%.1f，剩余 %d 个 ok=%s"
+                                             % (float(popped[0]), float(popped[1]),
+                                                float(popped[2]),
+                                                len(self.dynamic_blocked),
+                                                bool(plan.get("ok"))))
+                        # ③ 清空全部临时圆，回退「只含静态 + 持久圆」的基线路径。
+                        if not guarded and self.dynamic_blocked:
+                            self.dynamic_blocked = []
+                            plan = base_plan
+                            self.last_narrow_guard_cleared = True
+                            if self.log:
+                                self.log("[节点导航] 窄道绕路保护：清空全部临时障碍圆 "
+                                         "ok=%s 持久死路圆=%d"
+                                         % (bool(plan.get("ok")),
+                                            len(self.persistent_blocked)))
         self.plan_result = plan
         if not plan.get("ok"):
             self.status = "failed"

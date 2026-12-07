@@ -330,6 +330,9 @@ class NavBrain:
         self.err_streak = 0
         self.turn_sign = 1.0     # 转向符号（自适应：连续变远就翻转）
         self.last_sample_t = 0.0
+        # ★ 2026-12-06（b24）：最近一次**真的**在地图上读到玩家标记的时刻（0 = 还没读到）。
+        #   与 `last_sample_t` 不同：后者是"开过一次图"，前者是"人真的在探索区里"。
+        self.last_player_seen_at = 0.0
         self._last_view_retry = False   # 上一拍是否真的点过「我的位置」（用于日志措辞）
         self.player_miss = 0            # 连续几次开图读不到 player（≥2 → 判定还在出生房间）
         self.breakout_round = 0         # 穿门已走了几轮
@@ -457,6 +460,17 @@ class NavBrain:
                 return True, ""                   # ★ 没关上 → 这一拍什么都不做
             self.last_sample_t = now
             here = d.get("player")
+            # ★ 2026-12-06（b24，D006 可回退）：把「地图上真的读到玩家标记」的时刻
+            #   同时写到实例与 ctx（**零额外开图**）。Explore 靠它判断"人已在室外
+            #   探索区"，从而有界重启 `EntryNode` 进楼（`explore_outdoor_reentry_enabled`）。
+            #   ⚠️ 必须按 `ctx` 隔离：`NavBrain` 是模块级单例，跨状态/跨局/跨测试复用，
+            #      只记 `self.last_player_seen_at` 会把上一局的信号污染到下一局。
+            if here is not None:
+                self.last_player_seen_at = now
+                try:
+                    ctx._nav_player_seen_at = now
+                except Exception:                 # noqa: BLE001
+                    pass
             tgt = self._pick_target(d, here)
             if here is None or tgt is None:
                 # ★ 分清是"哪一条读不出" —— 两者的处置完全不同（MEMORY 教训 #10）：

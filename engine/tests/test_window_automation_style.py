@@ -19,17 +19,28 @@ def test_window_manager_delegates_current_options_and_restoration():
     manager.config = WindowConfig()
     manager.current_hwnd = lambda: 42
     manager._style_controller = SimpleNamespace(
-        apply=lambda *args: calls.append(args) or True,
+        apply=lambda hwnd, resolution, position, borderless=True, always_on_top=True: calls.append(
+            (hwnd, resolution, position, borderless, always_on_top)) or True,
         restore=lambda: calls.append('restore') or True,
     )
     assert manager.apply_automation_style()
     manager.config = WindowConfig(resolution='1280x720', position='bottom_left')
     assert manager.apply_automation_style()
     assert manager.restore_automation_style()
-    assert calls == [(42, '1600x900', 'top_right'), (42, '1280x720', 'bottom_left'), 'restore']
+    manager.config = WindowConfig(borderless_layout=True, always_on_top=False)
+    assert manager.apply_automation_style()
+    assert calls == [
+        (42, '1600x900', 'top_right', False, True),
+        (42, '1280x720', 'bottom_left', False, True),
+        'restore',
+        (42, '1600x900', 'top_right', True, False),
+    ]
+    manager.config = WindowConfig(always_on_top=False)
+    assert manager.apply_automation_style(always_on_top=True)
+    assert calls[-1] == (42, '1600x900', 'top_right', False, True)
     manager.current_hwnd = lambda: None
     assert not manager.apply_automation_style()
-    assert len(calls) == 3
+    assert len(calls) == 5
 
 
 @pytest.mark.parametrize("start_mode", ["diagnostic", "engine", "task"])
@@ -68,7 +79,7 @@ def test_window_layout_requires_explicit_engine_or_task_start(start_mode: str) -
         def find_window(self) -> WindowInfo:
             return WindowInfo(42, "Game", "Class", 1, Rect(0, 0, 1920, 1080), 1.0)
 
-        def apply_automation_style(self) -> bool:
+        def apply_automation_style(self, **_kwargs) -> bool:
             self.applied += 1
             return True
 

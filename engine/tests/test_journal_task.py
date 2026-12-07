@@ -1,0 +1,477 @@
+import asyncio
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import numpy as np
+import pytest
+
+import app.engine as engine_module
+from app.engine import AutomationEngine
+from app.journal_adapters import JournalResolutionError, JournalWindowLost
+from capture.base import Frame
+from config.loader import parse_config
+from core.enums import ErrorCode, TaskFinishReason
+from core.models import Rect
+from tasks.base import TaskControl
+from tasks.journal_task import (
+    IdvAutoJournalRuntime,
+    IdvAutoLoader,
+    JournalSettings,
+    JournalTask,
+    load_idv_auto,
+)
+from window.base import WindowInfo
+
+
+# ------------------------------------------------------------------ fixtures
+
+class FakeContext:
+    def __init__(self, journal: dict | None = None) -> None:
+        self.config = parse_config({"journal": journal} if journal else {})
+        self.events: list[tuple[str, dict]] = []
+        self.input = SimpleNamespace(release_all=lambda: None)
+
+    async def emit(self, event_type: str, **payload) -> None:
+        self.events.append((event_type, payload))
+
+    def of(self, event_type: str) -> list[dict]:
+        return [payload for kind, payload in self.events if kind == event_type]
+
+
+class FakeRuntime:
+    def __init__(self, ctx, settings, *, tick_delay=0.01, finishes_after=None,
+                 cycles_per_tick=0, noisy=False, raise_after=None,
+                 prepare_error=None, metrics=None) -> None:
+        self.ctx = ctx
+        self.settings = settings
+        self.tick_delay = tick_delay
+        self.finishes_after = finishes_after
+        self.cycles_per_tick = cycles_per_tick
+        self.noisy = noisy
+        self.raise_after = raise_after
+        self.prepare_error = prepare_error
+        self.metrics = dict(metrics) if metrics is not None else None
+        self.ticks = 0
+        self.completed_cycles = 0
+        self.release_count = 0
+        self.release_times: list[float] = []
+        self.fsm_state = "Prepare"
+        self.stage = "prepare"
+        self.finished = False
+        self.finish_reason = None
+        self.error = None
+
+    def prepare(self) -> None:
+        if self.prepare_error:
+            raise self.prepare_error
+
+    def tick(self) -> None:
+        if self.raise_after is not None and self.ticks >= self.raise_after:
+            raise RuntimeError("fake fsm exploded")
+        self.ticks += 1
+        if self.noisy:
+            print("fsm-noise")
+        if self.ticks >= 2:
+            self.fsm_state, self.stage = "Explore", "playing"
+        if self.cycles_per_tick and self.ticks >= 2:
+            self.completed_cycles = (self.ticks - 1) // self.cycles_per_tick
+        if self.finishes_after is not None and self.ticks >= self.finishes_after:
+            self.mark_finished("rounds")
+        time.sleep(self.tick_delay)
+
+    def snapshot(self) -> dict:
+        data = {
+            "stage": self.stage, "fsm_state": self.fsm_state,
+            "completed_cycles": self.completed_cycles, "blocked_actions": 0,
+            "difficulty": self.settings.difficulty, "sec_budget": int(self.settings.sec),
+            "live_snap": self.settings.live_snap, "loop": self.settings.loop,
+        }
+        if self.metrics is not None:
+            data.update(self.metrics)
+        return data
+
+    def mark_finished(self, reason: str, error=None) -> None:
+        if not self.finished:
+            self.finished = True
+            self.finish_reason = reason
+        if error is not None:
+            self.error = error
+
+    def request_stop(self) -> None:
+        pass
+
+    def release(self) -> None:
+        self.release_count += 1
+        self.release_times.append(time.monotonic())
+
+    def close(self) -> None:
+        self.release()
+
+    def _say(self, message: str) -> None:
+        print(message)
+
+
+def make_task(runtime: FakeRuntime) -> JournalTask:
+    return JournalTask(runtime_factory=lambda ctx, settings: runtime)
+
+
+async def _wait_until(predicate, timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition not reached")
+        await asyncio.sleep(0.01)
+
+
+# -------------------------------------------------------------- settings
+
+def test_journal_settings_defaults_and_tolerant_parsing() -> None:
+    assert JournalSettings.from_config(parse_config({})) == JournalSettings()
+    settings = JournalSettings.from_config(parse_config({"journal": {
+        "sec": 120, "loop": 3, "difficulty": "新手", "live_snap": True}}))
+    assert (settings.sec, settings.loop, settings.difficulty, settings.live_snap) == (120.0, 3, "S0", True)
+    clamped = JournalSettings.from_config(parse_config({"journal": {
+        "sec": "oops", "loop": 99, "stage": "unknown", "difficulty": "nightmare"}}))
+    assert (clamped.sec, clamped.loop, clamped.stage, clamped.difficulty) == (540.0, 10, "limited", "S1")
+
+
+def test_journal_task_is_registered_with_the_engine() -> None:
+    factories = AutomationEngine._task_factories()
+    assert factories["journal"] is JournalTask
+
+
+# ---------------------------------------------------------------- runtime
+
+def test_stdout_is_protocol_only_while_fsm_thread_prints(capsys) -> None:
+    async def exercise():
+        ctx = FakeContext()
+        runtime = FakeRuntime(ctx, JournalSettings(), finishes_after=6, noisy=True)
+        task = make_task(runtime)
+        return await asyncio.wait_for(task.run(ctx, TaskControl()), 3)
+
+    assert asyncio.run(exercise()) is TaskFinishReason.COMPLETED
+    captured = capsys.readouterr()
+    assert "fsm-noise" not in captured.out
+    assert "fsm-noise" in captured.err
+
+
+def test_pause_releases_keys_at_tick_boundary_and_resume_continues() -> None:
+    async def exercise():
+        ctx = FakeContext()
+        control = TaskControl()
+        runtime = FakeRuntime(ctx, JournalSettings(), tick_delay=0.02, finishes_after=10)
+        task = make_task(runtime)
+        run = asyncio.create_task(task.run(ctx, control))
+        await _wait_until(lambda: runtime.ticks >= 2)
+        control.pause()
+        await asyncio.sleep(0.15)
+        assert runtime.release_count >= 1
+        paused_ticks = runtime.ticks
+        await asyncio.sleep(0.15)
+        assert runtime.ticks - paused_ticks <= 1      # no steady ticking while paused
+        control.resume()
+        return await asyncio.wait_for(run, 3)
+
+    assert asyncio.run(exercise()) is TaskFinishReason.COMPLETED
+
+
+def test_cancel_returns_user_stopped_and_releases_keys() -> None:
+    async def exercise():
+        ctx = FakeContext()
+        control = TaskControl()
+        runtime = FakeRuntime(ctx, JournalSettings())
+        task = make_task(runtime)
+        run = asyncio.create_task(task.run(ctx, control))
+        await _wait_until(lambda: runtime.ticks >= 2)
+        control.cancel()
+        return await asyncio.wait_for(run, 3), runtime
+
+    result, runtime = asyncio.run(exercise())
+    assert result is TaskFinishReason.USER_STOPPED
+    assert runtime.release_count >= 1
+    assert not runtime.finished or runtime.finish_reason != "rounds"
+
+
+def test_sec_budget_ends_the_session_as_completed() -> None:
+    async def exercise():
+        ctx = FakeContext({"sec": 0.5})
+        runtime = FakeRuntime(ctx, JournalSettings.from_config(ctx.config), tick_delay=0.02)
+        task = make_task(runtime)
+        started = time.monotonic()
+        result = await asyncio.wait_for(task.run(ctx, TaskControl()), 2)
+        return result, time.monotonic() - started
+
+    result, elapsed = asyncio.run(exercise())
+    assert result is TaskFinishReason.COMPLETED
+    assert elapsed < 1.5
+
+
+def test_loop_limit_stops_after_requested_rounds() -> None:
+    async def exercise():
+        ctx = FakeContext({"loop": 2})
+        runtime = FakeRuntime(ctx, JournalSettings.from_config(ctx.config),
+                              tick_delay=0.01, cycles_per_tick=1)
+        task = make_task(runtime)
+        return await asyncio.wait_for(task.run(ctx, TaskControl()), 3), runtime
+
+    result, runtime = asyncio.run(exercise())
+    assert result is TaskFinishReason.COMPLETED
+    assert runtime.completed_cycles >= 2
+
+
+def test_progress_events_carry_stage_and_journal_metrics() -> None:
+    async def exercise():
+        ctx = FakeContext({"sec": 300, "loop": 1, "live_snap": False})
+        runtime = FakeRuntime(ctx, JournalSettings.from_config(ctx.config), finishes_after=5)
+        task = make_task(runtime)
+        await asyncio.wait_for(task.run(ctx, TaskControl()), 3)
+        return ctx
+
+    ctx = asyncio.run(exercise())
+    progress = ctx.of("task_progress")
+    assert any(p["stage"] == "playing" and p["fsm_state"] == "Explore" for p in progress)
+    assert all(p["difficulty"] == "S0" and p["sec_budget"] == 300 for p in progress)
+    assert progress[-1]["final"] is True
+
+
+def test_progress_events_pass_through_five_run_metrics() -> None:
+    metrics = {
+        "bag_value": 25000, "purple_confirmed": 2, "purple_max": 2,
+        "muse_done": True, "evac_remain_sec": 132.5,
+    }
+
+    async def exercise():
+        ctx = FakeContext({"sec": 300})
+        runtime = FakeRuntime(ctx, JournalSettings.from_config(ctx.config),
+                              finishes_after=5, metrics=metrics)
+        task = make_task(runtime)
+        await asyncio.wait_for(task.run(ctx, TaskControl()), 3)
+        return ctx
+
+    ctx = asyncio.run(exercise())
+    progress = ctx.of("task_progress")
+    assert progress
+    for payload in progress:
+        assert payload["bag_value"] == 25000
+        assert payload["purple_confirmed"] == 2
+        assert payload["purple_max"] == 2
+        assert payload["muse_done"] is True
+        assert payload["evac_remain_sec"] == 132.5
+
+
+def test_progress_events_tolerate_missing_run_metrics_without_raising() -> None:
+    async def exercise():
+        ctx = FakeContext({"sec": 300})
+        runtime = FakeRuntime(ctx, JournalSettings.from_config(ctx.config),
+                              finishes_after=3)
+        task = make_task(runtime)
+        return await asyncio.wait_for(task.run(ctx, TaskControl()), 3), ctx
+
+    result, ctx = asyncio.run(exercise())
+    assert result is TaskFinishReason.COMPLETED
+    progress = ctx.of("task_progress")
+    assert progress
+    for payload in progress:
+        assert payload["bag_value"] == 0
+        assert payload["purple_confirmed"] == 0
+        assert payload["purple_max"] == 2
+        assert payload["muse_done"] is False
+        assert payload["evac_remain_sec"] is None
+
+
+def test_runtime_metrics_read_vendored_controller_fields(monkeypatch) -> None:
+    modules = load_idv_auto()
+    runtime = IdvAutoJournalRuntime(SimpleNamespace(), JournalSettings())
+    runtime.modules = SimpleNamespace(loader=modules.loader)
+    route = modules.loader.load("idv_auto.core.global_route")
+    controller = SimpleNamespace(
+        _bag_peak=25000, _purple_looted=2, purple_chest_max=2, _muse_done=True,
+        _raid_deadline_at=1132.5, clock=lambda: 1000.0)
+    monkeypatch.setattr(route, "_CONTROLLER", controller)
+    assert runtime._progress_metrics() == {
+        "bag_value": 25000, "purple_confirmed": 2, "purple_max": 2,
+        "muse_done": True, "evac_remain_sec": 132.5,
+    }
+
+    class ExplodingController:
+        def __getattr__(self, name):
+            raise RuntimeError("metric attribute exploded")
+
+    monkeypatch.setattr(route, "_CONTROLLER", ExplodingController())
+    assert runtime._progress_metrics() == {
+        "bag_value": 0, "purple_confirmed": 0, "purple_max": 2,
+        "muse_done": False, "evac_remain_sec": None,
+    }
+
+
+def test_runtime_error_becomes_engine_error_with_error_event() -> None:
+    async def exercise():
+        ctx = FakeContext()
+        runtime = FakeRuntime(ctx, JournalSettings(), raise_after=1)
+        task = make_task(runtime)
+        return await asyncio.wait_for(task.run(ctx, TaskControl()), 3), ctx
+
+    result, ctx = asyncio.run(exercise())
+    assert result is TaskFinishReason.ENGINE_ERROR
+    errors = ctx.of("error")
+    assert errors and errors[0]["code"] == ErrorCode.ENGINE_CRASHED.value
+    assert errors[0]["recoverable"] is False
+
+
+@pytest.mark.parametrize("error,expected", [
+    (JournalResolutionError("1600x900"), ErrorCode.RESOLUTION_UNSUPPORTED),
+    (JournalWindowLost("gone"), None),
+])
+def test_prepare_failures_are_reported(error, expected) -> None:
+    async def exercise():
+        ctx = FakeContext()
+        runtime = FakeRuntime(ctx, JournalSettings(), prepare_error=error)
+        task = make_task(runtime)
+        return await asyncio.wait_for(task.run(ctx, TaskControl()), 3), ctx
+
+    result, ctx = asyncio.run(exercise())
+    if expected is None:
+        assert result is TaskFinishReason.WINDOW_LOST
+    else:
+        assert result is TaskFinishReason.ENGINE_ERROR
+        assert ctx.of("error")[0]["code"] == expected.value
+
+
+# ------------------------------------------------------ preflight / loader
+
+class StaticWindow:
+    def __init__(self, window: WindowInfo | None) -> None:
+        self.window = window
+
+    def find_window(self) -> WindowInfo | None:
+        return self.window
+
+
+class StaticCapture:
+    backend_name = "fake"
+    last_error = None
+    calls = 0
+
+    def capture(self, region: Rect, hwnd: int) -> Frame:
+        self.calls += 1
+        return Frame.from_image(np.zeros((1080, 1920, 3), np.uint8), "fake")
+
+
+def preflight_window(resolution: str = "1920x1080") -> WindowInfo:
+    width, height = (int(x) for x in resolution.split("x"))
+    return WindowInfo(hwnd=123, title="第五人格", class_name="UnityHWND", process_id=456,
+                      client_rect=Rect(0, 0, width, height), dpi_scale=1.0,
+                      process_name="dwrg.exe", is_foreground=True)
+
+
+def make_preflight_engine(resolution: str = "1920x1080", *, client: str | None = None) -> tuple[AutomationEngine, list[tuple[str, dict]]]:
+    engine = AutomationEngine(parse_config({"game_window": {"resolution": resolution}}))
+    events: list[tuple[str, dict]] = []
+    async def emit(event_type: str, **payload) -> None:
+        events.append((event_type, payload))
+    engine.emit = emit
+    engine._ensure_window_style = AsyncMock(return_value=None)
+    engine.context.window = StaticWindow(preflight_window(client or resolution))
+    engine.context.capture = StaticCapture()
+    return engine, events
+
+
+def test_preflight_blocks_elevated_game_for_non_admin_engine(monkeypatch) -> None:
+    monkeypatch.setattr(engine_module, "_is_engine_admin", lambda: False)
+    monkeypatch.setattr(engine_module, "_process_elevated", lambda pid: True)
+
+    async def exercise():
+        engine, events = make_preflight_engine()
+        ok = await engine._preflight(task_name="journal")
+        return ok, events
+
+    ok, events = asyncio.run(exercise())
+    assert ok is False
+    error = next(payload for kind, payload in events if kind == "error")
+    assert error["code"] == ErrorCode.ELEVATION_REQUIRED.value
+    assert error["recoverable"] is False
+    assert error["details"]["engine_admin"] is False
+    assert "管理员" in error["message"]
+    preflight = next(payload for kind, payload in events if kind == "task_preflight")
+    assert preflight["code"] == "elevation_required"
+
+
+def test_preflight_blocks_non_1080_journal_grid(monkeypatch) -> None:
+    monkeypatch.setattr(engine_module, "_is_engine_admin", lambda: True)
+    monkeypatch.setattr(engine_module, "_process_elevated", lambda pid: True)
+
+    async def exercise():
+        engine, events = make_preflight_engine("1600x900")
+        ok = await engine._preflight(task_name="journal")
+        return ok, events
+
+    ok, events = asyncio.run(exercise())
+    assert ok is False
+    error = next(payload for kind, payload in events if kind == "error")
+    assert error["code"] == ErrorCode.RESOLUTION_UNSUPPORTED.value
+    assert error["details"] == {"configured": "1600x900", "actual": "1600x900"}
+
+
+def test_preflight_passes_journal_when_admin_and_1920(monkeypatch) -> None:
+    monkeypatch.setattr(engine_module, "_is_engine_admin", lambda: True)
+    monkeypatch.setattr(engine_module, "_process_elevated", lambda pid: True)
+
+    async def exercise():
+        engine, events = make_preflight_engine()
+        ok = await engine._preflight(task_name="journal")
+        return ok, events, engine
+
+    ok, events, engine = asyncio.run(exercise())
+    assert ok is True
+    assert engine.context.capture.calls == 1
+    assert next(payload for kind, payload in events if kind == "task_preflight")["code"] == "ready"
+
+
+def test_loader_isolates_vendored_modules_from_engine_packages() -> None:
+    modules = load_idv_auto()
+    assert modules.config.__name__ == "idv_auto.config"
+    assert modules.states.__name__ == "idv_auto.tasks.states"
+    assert modules.config.PC_CLIENT_SIZE == (1920, 1080)
+    assert len(modules.states.ALL) >= 10
+    import config as engine_config_package
+    assert engine_config_package.__name__ == "config"
+    assert hasattr(engine_config_package, "loader")
+    assert IdvAutoLoader is not None
+
+# ---------------------------------------------------------------- round ledger
+
+def test_completed_round_is_appended_to_history(tmp_path):
+    import json
+    from datetime import datetime, timedelta
+
+    runtime = object.__new__(IdvAutoJournalRuntime)
+    runtime._runtime_dir = tmp_path
+    runtime._recorded_rounds = 0
+    runtime._round_started_at = (datetime.now() - timedelta(seconds=480)).isoformat(timespec="seconds")
+    runtime._round_started_mono = time.monotonic() - 480
+    runtime._round_peaks = {"bag_value": 26000, "purple_confirmed": 2,
+                            "purple_max": 2, "muse_done": True}
+    runtime.quota = SimpleNamespace(round_active=False, rounds_today=1)
+    runtime.journal_ctx = SimpleNamespace(_round_result={
+        "outcome": "success", "value": 26500, "settle_keys": ["quota.round"],
+    })
+    runtime.settings = JournalSettings()
+    runtime._say = lambda message: None
+    runtime._progress_metrics = lambda: {
+        "bag_value": 24000, "purple_confirmed": 2, "purple_max": 2, "muse_done": True,
+    }
+
+    runtime._track_round()
+
+    rows = [json.loads(line) for line in
+            (tmp_path / "journal_history.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["outcome"] == "success"
+    assert row["value"] == 26500
+    assert row["duration_sec"] >= 470
+    assert row["purple_confirmed"] == 2
+    assert row["muse_done"] is True
+    assert runtime._recorded_rounds == 1
+    assert runtime._round_started_at is None

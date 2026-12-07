@@ -27,7 +27,7 @@ class WindowStyleController:
         self._api = api
         self._constants = constants
         self._snapshot: _WindowSnapshot | None = None
-        self._applied: tuple[int, str, str] | None = None
+        self._applied: tuple[int, str, str, bool, bool] | None = None
 
     def _load_modules(self) -> None:
         if self._gui is None:
@@ -43,8 +43,15 @@ class WindowStyleController:
 
             self._constants = win32con
 
-    def apply(self, hwnd: int, resolution: str, position: str) -> bool:
-        """Apply a borderless, topmost layout with the requested client size."""
+    def apply(self, hwnd: int, resolution: str, position: str, borderless: bool = True,
+              always_on_top: bool = True) -> bool:
+        """Apply the requested client size, optionally raising and framing the window.
+
+        ``borderless=True`` removes the frame and edge styles. ``False`` keeps
+        the original frame untouched and only resizes and positions the client
+        area while the task runs. ``always_on_top=False`` skips HWND_TOPMOST and
+        uses HWND_NOTOPMOST once so an earlier raise is revoked.
+        """
         try:
             width, height = (int(value) for value in resolution.split("x"))
             if width <= 0 or height <= 0 or position not in {
@@ -58,7 +65,10 @@ class WindowStyleController:
             if self._snapshot is not None and self._snapshot.hwnd != hwnd:
                 if not self.restore():
                     return False
-            key = (hwnd, resolution, position)
+            if self._applied is not None and self._applied[3] != borderless:
+                if not self.restore():
+                    return False
+            key = (hwnd, resolution, position, borderless, always_on_top)
             if self._applied == key and not gui.IsIconic(hwnd):
                 return True
             if self._snapshot is None:
@@ -73,20 +83,21 @@ class WindowStyleController:
             if gui.IsIconic(hwnd) or gui.GetWindowLong(hwnd, c.GWL_STYLE) & c.WS_MAXIMIZE:
                 gui.ShowWindow(hwnd, c.SW_RESTORE)
 
-            style = snapshot.style & ~(
-                c.WS_CAPTION | c.WS_THICKFRAME | c.WS_BORDER | c.WS_MAXIMIZEBOX
-                | c.WS_MINIMIZE | c.WS_MAXIMIZE
-            )
-            exstyle = snapshot.exstyle & ~(
-                c.WS_EX_CLIENTEDGE | c.WS_EX_WINDOWEDGE | c.WS_EX_DLGMODALFRAME | c.WS_EX_STATICEDGE
-            )
-            gui.SetWindowLong(hwnd, c.GWL_STYLE, style)
-            gui.SetWindowLong(hwnd, c.GWL_EXSTYLE, exstyle)
-            # Commit the frame change before measuring its actual client area.
-            gui.SetWindowPos(
-                hwnd, 0, 0, 0, 0, 0,
-                c.SWP_FRAMECHANGED | c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOZORDER | c.SWP_NOACTIVATE,
-            )
+            if borderless:
+                style = snapshot.style & ~(
+                    c.WS_CAPTION | c.WS_THICKFRAME | c.WS_BORDER | c.WS_MAXIMIZEBOX
+                    | c.WS_MINIMIZE | c.WS_MAXIMIZE
+                )
+                exstyle = snapshot.exstyle & ~(
+                    c.WS_EX_CLIENTEDGE | c.WS_EX_WINDOWEDGE | c.WS_EX_DLGMODALFRAME | c.WS_EX_STATICEDGE
+                )
+                gui.SetWindowLong(hwnd, c.GWL_STYLE, style)
+                gui.SetWindowLong(hwnd, c.GWL_EXSTYLE, exstyle)
+                # Commit the frame change before measuring its actual client area.
+                gui.SetWindowPos(
+                    hwnd, 0, 0, 0, 0, 0,
+                    c.SWP_FRAMECHANGED | c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOZORDER | c.SWP_NOACTIVATE,
+                )
             left, top, right, bottom = gui.GetWindowRect(hwnd)
             client_left, client_top, client_right, client_bottom = gui.GetClientRect(hwnd)
             outer_width = width + (right - left) - (client_right - client_left)
@@ -105,7 +116,8 @@ class WindowStyleController:
                 left = max(work_left, min(left, max_left))
                 top = max(work_top, min(top, max_top))
             gui.SetWindowPos(
-                hwnd, c.HWND_TOPMOST, left, top, outer_width, outer_height,
+                hwnd, c.HWND_TOPMOST if always_on_top else c.HWND_NOTOPMOST,
+                left, top, outer_width, outer_height,
                 c.SWP_NOACTIVATE | c.SWP_SHOWWINDOW,
             )
             client_left, client_top, client_right, client_bottom = gui.GetClientRect(hwnd)

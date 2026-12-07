@@ -219,6 +219,70 @@ def test_foreground_denial_does_not_fail_successful_layout():
     assert native.GetClientRect(7) == (0, 0, 1600, 900)
 
 
+def test_borderless_disabled_preserves_frame_styles_but_resizes_and_raises_client_area():
+    native = FakeWin32()
+    original_style, original_exstyle = native.style, native.exstyle
+    original_rect = native.rect
+    layout = controller(native)
+
+    assert layout.apply(7, "1600x900", "center", False)
+    assert (native.style, native.exstyle & ~C.WS_EX_TOPMOST) == (original_style, original_exstyle)
+    assert native.GetClientRect(7) == (0, 0, 1600, 900)
+    assert native.exstyle & C.WS_EX_TOPMOST
+    assert native.rect == (-1766, 92, -154, 1028)
+    assert not any(kind == "style" for kind, *_ in native.mutations)
+
+    assert layout.restore()
+    assert native.rect == original_rect
+    assert (native.style, native.exstyle) == (original_style, original_exstyle)
+
+
+def test_explicit_borderless_true_removes_the_same_frame_masks_as_before():
+    native = FakeWin32()
+    assert controller(native).apply(7, "1600x900", "center", True)
+    assert not native.style & (
+        C.WS_CAPTION | C.WS_THICKFRAME | C.WS_BORDER | C.WS_MAXIMIZEBOX
+        | C.WS_MINIMIZE | C.WS_MAXIMIZE
+    )
+    assert not native.exstyle & (
+        C.WS_EX_CLIENTEDGE | C.WS_EX_WINDOWEDGE | C.WS_EX_DLGMODALFRAME | C.WS_EX_STATICEDGE
+    )
+    assert native.GetClientRect(7) == (0, 0, 1600, 900)
+    assert native.exstyle & C.WS_EX_TOPMOST
+
+
+def test_switching_to_preserve_mode_restores_the_original_frame_first():
+    native = FakeWin32()
+    original_style, original_exstyle = native.style, native.exstyle
+    layout = controller(native)
+
+    assert layout.apply(7, "1600x900", "center", True)
+    assert native.style != original_style
+    assert layout.apply(7, "1600x900", "center", False)
+    assert native.style == original_style
+    assert native.exstyle & ~C.WS_EX_TOPMOST == original_exstyle
+    assert native.GetClientRect(7) == (0, 0, 1600, 900)
+    assert layout.restore()
+    assert (native.style, native.exstyle) == (original_style, original_exstyle)
+
+
+def test_always_on_top_true_raises_the_game_window():
+    native = FakeWin32()
+    assert controller(native).apply(7, "1600x900", "center", True, True)
+    assert native.exstyle & C.WS_EX_TOPMOST
+    position = [mutation for mutation in native.mutations if mutation[0] == "position"][-1]
+    assert position[1] == C.HWND_TOPMOST
+
+
+def test_always_on_top_false_clears_an_earlier_topmost_state():
+    native = FakeWin32(topmost=True)
+    assert controller(native).apply(7, "1600x900", "center", False, False)
+    assert not native.exstyle & C.WS_EX_TOPMOST
+    assert native.GetClientRect(7) == (0, 0, 1600, 900)
+    position = [mutation for mutation in native.mutations if mutation[0] == "position"][-1]
+    assert position[1] == C.HWND_NOTOPMOST
+
+
 @pytest.mark.parametrize(
     ("hwnd", "resolution", "position"),
     [(8, "1600x900", "center"), (7, "0x900", "center"), (7, "invalid", "center"), (7, "1600x900", "invalid")],

@@ -43,6 +43,7 @@
 
 - **Game launcher:** locate the official `dwrg.exe` client and coordinate direct launch with the independent [idv-login](https://github.com/KKeygen/idv-login) component, including setup, downloads, update confirmation and proxy status.
 - **Visual tasks:** lobby login, Blackjack, hunter match, hunter rank and Hide and Seek, with ordered execution, pause, resume, stop and optional match loops.
+- **Journal auto run:** enable “Journal auto run” under Tasks to enter a Journal match, loot and evacuate automatically. Settings expose the per-round budget, round count and live snapshots; the Tasks page shows stage, bag value, purple chests, Muse and the evacuation countdown. Run the assistant as administrator and keep the game foreground on first use.
 - **Journal maps:** bundled S0 and S1 hard/nightmare maps, multi-ZIP imports and base/route views. Use the button or **P** in the game: S0 matches 1F with automatic or manual difficulty; S1 uses manual difficulty and detects B1–B3. View up to four candidates, drag and remember map placement, and press **F6** to change floors inside the full-window map preview. Recognition and floor shortcuts are configurable in Settings.
 - **Window and input control:** capture the game window and send foreground-checked Windows input. Explicit engine startup applies window settings; shutdown attempts to restore the original window.
 - **Desktop controls:** global engine shortcut, single-instance window (close exits; relaunch restores it), capture diagnostics, searchable logs and optional sleep/display controls.

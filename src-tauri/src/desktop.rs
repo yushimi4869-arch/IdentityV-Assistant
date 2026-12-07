@@ -69,6 +69,7 @@ pub fn initialize(app: &AppHandle, settings: &Value) -> Result<(), String> {
 }
 
 pub fn save(app: &AppHandle, settings: &Value) -> Result<(), String> {
+    crate::hotkeys::validate(settings)?;
     crate::journal_shortcut::validate(settings)?;
     let (hotkey, scale, startup) = preferences(settings)?;
     let manager = app.state::<DesktopSettings>();
@@ -150,6 +151,22 @@ pub fn save(app: &AppHandle, settings: &Value) -> Result<(), String> {
         *registered = Some(hotkey);
     }
     crate::journal_shortcut::configure(settings)?;
+    // Overlay topmost/reassert and refocus settings are shell-only; apply them
+    // after the config file is safely on disk.
+    crate::overlay::apply(app, settings);
+    crate::refocus::apply(app, settings);
+    // Best effort: an occupied combination must not discard other settings.
+    // The explicit `hotkeys_reload` command reports the failure and keeps the
+    // previous shortcuts registered.
+    if let Err(error) = crate::hotkeys::apply(app, settings) {
+        crate::logs::record(
+            app,
+            "warning",
+            "hotkeys",
+            "全局快捷键未应用 / Global shortcuts not applied",
+            serde_json::json!({"error":error}),
+        );
+    }
     let mut changes = Vec::new();
     crate::support::differences(&old, settings, "settings", &mut changes);
     if !changes.is_empty() {

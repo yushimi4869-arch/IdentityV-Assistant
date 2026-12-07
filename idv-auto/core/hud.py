@@ -274,7 +274,8 @@ class RadarReader:
         n, lab, st, _ = cv2.connectedComponentsWithStats(m, 8)
         big = [s for s in st[1:] if s[4] >= b["min_area"]]
         if not big:
-            return None
+            # ★ 2026-12-06 b29 P0-1（D006 可回退）：主判据空 → PC 降亮补检（见下）。
+            return self._detect_threat_pc_fallback(img, hsv)
         mx = max(big, key=lambda s: s[4])
         ax, ay, aw, ah, area = (int(mx[0]) + x1, int(mx[1]) + y1,
                                 int(mx[2]), int(mx[3]), int(mx[4]))
@@ -291,6 +292,63 @@ class RadarReader:
 
     def has_threat(self, img):
         return self.detect_threat(img) is not None
+
+    def _detect_threat_pc_fallback(self, img, hsv):
+        """★ 2026-12-06 b29 P0-1（D006 可回退）：主判据空时的 **PC 降亮补检**。
+
+        真机 223318：PC 端红标被场景光压暗（S≥80/V≥200 主判据 0 px），但金盘还在。
+        仅在**本帧新鲜金盘存在**时补检（绝不用上一帧缓存盘心，保证结算/换色道帧 0 误报）：
+        `(H≤12|H≥168) & S≥sat_min & V≥val_min` → 3×3 闭运算 → 150≤area≤2000
+        且形心距金盘 `10px ≤ dist ≤ 115px`（圆形小雷达外框半径 ~105-112px，排除矩形 ROI
+        外角 3D 场景暖棕误报，如 `run4#156 dist=125.9px`）的最大连通域，返回与主判据**完全同构**的 dict。
+        D006：`FIGHT["radar_threat_pc_fallback_enabled"]=False` ⇒ 主判据空直接 None（旧行为）。
+        """
+        try:
+            import config as _cfg
+            _f = dict(getattr(_cfg, "FIGHT", {}) or {})
+        except Exception:                                  # noqa: BLE001
+            return None
+        if not bool(_f.get("radar_threat_pc_fallback_enabled", True)):
+            return None
+        val_min = int(_f.get("radar_threat_pc_val_min", 115) or 115)
+        sat_min = int(_f.get("radar_threat_pc_sat_min", 95) or 95)
+        # 本帧新鲜金盘：临时清缓存，读不到就还原（绝不让陈旧盘心放行补检）。
+        prev_disc = self._last_disc
+        self._last_disc = None
+        fresh_disc = self.disc_center(img)
+        if fresh_disc is None:
+            self._last_disc = prev_disc
+            return None
+        h = hsv[:, :, 0]
+        s = hsv[:, :, 1]
+        v = hsv[:, :, 2]
+        m = (((h <= 12) | (h >= 168)) & (s >= sat_min)
+             & (v >= val_min)).astype(np.uint8) * 255
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        n, _lab, st, ce = cv2.connectedComponentsWithStats(m, 8)
+        x1, y1 = self.box[0], self.box[1]
+        valid = []
+        for k in range(1, n):
+            area = int(st[k, cv2.CC_STAT_AREA])
+            if area < 150 or area > 2000:
+                continue
+            ccx = x1 + float(ce[k][0])
+            ccy = y1 + float(ce[k][1])
+            dist = float(np.hypot(ccx - fresh_disc[0], ccy - fresh_disc[1]))
+            if dist < 10.0 or dist > 115.0:
+                continue
+            valid.append((area, ccx, ccy, st[k]))
+        if not valid:
+            return None
+        area, cx, cy, row = max(valid, key=lambda it: it[0])
+        ax, ay = x1 + int(row[0]), y1 + int(row[1])
+        aw, ah = int(row[2]), int(row[3])
+        dx, dy = cx - fresh_disc[0], cy - fresh_disc[1]
+        return {"found": True, "area": int(area), "box": (ax, ay, aw, ah),
+                "center": (cx, cy), "n": len(valid),
+                "disc_center": fresh_disc, "dx": dx, "dy": dy,
+                "bearing_deg": float(np.degrees(np.arctan2(dy, dx))),
+                "radius": float(np.hypot(dx, dy))}
 
 
 # ---------- 雷达方向箭头（撤离导航的主信号）----------
@@ -813,6 +871,10 @@ MAP_BIGCHEST_PC = dict(tpl="map_bigchest_pc.png", threshold=0.72, nms_px=35,
 #   D006：map_bigchest_pc_lit_enabled=False 退回仅暗雾边单模板）
 MAP_BIGCHEST_PC_LIT = dict(tpl="map_bigchest_pc_lit.png", threshold=0.56, nms_px=35,
                            scale={"fullview": 1.0})
+# ★ 2026-12-06 b28 P0-3：全览半迷雾紫箱 7×7 局部高通去雾边检测默认口径。
+#   D006：config.GLOBAL_ROUTE.map_bigchest_pc_fog_hp_enabled=False 停用。
+MAP_BIGCHEST_PC_FOG_HP_TH = 0.56
+MAP_BIGCHEST_PC_FOG_HP_MIN_STD = 4.0
 
 # --- 玩家标记：金黄圆盘 ---
 # 色段与 HUD 雷达盘同源（都是金黄）→ 只能靠 MAP_PANEL 把它排除在外。
@@ -1305,6 +1367,55 @@ class MapReader:
                             hits.append((float(res_lit[y, x]), int(x), int(y),
                                          int(tpl_lit.shape[1]),
                                          int(tpl_lit.shape[0])))
+            # ★ 2026-12-06 b28 P0-3（全览半迷雾紫箱 7×7 局部高通去雾边检测 ·
+            #   D006 可回退）：半迷雾紫箱存在斜向暗光梯度，常规 TM_CCOEFF 仅
+            #   0.543/<0.56 漏检。对 MAP_PANEL 与模板做同口径 7×7 高斯高通残差后
+            #   匹配，再用局部高通标准差 ≥4.0 滤除纯暗雾底噪；395 张实拍 0 误报。
+            #   False = 禁用本路检测（逐字节回退旧双模板行为）。
+            try:
+                fog_hp_on = bool((getattr(config, "GLOBAL_ROUTE", {}) or {}).get(
+                    "map_bigchest_pc_fog_hp_enabled", True))
+                hp_thr = float((getattr(config, "GLOBAL_ROUTE", {}) or {}).get(
+                    "map_bigchest_pc_fog_hp_threshold",
+                    MAP_BIGCHEST_PC_FOG_HP_TH) or MAP_BIGCHEST_PC_FOG_HP_TH)
+            except Exception:                             # noqa: BLE001
+                fog_hp_on = True
+                hp_thr = MAP_BIGCHEST_PC_FOG_HP_TH
+            if fog_hp_on and tpl_pc is not None:
+                roi_pc = vision.roi(img, MAP_PANEL)
+                if (roi_pc is not None and roi_pc.size > 0
+                        and roi_pc.shape[0] >= tpl_pc.shape[0]
+                        and roi_pc.shape[1] >= tpl_pc.shape[1]):
+                    hp_tpl = getattr(self, "_pc_fog_hp_tpl", None)
+                    if hp_tpl is None:
+                        tg = cv2.cvtColor(
+                            tpl_pc, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                        hp_tpl = tg - cv2.GaussianBlur(tg, (7, 7), 0)
+                        self._pc_fog_hp_tpl = hp_tpl
+                    g = cv2.cvtColor(
+                        roi_pc, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                    hp_img = g - cv2.GaussianBlur(g, (7, 7), 0)
+                    res_hp = cv2.matchTemplate(
+                        hp_img, hp_tpl, cv2.TM_CCOEFF_NORMED)
+                    res_hp = np.nan_to_num(res_hp, nan=-1.0,
+                                           posinf=-1.0, neginf=-1.0)
+                    th, tw = hp_tpl.shape[:2]
+                    mean = cv2.boxFilter(
+                        hp_img, -1, (tw, th), normalize=True,
+                        borderType=cv2.BORDER_REPLICATE)
+                    mean2 = cv2.boxFilter(
+                        hp_img * hp_img, -1, (tw, th), normalize=True,
+                        borderType=cv2.BORDER_REPLICATE)
+                    std = np.sqrt(np.maximum(mean2 - mean * mean, 0.0))
+                    std_c = std[th // 2: th // 2 + res_hp.shape[0],
+                                tw // 2: tw // 2 + res_hp.shape[1]]
+                    res_hp = np.where(
+                        std_c >= MAP_BIGCHEST_PC_FOG_HP_MIN_STD,
+                        res_hp, -1.0)
+                    ys, xs = np.where(res_hp >= hp_thr)
+                    for y, x in zip(ys, xs):
+                        hits.append((float(res_hp[y, x]), int(x), int(y),
+                                     int(tw), int(th)))
         keep = []
         for s, x, y, tw, th in sorted(hits, key=lambda t: -t[0]):
             if all(abs(x - px) > r or abs(y - py) > r
@@ -1487,8 +1598,17 @@ class SettleReader:
             self._ocr = get_ocr(OCR_FULLSCREEN)
         return self._ocr
 
-    def read(self, img):
-        res, _ = self.ocr(np.ascontiguousarray(img))
+    def read(self, img, raw=None):
+        """`raw`（可选）= 已由 `Percept` 共享跑过的全屏 OCR 原始结果（`(box, txt, conf)` 列表）。
+
+        ★ 2026-12-07 b30：单帧共享 OCR —— `raw is not None` 时**不再**调 `self.ocr(...)`
+          （同一帧上 settle/submit/ui_mode 共用一次全屏 OCR，IVA CPU-ORT 下省 4~5×1.7s）。
+          `raw is None` ⇒ 逐字节旧行为（自己跑一次 OCR）。
+        """
+        if raw is None:
+            res, _ = self.ocr(np.ascontiguousarray(img))
+        else:
+            res = raw
         items = []
         for r in (res or []):
             box, txt = r[0], r[1]
@@ -1578,6 +1698,7 @@ OCR_FULLSCREEN = dict(det_limit_type="min", det_limit_side_len=736, use_angle_cl
 
 _OCR_CACHE = {}
 _CUDA_PROBE = None      # CUDA 探针结果只算一次（探针本身要真建一次 session，几百 ms）
+_DML_PROBE = None       # ★ 2026-12-07 b30：DirectML 探针（同 CUDA 口径，只算一次）
 _CUDA_DLL_PRIMED = False   # CUDA 依赖 DLL 目录是否已前置进 PATH（见 _prime_cuda_dll_dirs）
 
 
@@ -1605,6 +1726,22 @@ def ocr_model_path(name=None):
     return str(mdir / name)
 
 
+# ★ 2026-12-06（b17b）：**onnxruntime 的"CUDA 不可用"警告必须静音**。
+#   真机启动日志（`logs/2026-12-06.jsonl` L1044，被引擎 stderr 抬成红色 error）：
+#     UserWarning: Specified provider 'CUDAExecutionProvider' is not in available
+#     provider names. Available providers: 'AzureExecutionProvider, CPUExecutionProvider'
+#   本机装的是 **CPU 版 onnxruntime** ⇒ 这条是**预期内、零信息量**（我们靠
+#   `cuda_available()` 的返回值判断，不靠日志）。旧过滤器只写了
+#   "CUDAExecutionProvider is not avaiable"（还带拼写错误），**匹配不到这条新文案**
+#   ⇒ 每次启动仍漏 1~2 行红字，和真错误混在一起。
+#   ⇒ 统一成常量表，新增文案只加一行；`test_ocr_warn` 钉住"真实文案必须被匹配"。
+_ORT_QUIET_PATTERNS = (
+    r".*CUDAExecutionProvider is not avaiable.*",                    # 旧 RapidOCR 文案
+    r".*Specified provider 'CUDAExecutionProvider'.*",               # ★ 2026-12-06 真机这条
+    r".*Failed to create CUDAExecutionProvider.*",                   # 建 session 失败
+)
+
+
 @contextlib.contextmanager
 def _quiet_ort():
     """临时把 onnxruntime 全局日志压到 FATAL，并忽略 RapidOCR 的「CUDA 不可用」RuntimeWarning。
@@ -1627,8 +1764,8 @@ def _quiet_ort():
         ort = None
     try:
         with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore", message=".*CUDAExecutionProvider is not avaiable.*")
+            for _pat in _ORT_QUIET_PATTERNS:
+                warnings.filterwarnings("ignore", message=_pat)
             yield
     finally:
         if ort is not None:
@@ -1690,6 +1827,17 @@ def cuda_available(model_path=None, force=False, log=None):
         import onnxruntime as ort
     except Exception:
         return False
+    # ★ 2026-12-06（b17b）：**快速否定**——这个 wheel 根本没编进 CUDA provider 时，
+    #   建 session 只会在 stderr 刷一行
+    #   "Specified provider 'CUDAExecutionProvider' is not in available provider names"。
+    #   本机就是 CPU 版 onnxruntime ⇒ 直接判 False（探针缓存），零噪音、少建一次 session。
+    try:
+        if "CUDAExecutionProvider" not in ort.get_available_providers():
+            if model_path is None:
+                _CUDA_PROBE = False
+            return False
+    except Exception:
+        pass
     ok = False
     with _quiet_ort():
         try:
@@ -1710,24 +1858,110 @@ def cuda_available(model_path=None, force=False, log=None):
 def ocr_providers(ocr):
     """读回 RapidOCR 各子模块**实际**跑在哪个 provider 上（不猜；读不到就不列这一项）。
 
-    属性路径是 2026-09-27 introspect 出来的 —— 三个子模块封装**不一致**：
-        Det `ocr.text_detector.infer.session`
-        Rec `ocr.text_recognizer.session.session`
-        Cls 在 `use_angle_cls=False` 时整个是 `None`
-    有了它，日志才能说"事实"，而不是我们"以为"的（见 `get_ocr` 第 3 条立场）。
+    ★ 2026-12-07 b30：属性路径要兼容**两代** RapidOCR（旧结论只覆盖了上一代）：
+        · 旧版：Det `ocr.text_detector.infer.session` /
+          Rec `ocr.text_recognizer.session.session` / Cls `ocr.text_classifier`
+        · rapidocr 1.4.4（`onnxruntime-directml` 版本实测）：`ocr.text_det` /
+          `ocr.text_rec` / `ocr.text_cls` —— 旧代码只找 `text_detector/...`，
+          在 1.4.4 上一个都读不到 ⇒ 日志永远不报 provider（"静默失明"）。
+    逐项读 `node.get_providers()` → 报 "CUDA" / "DML" / "CPU"（DML 是 b30 新增后端）。
     """
     out = {}
-    for tag, obj in (("det", getattr(ocr, "text_detector", None)),
-                     ("rec", getattr(ocr, "text_recognizer", None)),
-                     ("cls", getattr(ocr, "text_classifier", None))):
-        node = obj
-        for _ in range(3):                    # 往下剥一到两层包装
-            if node is None or hasattr(node, "get_providers"):
+    for tag, attrs in (("det", ("text_detector", "text_det")),
+                       ("rec", ("text_recognizer", "text_rec")),
+                       ("cls", ("text_classifier", "text_cls"))):
+        node = None
+        for attr in attrs:
+            obj = getattr(ocr, attr, None)
+            if obj is None:
+                continue
+            node = obj
+            for _ in range(3):                    # 往下剥一到两层包装
+                if node is None or hasattr(node, "get_providers"):
+                    break
+                node = getattr(node, "session", None) or getattr(node, "infer", None)
+            if node is not None and hasattr(node, "get_providers"):
                 break
-            node = getattr(node, "session", None) or getattr(node, "infer", None)
         if node is not None and hasattr(node, "get_providers"):
-            out[tag] = "CUDA" if "CUDAExecutionProvider" in node.get_providers() else "CPU"
+            try:
+                provs = list(node.get_providers())
+            except Exception:                     # noqa: BLE001
+                continue
+            if "CUDAExecutionProvider" in provs:
+                out[tag] = "CUDA"
+            elif "DmlExecutionProvider" in provs:
+                out[tag] = "DML"
+            else:
+                out[tag] = "CPU"
     return out
+
+
+def dml_available(model_path=None, force=False, log=None):
+    """DirectML（`DmlExecutionProvider`）到底**能不能用**？同 CUDA 口径：实建 session 才知道。
+
+    ★ 2026-12-07 b30：`onnxruntime-directml` 在 Windows 上不依赖 CUDA/cuDNN DLL，
+      是 CPU 之外的第二条 GPU 路径（IVA 引擎已切到该 wheel，IDV-auto 同源共享代码）。
+      与 `cuda_available()` 完全同构：
+        ① 快速否定：`ort.get_available_providers()` 里没有 DmlExecutionProvider ⇒
+           直接判 False（缓存，零 session、零警告）；
+        ② 否则 `_quiet_ort()` 里真建一次 `InferenceSession(..., providers=["DmlExecutionProvider"])`
+           并核验 `s.get_providers()`（wheel 编进了名字 ≠ 真能建会话）。
+      缓存与 `cuda_available()` 一致：`model_path=None` 时才写 `_DML_PROBE`。
+    """
+    global _DML_PROBE
+    if model_path is None and not force and _DML_PROBE is not None:
+        return _DML_PROBE
+    _prime_cuda_dll_dirs()      # 与 CUDA 探针同口径（DML wheel 也不碰 CUDA，纯无害）
+    try:
+        import onnxruntime as ort
+    except Exception:
+        return False
+    try:
+        if "DmlExecutionProvider" not in ort.get_available_providers():
+            if model_path is None:
+                _DML_PROBE = False
+            return False
+    except Exception:
+        pass
+    ok = False
+    with _quiet_ort():
+        try:
+            s = ort.InferenceSession(model_path or ocr_model_path(), ort.SessionOptions(),
+                                     providers=["DmlExecutionProvider"])
+            ok = "DmlExecutionProvider" in s.get_providers()
+        except Exception as e:                       # noqa: BLE001
+            ok = False
+            if log:
+                log(f"[ocr] DML 探针失败：{type(e).__name__}: {str(e)[:160]}")
+    if model_path is None:
+        _DML_PROBE = ok
+    return ok
+
+
+def gpu_provider_available(log=None):
+    """按 `config.OCR_GPU_PROVIDER` 返回实际可用的 GPU provider：`"cuda"` / `"dml"` / `None`。
+
+    ★ 2026-12-07 b30（D006 可回退）：
+        "cpu"  → 恒 None（纯 CPU）
+        "cuda" → CUDA 可用才 "cuda"，否则 None
+        "dml"  → DML 可用才 "dml"，否则 None
+        "auto" → CUDA 优先，其次 DML，都不可用 → None
+      探测结果由 `cuda_available()` / `dml_available()` 各自缓存，这里不额外建 session。
+    """
+    try:
+        import config as _cfg
+        choice = str(getattr(_cfg, "OCR_GPU_PROVIDER", "auto") or "auto").strip().lower()
+    except Exception:                                # noqa: BLE001
+        choice = "auto"
+    if choice == "cpu":
+        return None
+    if choice == "cuda":
+        return "cuda" if cuda_available(log=log) else None
+    if choice == "dml":
+        return "dml" if dml_available(log=log) else None
+    if cuda_available(log=log):
+        return "cuda"
+    return "dml" if dml_available(log=log) else None
 
 
 def get_ocr(tuning, use_gpu=None, log=None):
@@ -1766,9 +2000,11 @@ def get_ocr(tuning, use_gpu=None, log=None):
         import config as _cfg
         use_gpu = bool(getattr(_cfg, "OCR_USE_GPU", False))
     _prime_cuda_dll_dirs()          # ★ 必须在任何 onnxruntime import/session 之前
-    cuda_ok = cuda_available(log=log)
-    gpu = bool(use_gpu) and cuda_ok
-    key = (tkey, gpu)          # ★ 用**生效后**的 gpu 当 key：不可用时与 CPU 复用同一引擎
+    # ★ 2026-12-07 b30（D006 可回退）：按 `config.OCR_GPU_PROVIDER` 实测选择后端：
+    #   "auto" = CUDA 优先 → DirectML 兜底 → CPU；prov=None 即 CPU。
+    #   旧行为（CUDA 不可用 ⇒ CPU）等价于 prov=None 分支，逐字节不变。
+    prov = gpu_provider_available(log=log) if use_gpu else None
+    key = (tkey, prov or "cpu")    # ★ 用**生效后**的 provider 当 key：同参同后端复用引擎
     if key in _OCR_CACHE:
         return _OCR_CACHE[key]
     from rapidocr_onnxruntime import RapidOCR
@@ -1777,18 +2013,24 @@ def get_ocr(tuning, use_gpu=None, log=None):
     #    det_dict['model_path'] → 必须同时给 *_model_path，否则直接 KeyError。
     kw["det_model_path"] = None
     kw["rec_model_path"] = None
-    if gpu:
+    if prov == "cuda":
         kw.update(det_use_cuda=True, cls_use_cuda=True, rec_use_cuda=True)
-    # 已确认 CUDA 不可用 → 构建过程必然刷屏（见函数头第 1/2 条），静音掉；
-    # 反之（CUDA 可用、或我们就是要 GPU）**不静音** —— 那时任何报错都得看见。
-    scope = contextlib.nullcontext() if cuda_ok else _quiet_ort()
+    elif prov == "dml":
+        # rapidocr-onnxruntime 1.4.4 的 UpdateParameters 白名单同时接受
+        # det_use_dml / cls_use_dml / rec_use_dml（与 *_use_cuda 同构，b30 实测）。
+        kw.update(det_use_dml=True, cls_use_dml=True, rec_use_dml=True)
+    # 已确认 GPU 不可用（prov=None）→ 构建过程必然刷"provider 不可用"警告，静音掉；
+    # 反之（我们就是要 CUDA/DML）**不静音** —— 那时任何报错都得看见。
+    scope = contextlib.nullcontext() if prov is not None else _quiet_ort()
     with scope:
         ocr = RapidOCR(**kw)
     if log:
-        log(f"[ocr] 构建 {'GPU' if gpu else 'CPU'} 档 → 实际 provider {ocr_providers(ocr)}"
+        label = {"cuda": "GPU/CUDA", "dml": "GPU/DML"}.get(prov or "", "CPU")
+        log(f"[ocr] 构建 {label} 档 → 实际 provider {ocr_providers(ocr)}"
             f"｜tuning {dict(tuning)}"
-            + ("｜⚠️ 请求了 GPU 但实测不可用（缺 CUDA 12 / cuDNN 9 的 DLL）→ 退回 CPU"
-               if use_gpu and not gpu else ""))
+            + ("｜⚠️ 请求了 GPU 但 CUDA/DML 均不可用（缺 CUDA 12 / cuDNN 9 的 DLL 或"
+               " DirectML）→ 退回 CPU"
+               if use_gpu and prov is None else ""))
     _OCR_CACHE[key] = ocr
     return ocr
 
@@ -1845,8 +2087,10 @@ class SubmitReader:
     ⚠️ 样本 3 帧（`pngshots/p0_evac/e08_submit_early.jpg` / `e09_submit_ready.jpg` + 一帧早期）。
     """
 
-    def __init__(self, ocr=None, use_gpu=False, log=None):
+    def __init__(self, ocr=None, use_gpu=None, log=None):
         self._ocr = ocr
+        # ★ 2026-12-07 b30：默认 None = 跟随 `config.OCR_USE_GPU`（本机 GPU 档复用同一引擎）；
+        #   显式 False 仍强制 CPU（D006 回退口子保留）。
         self.use_gpu = use_gpu
         self.log = log
 
@@ -1856,8 +2100,12 @@ class SubmitReader:
             self._ocr = get_ocr(OCR_FULLSCREEN, use_gpu=self.use_gpu, log=self.log)
         return self._ocr
 
-    def read(self, img):
-        res, _ = self.ocr(np.ascontiguousarray(img))
+    def read(self, img, raw=None):
+        # ★ 2026-12-07 b30：`raw` = `Percept` 已共享跑过的全屏 OCR 结果（不重复跑 OCR）。
+        if raw is None:
+            res, _ = self.ocr(np.ascontiguousarray(img))
+        else:
+            res = raw
         texts = [r[1] for r in (res or [])]
         blob = " ".join(texts)
         keys = [k for k in SUBMIT_KEYS if k in blob]
@@ -1926,10 +2174,11 @@ class SubmitButtonReader:
        （见工程笔记），实测约 **2 倍**。调用方仍应节流。
     """
 
-    def __init__(self, band=None, keys=None, ocr=None, use_gpu=False, log=None):
+    def __init__(self, band=None, keys=None, ocr=None, use_gpu=None, log=None):
         self.band = tuple(band or SUBMIT_BTN_BAND)
         self.keys = tuple(keys or SUBMIT_BTN_KEYS)
         self._ocr = ocr
+        # ★ 2026-12-07 b30：默认 None = 跟随 `config.OCR_USE_GPU`；显式 False 仍强制 CPU。
         self.use_gpu = use_gpu
         self.log = log
 
@@ -1987,6 +2236,12 @@ PICKUP_PANEL = dict(
     roi=(1090, 240, 1620, 510),              # 整块面板（标题 + 物品行 + 拾取全部条）
     keys=("可拾取", "拾取全部"),
 )
+# ★ 2026-12-07 b30 P0-1：「拾取列表」**折叠态**表头关键字。
+#   第 2 箱（journal_20261207_001354.log L806-833）6.5s 早按 ESC 把刚弹出的拾取面板
+#   折叠成 `拾取列表H`（实拍 shots/run4/f_00284..287）。它**不是**可拾取面板
+#   （`PICKUP_PANEL["keys"]` 两个 key 都不命中它，found 必须保持 False），
+#   只作为"按 H 可展开"的独立信号 → `PickupReader.read()["folded"]`。
+PICKUP_FOLDED_KEYS = ("拾取列表",)
 
 
 # ==================== 背包满（特殊区域解锁流程 02） ====================
@@ -2010,6 +2265,8 @@ class PickupReader:
         found  面板是否在
         keys   命中的关键词
         texts  本次 OCR 的全部文本（诊断用）
+        folded ★ 2026-12-07 b30：是否读到**折叠态**「拾取列表」表头（`PICKUP_FOLDED_KEYS`）。
+               folded=True 时 found 必为 False（两者 key 不重叠）；只有 `Loot` 用它按 H 展开。
 
     ⚠️ OCR 在 CPU 上 **~127ms/次**（2026-09-27 标定：`OCR_PANEL` = max/736 + 关角度分类 +
         `rec_batch_num=6`；比包内默认的 379ms 快 3 倍。171 张历史命中帧**同图配对**验证：
@@ -2017,9 +2274,11 @@ class PickupReader:
         另见 `get_ocr()` 的注释：瓶颈在 rec 段（占 ~80%），而 yaml 的 `rec_batch_num=32` 是 GPU 值。
     """
 
-    def __init__(self, cfg=None, ocr=None, use_gpu=False, log=None):
+    def __init__(self, cfg=None, ocr=None, use_gpu=None, log=None):
         self.cfg = dict(cfg or PICKUP_PANEL)
         self._ocr = ocr
+        # ★ 2026-12-07 b30：默认 None = 跟随 `config.OCR_USE_GPU`（与 get_ocr 同口径）；
+        #   显式 False 仍可强制 CPU（D006 回退口子保留）。
         self.use_gpu = use_gpu
         self.log = log
 
@@ -2033,11 +2292,12 @@ class PickupReader:
         x1, y1, x2, y2 = self.cfg["roi"]
         sub = img[y1:y2, x1:x2]
         if sub.size == 0:
-            return {"found": False, "keys": [], "texts": []}
+            return {"found": False, "keys": [], "texts": [], "folded": False}
         res, _ = self.ocr(np.ascontiguousarray(sub))
         texts = [r[1] for r in (res or [])]
         keys = [k for k in self.cfg["keys"] if any(k in t for t in texts)]
-        return {"found": bool(keys), "keys": keys, "texts": texts}
+        folded = bool(any(k in t for k in PICKUP_FOLDED_KEYS for t in texts))
+        return {"found": bool(keys), "keys": keys, "texts": texts, "folded": folded}
 
     def is_open(self, img):
         return self.read(img)["found"]
@@ -2068,7 +2328,7 @@ class BagFullReader(PickupReader):
     ⚠️ **不盲点**（D008）：必须**识别到**才动手丢弃。
     """
 
-    def __init__(self, cfg=None, ocr=None, use_gpu=False, log=None):
+    def __init__(self, cfg=None, ocr=None, use_gpu=None, log=None):
         super().__init__(cfg=cfg or BAG_FULL_PANEL, ocr=ocr,
                          use_gpu=use_gpu, log=log)
 
@@ -2101,8 +2361,12 @@ class UiModeReader:
             self._ocr = get_ocr(OCR_FULLSCREEN)
         return self._ocr
 
-    def read(self, img):
-        res, _ = self.ocr(np.ascontiguousarray(img))
+    def read(self, img, raw=None):
+        # ★ 2026-12-07 b30：`raw` = `Percept` 已共享跑过的全屏 OCR 结果（不重复跑 OCR）。
+        if raw is None:
+            res, _ = self.ocr(np.ascontiguousarray(img))
+        else:
+            res = raw
         texts = [r[1] for r in (res or [])]
         blob = " ".join(texts)
         hit = {m: [k for k in ks if k in blob] for m, ks in MODE_KEYS.items()}

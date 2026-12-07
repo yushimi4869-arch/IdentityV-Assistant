@@ -1,25 +1,30 @@
 import { messageLanguage } from "./messageLanguage";
+import { DEFAULT_HOTKEYS, hotkeyCommand, overlayHotkeyConflict } from "./hotkeys";
 import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { isTauri } from "@tauri-apps/api/core";
 import { version as appVersion } from "../package.json";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { bridge } from "./bridge";
-import Journal from "./Journal";
+import JournalPage from "./JournalPage";
+import OverlayView, { isOverlayWindow } from "./OverlayView";
 import GameLauncher from "./GameLauncher";
 import UpdatePanel from "./UpdatePanel";
 import SupportPanel from "./SupportPanel";
 import { useDialog } from "./useDialog";
 import { useJournalRecognition } from "./useJournalRecognition";
 import { NumberInput, KeywordsInput } from "./SettingsInput";
-import SettingRow from "./SettingRow";
+import SettingRow, { SettingGroup } from "./SettingRow";
 import Icon, { type IconName } from "./Icon";
-import { defaultJournalSettings } from "./journalData";
+import { defaultJournalRunSettings, defaultJournalSettings, type JournalRunSettings, type JournalSettings } from "./journalData";
 import { appendLogBatch, appendNormalLogBatch, filterLogs, isWindowDiagnostic, logDetails, progressLog, type LogEntry, type LogLevel } from "./logs";
 import type {
   CaptureFrame,
   EngineEvent,
   EngineSnapshot,
+  JournalRunConfig,
+  JournalTaskProgress,
+  OverlayRuntimeState,
   Settings,
   TaskItem,
   TemplateTestResult,
@@ -105,6 +110,7 @@ const translations = {
       hunter_match: ["自动监管者匹配", "自动进入普通匹配、游玩并返回归宿"],
       hunter_rank: ["自动监管者排位", "自动进入传统排位、游玩并返回归宿"],
       hide_seek: ["捉迷藏", "自动匹配坏孩子、完成对局并返回归宿"],
+      journal: ["加页手记自动通关", "自动进入加页手记对局、搜刮物资并撤离"],
     },
     dashboard: {
       eyebrow: "自动化服务状态",
@@ -121,6 +127,10 @@ const translations = {
       overview: "任务概况",
       overviewHint: "当前配置中的自动任务",
       manage: "管理任务",
+      logs: "运行日志",
+      logsHint: "最近的运行记录",
+      viewLogs: "查看全部",
+      noLogs: "暂无日志。",
     },
     tasks: {
       title: "自动任务",
@@ -138,6 +148,8 @@ const translations = {
       infiniteLoop: "无限循环",
       cameraScale: "视角转动幅度（%）",
       editHint: "更改会自动保存，并立即应用到正在运行的服务。",
+      overlayToggle: "实时日志依附",
+      overlayToggleHint: "显示或隐藏依附在游戏窗口上的实时日志；任务未运行时也可手动预览",
     },
     progress: {
       title: "任务进度",
@@ -175,6 +187,8 @@ const translations = {
         fixed: "成功固定", eliminated: "已淘汰", hide_seek_results: "进入结算画面",
         f_initial: "寻找伪装", r_blocked: "已伪装", v_ready: "寻找固定位置",
         v_fixed: "成功固定", living_no_v: "固定消失", death_f: "已淘汰",
+        prepare: "准备", waiting_lobby: "等待进入大厅", entering: "进入对门",
+        evacuating: "撤离", submitting: "提交", settling: "结算",
       },
     },
     runtime: {
@@ -280,6 +294,16 @@ const translations = {
       gameWindowHint: "通过进程名、标题关键词和窗口类名定位游戏窗口。",
       windowResolution: "游戏分辨率",
       windowPosition: "窗口位置",
+      borderlessLayout: "无边框布局",
+      borderlessLayoutHint: "默认保留游戏原窗口样式，仅调整客户区尺寸与位置；开启后任务运行期间剥边框并置顶。",
+      alwaysOnTop: "游戏窗口置顶",
+      alwaysOnTopHint: "任务运行期间把游戏窗口保持在其他窗口之上；关闭后不再强制置顶，仍会调整客户区尺寸与位置。",
+      focusGameOnStart: "启动任务前聚焦游戏窗口",
+      focusGameOnStartHint: "开始任务前由助手把游戏窗口切到前台，避免引擎因 Windows 前台锁无法发送输入；关闭后不主动切换焦点。",
+      refocusGameWhenRunning: "运行中失焦自动拉回",
+      refocusGameWhenRunningHint: "任务运行期间，游戏窗口失焦超过 1 秒会自动切回前台；若检测到您在连续切换窗口，会暂停自动拉回 60 秒，避免和您抢鼠标。关闭后不再干预前台窗口。",
+      overlayAlwaysOnTop: "日志遮罩始终置顶",
+      overlayAlwaysOnTopHint: "任务运行期间让实时日志遮罩保持在其他窗口之上，并每秒重申一次，避免被游戏或其他置顶窗口压住；只作用于日志遮罩，不改变游戏窗口的层级。",
       windowPositions: { center: "居中", unrestricted: "无限制", top_left: "左上", top_right: "右上", bottom_left: "左下", bottom_right: "右下" },
       titleKeywords: "窗口标题关键词",
       processNames: "进程名",
@@ -310,6 +334,42 @@ const translations = {
       memoryProtectionHint: "系统内存超过 90% 时清理未使用缓存",
       recognition: "识别与诊断",
       threshold: "模板匹配阈值",
+      journalRun: "加页手记自动任务",
+      journalRunHint: "设置单局预算、连续轮数与实时画面快照；难度固定为新手 S0。",
+      journalSec: "单局预算（秒）",
+      journalLoop: "连续完成轮数",
+      journalLiveSnap: "保存实时画面快照",
+      journalSecHint: "按有效运行时间计算，暂停不计入；每局结束时停止。",
+      journalLoopHint: "完成指定轮数后自动结束，最多 10 轮。",
+      journalLiveSnapHint: "每 10 秒保存最新一帧到 journal\\live_snaps，最多 120 张。",
+      overlayTitle: "实时日志依附",
+      overlayHint: "把游戏实时运行日志贴在游戏窗口旁；默认侧边栏，也可切换为左下角遮罩。",
+      overlayModeLabel: "依附模式",
+      overlayOff: "关闭",
+      overlaySidebar: "侧边栏",
+      overlayCorner: "左下角遮罩",
+      overlayModeHint: "侧边栏位于游戏窗口右侧外，不影响识别；左下角遮罩覆盖部分游戏画面，任务运行时会强制优先使用 WGC 窗口捕捉。",
+      overlayInteractive: "允许鼠标操作日志遮罩",
+      overlayInteractiveHint: "默认点击穿透且不抢焦点，不会挡住游戏输入；开启后可以滚动日志，但落在遮罩上的点击不会再传给游戏（左下角遮罩会挡住该区域的游戏点击）。",
+      overlayStateLabel: "当前状态",
+      overlayStateVisible: "侧边栏已显示",
+      overlayStateVisibleManual: "侧边栏已显示（手动预览）",
+      overlayStateHiddenTaskInactive: "已隐藏：任务未运行",
+      overlayStateHiddenManualOff: "已隐藏：手动关闭",
+      overlayStateHiddenModeOff: "已隐藏：模式 off",
+      overlayStateHiddenUnavailable: "已隐藏：游戏窗口不可用",
+      overlayStateUnknown: "状态未知",
+      overlayManualPreviewHint: "任务未运行时也可手动预览",
+      globalHotkeys: "全局快捷键",
+      globalHotkeysHint: "全局生效（含游戏前台）。启动键在任务空闲时启动任务页选中的任务（默认加页手记），暂停时恢复；停止键停止当前任务；遮罩开关键在任务运行中或手动预览时显示/隐藏实时日志。若组合键已被占用，注册会失败并提示，旧快捷键保持有效。",
+      hotkeyStartLabel: "启动任务",
+      hotkeyStopLabel: "停止任务",
+      hotkeyOverlayLabel: "切换实时日志遮罩",
+      hotkeyStartHint: "例如 Ctrl+Alt+J",
+      hotkeyStopHint: "例如 Ctrl+Alt+K",
+      hotkeyOverlayHint: "例如 Ctrl+Alt+O；任务未运行时也可显示或隐藏预览",
+      hotkeyConflictWarning: "与启动或停止快捷键重复：仍可保存，但该组合可能无法注册。",
+      hotkeyAction: { start: "快捷键启动任务", stop: "快捷键停止任务" },
       autosave: "更改会自动保存",
     },
     about: {
@@ -384,6 +444,7 @@ const translations = {
       hunter_match: ["Automatic Hunter Match", "Join a normal hunter match, play and return home"],
       hunter_rank: ["Automatic Hunter Rank", "Join traditional hunter rank, play and return home"],
       hide_seek: ["Hide and Seek", "Match as a Bad Child, finish the round, and return home"],
+      journal: ["Journal auto run", "Enter a Journal match automatically, loot, and evacuate"],
     },
     dashboard: {
       eyebrow: "AUTOMATION SERVICE",
@@ -400,6 +461,10 @@ const translations = {
       overview: "Task overview",
       overviewHint: "Automated tasks in the current configuration",
       manage: "Manage tasks",
+      logs: "Logs",
+      logsHint: "Most recent activity",
+      viewLogs: "View all",
+      noLogs: "No log entries yet.",
     },
     tasks: {
       title: "Automated tasks",
@@ -417,6 +482,8 @@ const translations = {
       infiniteLoop: "Loop indefinitely",
       cameraScale: "Camera turn scale (%)",
       editHint: "Changes are saved automatically and applied to the running service.",
+      overlayToggle: "Live log overlay",
+      overlayToggleHint: "Show or hide the live run log attached to the game window; manual preview works even while no task is running",
     },
     progress: {
       title: "Task progress",
@@ -454,6 +521,8 @@ const translations = {
         fixed: "Fixed in place", eliminated: "Eliminated", hide_seek_results: "Round results",
         f_initial: "Finding a disguise", r_blocked: "Disguised", v_ready: "Moving before fixing",
         v_fixed: "Fixed in place", living_no_v: "Fixing lost, using skills", death_f: "Eliminated",
+        prepare: "Preparing", waiting_lobby: "Waiting for lobby", entering: "Entering",
+        evacuating: "Evacuating", submitting: "Submitting", settling: "Settling",
       },
     },
     runtime: {
@@ -562,6 +631,21 @@ const translations = {
         "Find the game window by process name, title keywords, and window class.",
       windowResolution: "Game resolution",
       windowPosition: "Window position",
+      borderlessLayout: "Borderless layout",
+      borderlessLayoutHint:
+        "Keep the game's original window style by default and only adjust the client size and position. When enabled, the frame is removed and the window stays on top while a task runs.",
+      alwaysOnTop: "Keep game window on top",
+      alwaysOnTopHint:
+        "Keep the game window above other windows while a task runs. When off, the window is no longer forced on top; its client size and position are still adjusted.",
+      focusGameOnStart: "Focus the game before starting a task",
+      focusGameOnStartHint:
+        "Bring the game window forward before a task starts so Windows' foreground lock cannot block engine input. When off, focus is left untouched.",
+      refocusGameWhenRunning: "Pull the game back when focus is lost",
+      refocusGameWhenRunningHint:
+        "While a task runs, pull the game back to the foreground after it has been unfocused for one second. If you switch windows twice within ten seconds, auto-refocus pauses for 60 seconds so it does not fight your mouse. When off, foreground focus is never touched.",
+      overlayAlwaysOnTop: "Keep the log overlay on top",
+      overlayAlwaysOnTopHint:
+        "Keep the live log overlay above other windows while a task runs and re-assert it once a second so the game or another topmost window cannot bury it. This only affects the log overlay, never the game window's z-order.",
       windowPositions: { center: "Center", unrestricted: "Unrestricted", top_left: "Top left", top_right: "Top right", bottom_left: "Bottom left", bottom_right: "Bottom right" },
       titleKeywords: "Window title keywords",
       processNames: "Process names",
@@ -593,6 +677,42 @@ const translations = {
       memoryProtectionHint: "Release unused caches when system memory usage exceeds 90%",
       recognition: "Recognition and diagnostics",
       threshold: "Template match threshold",
+      journalRun: "Journal auto run",
+      journalRunHint: "Set the per-round budget, round count and live snapshots. Difficulty is fixed to Novice S0.",
+      journalSec: "Per-round budget (seconds)",
+      journalLoop: "Rounds to complete",
+      journalLiveSnap: "Save live snapshots",
+      journalSecHint: "Counts active runtime only; pauses are excluded. The round stops when the budget ends.",
+      journalLoopHint: "The task ends after the requested rounds, up to 10.",
+      journalLiveSnapHint: "Save the latest frame every 10 seconds to journal\\live_snaps, up to 120 files.",
+      overlayTitle: "Live log overlay",
+      overlayHint: "Attach live run logs to the game window. The sidebar is the default; a bottom-left corner mask is also available.",
+      overlayModeLabel: "Overlay mode",
+      overlayOff: "Off",
+      overlaySidebar: "Sidebar",
+      overlayCorner: "Bottom-left corner",
+      overlayModeHint: "The sidebar sits outside the game window on the right and does not affect recognition. The corner mask covers part of the game view, so tasks prefer WGC window capture while it is enabled.",
+      overlayInteractive: "Allow mouse interaction with the log overlay",
+      overlayInteractiveHint: "By default the overlay is click-through and never activates, so game input passes through. When enabled the log can be scrolled, but clicks on the overlay no longer reach the game (the corner mask will block clicks in that area).",
+      overlayStateLabel: "Current state",
+      overlayStateVisible: "Sidebar is visible",
+      overlayStateVisibleManual: "Sidebar is visible (manual preview)",
+      overlayStateHiddenTaskInactive: "Hidden: no task is running",
+      overlayStateHiddenManualOff: "Hidden: manually closed",
+      overlayStateHiddenModeOff: "Hidden: mode off",
+      overlayStateHiddenUnavailable: "Hidden: game window unavailable",
+      overlayStateUnknown: "State unknown",
+      overlayManualPreviewHint: "Manual preview works even while no task is running",
+      globalHotkeys: "Global shortcuts",
+      globalHotkeysHint: "Work globally, including while the game is in the foreground. Start launches the task selected on the Tasks page (journal by default) when idle and resumes when paused; Stop stops the current task; the overlay key shows or hides the live log, including manual preview while no task runs. If a combination is already taken, registration fails with a notice and the previous shortcuts stay active.",
+      hotkeyStartLabel: "Start task",
+      hotkeyStopLabel: "Stop task",
+      hotkeyOverlayLabel: "Toggle live log overlay",
+      hotkeyStartHint: "For example Ctrl+Alt+J",
+      hotkeyStopHint: "For example Ctrl+Alt+K",
+      hotkeyOverlayHint: "For example Ctrl+Alt+O; preview works even when no task is running",
+      hotkeyConflictWarning: "Duplicates the start or stop shortcut: saving is allowed, but the combination may not register.",
+      hotkeyAction: { start: "Shortcut start task", stop: "Shortcut stop task" },
       autosave: "Changes are saved automatically",
     },
     about: {
@@ -640,6 +760,13 @@ const initialTasks: TaskItem[] = [
     status: "idle",
   },
   {
+    id: "journal",
+    name: "journal",
+    description: "",
+    enabled: false,
+    status: "idle",
+  },
+  {
     id: "blackjack",
     name: "blackjack",
     description: "",
@@ -670,6 +797,8 @@ const initialTasks: TaskItem[] = [
 ];
 const defaults: Settings = {
   tasks: { enabled: ["login_lobby"] },
+  journal: { ...defaultJournalRunSettings },
+  journal_view: { ...defaultJournalSettings },
   app: {
     language: "zh-CN",
     theme: "light",
@@ -696,11 +825,21 @@ const defaults: Settings = {
     executable_path: "",
     resolution: "1600x900",
     position: "top_right",
+    borderless_layout: false,
+    always_on_top: true,
+    focus_game_on_start: true,
+    refocus_game_when_running: true,
+    refocus_grace_sec: 1.0,
+    refocus_cooldown_sec: 3.0,
+    refocus_max_per_min: 10,
+    refocus_respect_user_switch: true,
     process_names: ["dwrg.exe", "IdentityV.exe"],
     title_contains: ["第五人格", "Identity V"],
     class_names: [],
   },
   capture: { backend: "wgc", idle_fps: 3, active_fps: 10 },
+  hotkeys: { ...DEFAULT_HOTKEYS },
+  overlay: { mode: "sidebar", always_on_top: true, reassert_sec: 1.0, interactive: false },
   vision: { template_threshold: 0.85, state_confirmation_count: 2 },
   automation: {
     login_platform: "android",
@@ -743,6 +882,48 @@ function taskCopy(task: TaskItem, language: Language) {
       task.id as keyof (typeof translations)["zh-CN"]["taskNames"]
     ] ?? [task.name, task.description]
   );
+}
+// The engine parses config.journal with JournalSettings.from_config; recognition
+// preferences live in journal_view and never cross the process boundary.
+function journalEngineConfig(journal?: JournalRunConfig): Record<string, unknown> {
+  return {
+    sec: journal?.sec ?? defaultJournalRunSettings.sec,
+    loop: journal?.loop ?? defaultJournalRunSettings.loop,
+    live_snap: journal?.live_snap ?? defaultJournalRunSettings.live_snap,
+    stage: journal?.stage ?? defaultJournalRunSettings.stage,
+    difficulty: "S0",
+    foreground_wait_sec: journal?.foreground_wait_sec ?? defaultJournalRunSettings.foreground_wait_sec,
+    foreground_wait_poll_sec: journal?.foreground_wait_poll_sec ?? defaultJournalRunSettings.foreground_wait_poll_sec,
+  };
+}
+export function engineSettingsPayload(settings: Settings): Record<string, unknown> {
+  const { journal: _journal, journal_view: _journalView, hotkeys: _hotkeys, ...rest } = settings;
+  return { ...rest, journal: journalEngineConfig(settings.journal) };
+}
+const JOURNAL_STAGES = ["observe", "dry_run", "short", "limited", "normal"] as const;
+function hydrateJournal(loaded: Settings): { run: JournalRunSettings; view: JournalSettings } {
+  const legacy = (loaded.journal ?? {}) as unknown as Record<string, unknown>;
+  // Old configs kept recognition preferences under journal; new configs use
+  // journal for the engine and journal_view for recognition.
+  const savedView = (loaded.journal_view ?? (legacy.season ? legacy : {})) as Partial<JournalSettings>;
+  const view = { ...defaultJournalSettings, ...savedView };
+  if (typeof legacy.view_difficulty === "string") view.difficulty = legacy.view_difficulty;
+  const stage = JOURNAL_STAGES.includes(legacy.stage as (typeof JOURNAL_STAGES)[number])
+    ? legacy.stage as JournalRunSettings["stage"]
+    : defaultJournalRunSettings.stage;
+  return {
+    run: {
+      sec: typeof legacy.sec === "number" ? legacy.sec : defaultJournalRunSettings.sec,
+      loop: typeof legacy.loop === "number" ? legacy.loop : defaultJournalRunSettings.loop,
+      live_snap: typeof legacy.live_snap === "boolean" ? legacy.live_snap : defaultJournalRunSettings.live_snap,
+      stage,
+      foreground_wait_sec: typeof legacy.foreground_wait_sec === "number"
+        ? legacy.foreground_wait_sec : defaultJournalRunSettings.foreground_wait_sec,
+      foreground_wait_poll_sec: typeof legacy.foreground_wait_poll_sec === "number"
+        ? legacy.foreground_wait_poll_sec : defaultJournalRunSettings.foreground_wait_poll_sec,
+    },
+    view,
+  };
 }
 
 function WindowTitleBar({ language }: { language: Language }) {
@@ -799,6 +980,7 @@ function WindowTitleBar({ language }: { language: Language }) {
 }
 
 export default function App() {
+  if (isOverlayWindow()) return <OverlayView />;
   const [page, setPage] = useState<Page>("dashboard");
   const [pagePhase, setPagePhase] = useState<"enter" | "leave" | "idle">(() =>
     window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "idle" : "enter");
@@ -823,12 +1005,15 @@ export default function App() {
   const enabledTaskIds = tasks.filter((task) => task.enabled).map((task) => task.id).join(",");
   const requestedTaskQueueRef = useRef<string[]>([]);
   const activeTaskIdRef = useRef<string | null>(null);
+  // Last task chosen on the Tasks page; global start falls back to journal.
+  const selectedTaskRef = useRef<string>("journal");
   const progressStagesRef = useRef(new Map<string, string>());
   const [taskControlEvent, setTaskControlEvent] = useState<TaskControlEvent>({
     revision: 0,
     type: "task_finished",
   });
   const [progress, setProgress] = useState<TaskProgress | null>(null);
+  const [journalProgress, setJournalProgress] = useState<JournalTaskProgress | null>(null);
   const [preflight, setPreflight] = useState<EngineEvent | null>(null);
   const originalStart = useRef<{label: string; command: Record<string, unknown>} | null>(null);
   const [preflightBusy, setPreflightBusy] = useState(false);
@@ -901,6 +1086,7 @@ export default function App() {
     useState<EngineEvent | null>(null);
   const [developerInputEnabled, setDeveloperInputEnabled] = useState(false);
   const [runtimeEvent, setRuntimeEvent] = useState<EngineEvent | null>(null);
+  const [overlayState, setOverlayState] = useState<OverlayRuntimeState | null>(null);
   const appendLog = useCallback(
     (level: LogLevel, message: string, source = "engine", important = false, persist = true, detailedOnly = false, details?: Record<string, unknown>) => {
       if (persist)
@@ -991,9 +1177,10 @@ export default function App() {
         taskStartRequest.current = true; setTaskStartPending(true);
         originalStart.current = {label, command};
       }
-      if (type === "start_task" && typeof command.task === "string")
+      if (type === "start_task" && typeof command.task === "string") {
+        selectedTaskRef.current = command.task;
         requestedTaskQueueRef.current = [command.task];
-      else if (type === "start_tasks" && Array.isArray(command.tasks))
+      } else if (type === "start_tasks" && Array.isArray(command.tasks))
         requestedTaskQueueRef.current = command.tasks.filter(
           (task): task is string => typeof task === "string",
         );
@@ -1049,6 +1236,7 @@ export default function App() {
           ),
         );
         setTasks(initialTasks.map((task) => ({ ...task, enabled: enabled.has(task.id) })));
+        const journalState = hydrateJournal(loaded);
         const hydrated: Settings = {
           ...defaults,
           ...loaded,
@@ -1057,13 +1245,21 @@ export default function App() {
           engine: { ...defaults.engine, ...loaded.engine },
           game_window: { ...defaults.game_window, ...loaded.game_window },
           capture: { ...defaults.capture, ...loaded.capture },
+          hotkeys: { ...DEFAULT_HOTKEYS, ...loaded.hotkeys },
+          overlay: { ...defaults.overlay, ...loaded.overlay },
           vision: { ...defaults.vision, ...loaded.vision },
           automation: { ...defaults.automation, ...loaded.automation },
           debug: { ...defaults.debug, ...loaded.debug },
+          journal: journalState.run,
+          journal_view: journalState.view,
         };
         persistedSettingsRef.current = JSON.stringify(hydrated);
-        const { journal: _journal, ...engineSettings } = hydrated;
-        savedEngineSettingsRef.current = JSON.stringify(engineSettings);
+        savedEngineSettingsRef.current = JSON.stringify(engineSettingsPayload(hydrated));
+        const legacyJournal = loaded.journal as unknown as Record<string, unknown> | undefined;
+        if (legacyJournal && (!loaded.journal_view || "season" in legacyJournal)) {
+          void bridge.saveSettings(hydrated).catch(() => undefined);
+          void bridge.sendEngineCommand({type: "reload_settings", settings: engineSettingsPayload(hydrated)}).catch(() => undefined);
+        }
         setSettings(hydrated);
         setSettingsLoaded(true);
         appendLog("info", hydrated.app.language === "zh-CN" ? "配置加载完成" : "Configuration loaded", "settings", true);
@@ -1082,8 +1278,10 @@ export default function App() {
           taskStartRequest.current = false; setTaskStartPending(false);
         }
         const current = translations[languageRef.current];
-        if (event.type === "task_started" && event.task_id)
+        if (event.type === "task_started" && event.task_id) {
+          selectedTaskRef.current = event.task_id;
           progressStagesRef.current.delete(event.task_id);
+        }
         const stageMessage = progressLog(event, current.progress.stages, progressStagesRef.current);
         if (event.source === "engine.lifecycle" && event.engine_status) {
           setSnapshot((previous) => ({ ...previous, status: event.engine_status }));
@@ -1266,6 +1464,8 @@ export default function App() {
           if (!requestedTaskQueueRef.current.includes(event.task_id))
             requestedTaskQueueRef.current = [event.task_id];
           setProgress({ taskId: event.task_id, stage: "running", role: null, completedCycles: 0 });
+          if (event.task_id === "journal")
+            setJournalProgress((current) => current ?? { task_id: "journal", stage: "prepare" });
         }
         if (event.type === "task_preflight") {
           setPreflight(event.ok === true && event.for_start === true ? null : event);
@@ -1293,6 +1493,8 @@ export default function App() {
             previous.completedCycles === nextProgress.completedCycles && previous.taskElapsed === nextProgress.taskElapsed && previous.stageElapsed === nextProgress.stageElapsed && previous.pauseReason === nextProgress.pauseReason && previous.nextAction === nextProgress.nextAction
               ? previous : nextProgress,
           );
+          if (feedback.task_id === "journal")
+            setJournalProgress({ ...(feedback as unknown as JournalTaskProgress), task_id: "journal" });
         }
         if (event.type === "task_started" && event.task_id)
           setTasks((current) =>
@@ -1354,6 +1556,44 @@ export default function App() {
     };
   }, [appendLog, refreshSnapshot, updateFrame, connectionAttempt]);
   useEffect(() => {
+    let dispose: (() => void) | undefined;
+    let disposed = false;
+    void bridge
+      .onHotkey(({ action }) => {
+        if (action !== "start" && action !== "stop") return;
+        const command = hotkeyCommand(action, engineStatusRef.current, selectedTaskRef.current);
+        if (!command) return;
+        const label = translations[languageRef.current].settings.hotkeyAction[action];
+        void sendEngineCommand(label, command);
+      })
+      .then((unlisten) => {
+        if (disposed) void unlisten();
+        else dispose = unlisten;
+      })
+      .catch((error) => appendLog("error", asMessage(error), "hotkeys"));
+    return () => {
+      disposed = true;
+      dispose?.();
+    };
+  }, [appendLog, sendEngineCommand]);
+  useEffect(() => {
+    let dispose: (() => void) | undefined;
+    let disposed = false;
+    void bridge
+      .onOverlayState(setOverlayState)
+      .then((unlisten) => {
+        if (disposed) void unlisten();
+        else dispose = unlisten;
+      })
+      .catch((error) => appendLog("error", asMessage(error), "overlay"));
+    // The setup-time event may fire before this listener exists; fetch the current state once.
+    void bridge.getOverlayState().then(setOverlayState).catch(() => undefined);
+    return () => {
+      disposed = true;
+      dispose?.();
+    };
+  }, [appendLog]);
+  useEffect(() => {
     if (!settingsLoaded || startupHandled.current) return;
     startupHandled.current = true;
     if (settings.app.launch_engine_on_start)
@@ -1387,12 +1627,31 @@ export default function App() {
           const nextSettings = { ...settings, tasks: { enabled: enabledTaskIds ? enabledTaskIds.split(",") : [] } };
           const serialized = JSON.stringify(nextSettings);
           if (persistedSettingsRef.current !== serialized) {
+            let hotkeysChanged = true;
+            try {
+              const previous = JSON.parse(persistedSettingsRef.current) as Settings;
+              hotkeysChanged =
+                JSON.stringify(previous.hotkeys) !== JSON.stringify(nextSettings.hotkeys);
+            } catch {
+              // No persisted snapshot yet; still confirm registration once.
+            }
             await bridge.saveSettings(nextSettings);
             persistedSettingsRef.current = serialized;
+            if (hotkeysChanged) {
+              try {
+                await bridge.reloadHotkeys();
+              } catch (error) {
+                const message =
+                  languageRef.current === "zh-CN"
+                    ? `全局快捷键注册失败：${asMessage(error)}`
+                    : `Global shortcut registration failed: ${asMessage(error)}`;
+                appendLog("error", message, "hotkeys");
+                if (!superseded) setNotice(message, true);
+              }
+            }
           }
           if (superseded) return;
-          const { journal: _journal, ...engineSettings } = nextSettings;
-          const serializedEngineSettings = JSON.stringify(engineSettings);
+          const serializedEngineSettings = JSON.stringify(engineSettingsPayload(nextSettings));
           const engineSettingsChanged = savedEngineSettingsRef.current !== serializedEngineSettings;
           if (
             engineSettingsChanged &&
@@ -1402,7 +1661,7 @@ export default function App() {
           ) {
             await bridge.sendEngineCommand({
               type: "reload_settings",
-              settings: nextSettings,
+              settings: engineSettingsPayload(nextSettings),
             });
           }
           savedEngineSettingsRef.current = serializedEngineSettings;
@@ -1514,7 +1773,7 @@ export default function App() {
     stop: () => { void lifecycle("stop"); },
     restart: () => { if (tasks.some(task => task.status !== "idle")) setRestartPrompt(true); else void lifecycle("restart"); },
   };
-  const journalRecognition = useJournalRecognition({ ...defaultJournalSettings, ...settings.journal }, page === "journal", settingsLoaded,
+  const journalRecognition = useJournalRecognition({ ...defaultJournalSettings, ...settings.journal_view }, page === "journal", settingsLoaded,
     () => {
       if (supportBusyRef.current || document.querySelector("dialog:modal:not(.journal-full-preview)")) {
         appendLog("info", language === "zh-CN" ? "识图未启动：请先关闭当前对话框或完成设置操作。" : "Recognition not started: close the dialog or finish the settings operation first.", "journal.recognition", true);
@@ -1526,7 +1785,7 @@ export default function App() {
       setPage("journal"); setPagePhase("idle");
       return true;
     }, message => setNotice(message, true), difficulty => {
-      setSettings(current => ({ ...current, journal: { ...defaultJournalSettings, ...current.journal, difficulty } }));
+      setSettings(current => ({ ...current, journal_view: { ...defaultJournalSettings, ...current.journal_view, difficulty } }));
     });
   const content = {
     dashboard: (
@@ -1536,6 +1795,7 @@ export default function App() {
         language={language}
         snapshot={snapshot}
         tasks={tasks}
+        logs={logs}
         onStart={actions.start}
         onStop={actions.stop}
         onRestart={actions.restart}
@@ -1557,9 +1817,10 @@ export default function App() {
     launcher: <GameLauncher language={language} appSettings={settings.app} onAppSettingsChange={(app) => setSettings((current) => ({...current, app}))} executablePath={settings.game_window.executable_path}
       onLog={(message) => appendLog("info", message, "launcher", true)}
       onExecutableChange={(executable_path) => setSettings((previous) => ({ ...previous, game_window: { ...previous.game_window, executable_path } }))} />,
-    journal: <Journal language={language} settings={{ ...defaultJournalSettings, ...settings.journal }} onSettingsChange={(journal) => setSettings((previous) => ({ ...previous, journal }))}
+    journal: <JournalPage language={language} settings={{ ...defaultJournalSettings, ...settings.journal_view }} onSettingsChange={(journal) => setSettings((previous) => ({ ...previous, journal_view: journal }))}
       onLog={message => appendLog("info", message, "journal.recognition", true)}
       recognition={journalRecognition.view} onRecognize={() => void journalRecognition.start()} onCancelRecognition={journalRecognition.cancel} shortcut={settings.app.recognition_hotkey} floorShortcut={settings.app.floor_hotkey}
+      journalEvent={journalProgress} journalStatus={tasks.find((task) => task.id === "journal")?.status ?? "idle"} onCommand={sendEngineCommand}
       onNotice={setNotice} />,
     runtime: (
       <Runtime
@@ -1589,6 +1850,7 @@ export default function App() {
     settings: (<SettingsPage
       language={language}
       onNotice={setNotice}
+      overlayState={overlayState}
       settings={{ ...settings, tasks: { enabled: enabledTaskIds ? enabledTaskIds.split(",") : [] } }}
       setSettings={value => { if (!supportBusyRef.current) setSettings(value); }}
       support={<SupportPanel language={language} taskActive={tasks.some(task => task.status === "running" || task.status === "paused")} onNotice={setNotice}
@@ -1602,21 +1864,21 @@ export default function App() {
             const next = {...settings, tasks: {enabled: enabledTaskIds ? enabledTaskIds.split(",") : []}};
             await bridge.saveSettings(next);
             persistedSettingsRef.current = JSON.stringify(next);
-            const {journal: _journal, ...engineSettings} = next;
-            const engineSerialized = JSON.stringify(engineSettings);
+            const engineSerialized = JSON.stringify(engineSettingsPayload(next));
             if (engineSerialized !== savedEngineSettingsRef.current && !["stopped", "starting", "stopping", "error"].includes(engineStatusRef.current)) {
-              await bridge.sendEngineCommand({type: "reload_settings", settings: next});
+              await bridge.sendEngineCommand({type: "reload_settings", settings: engineSettingsPayload(next)});
             }
             savedEngineSettingsRef.current = engineSerialized;
             await action();
           } finally { supportBusyRef.current = false; setSupportBusy(false); setSupportRevision(value => value + 1); }
         }}
         onRestored={restored => {
-          persistedSettingsRef.current = JSON.stringify(restored);
-          const {journal: _journal, ...engineSettings} = restored;
-          savedEngineSettingsRef.current = JSON.stringify(engineSettings);
-          setSettings(restored);
-          setTasks(current => current.map(task => ({...task, enabled: restored.tasks.enabled.includes(task.id), status: "idle"})));
+          const journalState = hydrateJournal(restored);
+          const hydrated = {...restored, hotkeys: {...DEFAULT_HOTKEYS, ...restored.hotkeys}, journal: journalState.run, journal_view: journalState.view};
+          persistedSettingsRef.current = JSON.stringify(hydrated);
+          savedEngineSettingsRef.current = JSON.stringify(engineSettingsPayload(hydrated));
+          setSettings(hydrated);
+          setTasks(current => current.map(task => ({...task, enabled: hydrated.tasks.enabled.includes(task.id), status: "idle"})));
           setProgress(null); setPreflight(null);
           void refreshSnapshot();
         }} />}
@@ -1639,10 +1901,6 @@ export default function App() {
         onFocus={() => {setSavedFocused(true); setSavedToast(value => value && {...value, leaving: false});}} onBlur={() => setSavedFocused(false)}><span className="saved-check" aria-hidden="true">✓</span>{language === "zh-CN" ? "设置已保存" : "Settings saved"}</div>}
       <main className="shell">
         <aside className="sidebar">
-          <div className="brand sidebar-card" title={t.about.name}>
-            <img className="brand-mark" src={appIcon} alt="" draggable={false} />
-            <span>{t.about.name}</span>
-          </div>
           <nav style={{ "--nav-index": visibleNav.findIndex((item) => item.id === page) } as CSSProperties}>
             {visibleNav.map((item) => (
               <button
@@ -1730,6 +1988,7 @@ function Dashboard({
   language,
   snapshot,
   tasks,
+  logs,
   onStart,
   onStop,
   onRestart,
@@ -1740,6 +1999,7 @@ function Dashboard({
   language: Language;
   snapshot: EngineSnapshot;
   tasks: TaskItem[];
+  logs: LogEntry[];
   onStart: () => void;
   onStop: () => void;
   onRestart: () => void;
@@ -1750,94 +2010,105 @@ function Dashboard({
   const state = engineState(snapshot);
   return (
     <>
-      <div className="hero-card">
-        <div>
-          <span className="eyebrow">{t.eyebrow}</span>
-          <h2>{stateLabel(state, language)}</h2>
-          <p>
-            {snapshot.taskStatus && snapshot.taskStatus !== "idle"
-              ? `${t.taskState}${statusLabel(snapshot.taskStatus as TaskItem["status"], language)}`
-              : t.noTask}
-          </p>
-        </div>
-        <div className="button-row">
-          <button
-            className="primary"
-            disabled={!!pending || !["stopped", "error"].includes(state)}
-            onClick={onStart}
-          >
-            {pending === "start" ? (language === "zh-CN" ? "启动中…" : "Starting…") : t.start}
-          </button>
-          <button
-            disabled={pending === "stop" || (state === "stopped" && !pending) || state === "stopping"}
-            onClick={onStop}
-          >
-            {pending === "stop" ? (language === "zh-CN" ? "停止中…" : "Stopping…") : t.stop}
-          </button>
-          <button disabled={!!pending || state === "starting" || state === "stopping"} onClick={onRestart}>{pending === "restart" ? (language === "zh-CN" ? "重启中…" : "Restarting…") : t.restart}</button>
-        </div>
-      </div>
-      <div className="stat-grid">
-        <Stat
-          label={t.process}
-          value={snapshot.pid ? `#${snapshot.pid}` : t.notStarted}
-        />
-        <Stat
-          label={t.heartbeat}
-          value={
-            snapshot.heartbeatAgeSeconds == null
-              ? "—"
-              : `${snapshot.heartbeatAgeSeconds.toFixed(1)} s`
-          }
-        />
-        <Stat
-          label={t.enabledTasks}
-          value={String(tasks.filter((task) => task.enabled).length)}
-        />
-        <Stat label={t.version} value={snapshot.engineVersion ?? "—"} />
-      </div>
-      <div className="two-column">
-        <section className="panel">
-          <div className="panel-title">
+      <div className="overview">
+        <section className="panel overview-main">
+          <header className="overview-head">
+            <span className="eyebrow">{t.eyebrow}</span>
+            <h2>{stateLabel(state, language)}</h2>
+            <p>
+              {snapshot.taskStatus && snapshot.taskStatus !== "idle"
+                ? `${t.taskState}${statusLabel(snapshot.taskStatus as TaskItem["status"], language)}`
+                : t.noTask}
+            </p>
+          </header>
+          <dl className="overview-stats">
             <div>
-              <h3>{t.overview}</h3>
-              <p>{t.overviewHint}</p>
+              <dt>{t.process}</dt>
+              <dd>{snapshot.pid ? `#${snapshot.pid}` : t.notStarted}</dd>
             </div>
-            <button className="link-button" onClick={() => onNavigate("tasks")}>
-              {t.manage}
-            </button>
-          </div>
-          <div className="task-summary">
-            {tasks.map((task) => (
-              <div key={task.id} className="summary-row">
-                <span className={`task-indicator ${task.status}`} />
-                <span>{taskCopy(task, language)[0]}</span>
-                <small>{statusLabel(task.status, language)}</small>
+            <div>
+              <dt>{t.heartbeat}</dt>
+              <dd>{snapshot.heartbeatAgeSeconds == null ? "—" : `${snapshot.heartbeatAgeSeconds.toFixed(1)} s`}</dd>
+            </div>
+            <div>
+              <dt>{t.enabledTasks}</dt>
+              <dd>{String(tasks.filter((task) => task.enabled).length)}</dd>
+            </div>
+            <div>
+              <dt>{t.version}</dt>
+              <dd>{snapshot.engineVersion ?? "—"}</dd>
+            </div>
+          </dl>
+          <div className="overview-block">
+            <div className="panel-title">
+              <div>
+                <h3>{t.overview}</h3>
+                <p>{t.overviewHint}</p>
               </div>
-            ))}
-          </div>
-        </section>
-        <section className="panel task-progress" aria-label={progressCopy.title}>
-          <div className="panel-title"><h3>{progressCopy.title}</h3></div>
-          {progress ? <div className="task-progress-details">
+              <button className="link-button" onClick={() => onNavigate("tasks")}>
+                {t.manage}
+              </button>
+            </div>
+            <div className="task-summary">
+              {tasks.map((task) => (
+                <div key={task.id} className="summary-row">
+                  <span className={`task-indicator ${task.status}`} />
+                  <span>{taskCopy(task, language)[0]}</span>
+                  <small>{statusLabel(task.status, language)}</small>
+                </div>
+              ))}
+            </div>
+            {progress && <div className="overview-progress">
               <strong>{taskCopy(initialTasks.find((task) => task.id === progress.taskId) ?? initialTasks[0], language)[0]}</strong>
               <small className="progress-stage" key={`${progress.taskId}:${progress.stage}:${progress.result ?? ""}`} aria-live="polite">{progress.result ? (progressCopy.results[progress.result as keyof typeof progressCopy.results] ?? progress.result) : (progressCopy.stages[progress.stage as keyof typeof progressCopy.stages] ?? progress.stage)}</small>
-              <small>{progressCopy.cycles}: {progress.completedCycles} · {progressCopy.role}: {progress.role ? progressCopy[progress.role] : progressCopy.unknown}</small>
-              <small>{language === "zh-CN" ? "有效用时" : "Active time"}: {Math.floor(progress.taskElapsed ?? 0)}s · {language === "zh-CN" ? "本阶段" : "Stage"}: {Math.floor(progress.stageElapsed ?? 0)}s</small>
+              <small>{progressCopy.cycles}: {progress.completedCycles} · {progressCopy.role}: {progress.role ? progressCopy[progress.role] : progressCopy.unknown} · {Math.floor(progress.taskElapsed ?? 0)}s</small>
               {progress.pauseReason && <small>{language === "zh-CN" ? "暂停原因：" : "Paused: "}{progressCopy.results[progress.pauseReason as keyof typeof progressCopy.results] ?? (progress.pauseReason === "user_paused" ? (language === "zh-CN" ? "手动暂停" : "Paused by user") : progress.pauseReason)}</small>}
               {!progress.result && <small>{language === "zh-CN" ? "下一步：" : "Next: "}{({review_and_resume: ["检查原因后恢复任务", "Review the cause, then resume"], recover_window: ["等待窗口恢复", "Wait for window recovery"], wait_for_screen: ["等待目标画面并确认", "Wait for and confirm the expected screen"], observe_match: ["继续识别对局状态", "Continue observing the match"], recognize_and_continue: ["识别画面后继续", "Recognize the screen and continue"]}[progress.nextAction ?? "recognize_and_continue"] ?? ["等待识别结果", "Wait for recognition"])[language === "zh-CN" ? 0 : 1]}</small>}
-          </div> : <p>{language === "zh-CN" ? "暂无任务记录。开始任务后，这里会显示当前阶段和用时。" : "No task activity yet. Start a task to see its stage and timing here."}</p>}
+            </div>}
+          </div>
         </section>
+
+        <aside className="overview-side">
+          <section className="panel overview-log">
+            <div className="panel-title">
+              <div>
+                <h3>{t.logs}</h3>
+                <p>{t.logsHint}</p>
+              </div>
+              <button className="link-button" onClick={() => onNavigate("logs")}>
+                {t.viewLogs}
+              </button>
+            </div>
+            <ol className="log-peek">
+              {logs.length ? logs.slice(-7).reverse().map((entry) => (
+                <li key={entry.id} className={`log-peek-row ${entry.level}`}>
+                  <time>{entry.at}</time>
+                  <span>{messageLanguage(entry.message, language)}</span>
+                </li>
+              )) : <li className="log-peek-empty">{t.noLogs}</li>}
+            </ol>
+          </section>
+          <div className="overview-actions">
+            <button
+              className="primary"
+              disabled={!!pending || !["stopped", "error"].includes(state)}
+              onClick={onStart}
+            >
+              {pending === "start" ? (language === "zh-CN" ? "启动中…" : "Starting…") : t.start}
+            </button>
+            <button
+              disabled={pending === "stop" || (state === "stopped" && !pending) || state === "stopping"}
+              onClick={onStop}
+            >
+              {pending === "stop" ? (language === "zh-CN" ? "停止中…" : "Stopping…") : t.stop}
+            </button>
+            <button disabled={!!pending || state === "starting" || state === "stopping"} onClick={onRestart}>
+              {pending === "restart" ? (language === "zh-CN" ? "重启中…" : "Restarting…") : t.restart}
+            </button>
+          </div>
+        </aside>
       </div>
     </>
-  );
-}
-function Stat({ label, value }: { label: string; value: string }) {
-  return (
-    <section className="stat">
-      <span>{label}</span>
-      <strong>{value}</strong>
-    </section>
   );
 }
 function Tasks({
@@ -1874,8 +2145,11 @@ function Tasks({
     afterRevision: number;
     taskId?: string;
   } | null>(null);
+  const [overlayVisible, setOverlayVisible] = useState(false);
   const updateAutomation = (patch: Partial<Settings["automation"]>) =>
     setSettings({ ...settings, automation: { ...settings.automation, ...patch } });
+  const updateJournal = (patch: Partial<JournalRunSettings>) =>
+    setSettings({ ...settings, journal: { ...defaultJournalRunSettings, ...settings.journal, ...patch } });
   const timingFields = [
     ["screenshot_after_click_ms", labels.screenshotDelay, 0, 10000],
     ["click_after_detection_ms", labels.clickDelay, 0, 10000],
@@ -1922,6 +2196,14 @@ function Tasks({
           <p>{t.hint}</p>
         </div>
         <div className="button-row"><button
+          type="button"
+          aria-pressed={overlayVisible}
+          title={t.overlayToggleHint}
+          disabled={commandPending || (settings.overlay?.mode ?? "sidebar") === "off"}
+          onClick={() => void bridge.toggleOverlay().then(setOverlayVisible).catch(() => setOverlayVisible(false))}
+        >
+          {t.overlayToggle}
+        </button><button
           className="primary"
           disabled={!enabledTasks.length || hasActiveTask || commandPending}
           onClick={() => void startFirst()}
@@ -2009,7 +2291,21 @@ function Tasks({
               ref={(element) => element?.toggleAttribute("inert", editingTask !== task.id)} aria-hidden={editingTask !== task.id}>
               <div><section id={`editor-${task.id}`} className="task-editor panel">
               <h3>{name} · {t.edit}</h3>
-              {task.id === "login_lobby" ? <>
+              {task.id === "journal" ? <>
+                <label>{labels.journalSec}
+                  <NumberInput language={language} min="30" max="3600" step="30" value={settings.journal?.sec ?? defaultJournalRunSettings.sec} onValue={sec => updateJournal({sec})} />
+                </label>
+                <label>{labels.journalLoop}
+                  <NumberInput language={language} min="1" max="10" value={settings.journal?.loop ?? defaultJournalRunSettings.loop} onValue={loop => updateJournal({loop})} />
+                </label>
+                <div className="task-toggle"><span>{labels.journalLiveSnap}</span>
+                  <label className="switch">
+                    <input type="checkbox" aria-label={labels.journalLiveSnap} checked={settings.journal?.live_snap ?? false} onChange={event => updateJournal({live_snap: event.target.checked})} />
+                    <span />
+                  </label>
+                </div>
+                <p>{labels.journalRunHint}</p>
+              </> : task.id === "login_lobby" ? <>
                 <label>{labels.loginPlatform}
                   <select value={settings.automation.login_platform} onChange={(event) => updateAutomation({ login_platform: event.target.value as Settings["automation"]["login_platform"] })}>
                     <option value="android">{labels.android}</option>
@@ -2023,7 +2319,12 @@ function Tasks({
                   <NumberInput language={language} min={min} max={max} value={settings.automation[key]} onValue={value => updateAutomation({[key]: value})} />
                 </label>)}
               </> : <>
-                <label className="check-label"><input type="checkbox" checked={settings.automation[loopKey]} onChange={(event) => updateAutomation({ [loopKey]: event.target.checked })} />{t.infiniteLoop}</label>
+                <div className="task-toggle"><span>{t.infiniteLoop}</span>
+                  <label className="switch">
+                    <input type="checkbox" aria-label={t.infiniteLoop} checked={settings.automation[loopKey]} onChange={(event) => updateAutomation({ [loopKey]: event.target.checked })} />
+                    <span />
+                  </label>
+                </div>
                 {task.id === "blackjack" && <label>{t.cameraScale}
                   <NumberInput language={language} min="20" max="300" value={settings.automation.camera_turn_scale_percent} onValue={camera_turn_scale_percent => updateAutomation({camera_turn_scale_percent})} />
                 </label>}
@@ -2128,6 +2429,7 @@ function Debug({
   setNotice: (value: string, error?: boolean, details?: string) => void;
 }) {
   const t = translations[language].debug;
+  const [tab, setTab] = useState<"capture" | "dev">("capture");
   const [templateName, setTemplateName] = useState("test/mock_template.pgm");
   const [busy, setBusy] = useState<string | null>(null);
   const request = async (label: string, action: () => Promise<unknown>, waitsForResult = false) => {
@@ -2163,7 +2465,7 @@ function Debug({
       ] ?? reason,
   );
   return (
-    <div className="debug-grid">
+    <div className="debug-page">
       {diagnosticError && (
         <section className="diagnostic-error" role="alert">
           <strong>{t.errorTitle}</strong>
@@ -2175,201 +2477,105 @@ function Debug({
           )}
         </section>
       )}
-      <section className="panel">
-        <h2>{t.gameWindow}</h2>
-        <p>{t.gameWindowHint}</p>
-        <button
-          className="primary"
-          disabled={Boolean(busy)}
-          onClick={() => void request(t.detectWindow, bridge.detectWindow, true)}
-        >
-          {busy === t.detectWindow ? (language === "zh-CN" ? "检查中…" : "Checking…") : t.detect}
-        </button>
-        {windowInfo && (
-          <dl className="key-values">
-            <dt>{t.status}</dt>
-            <dd>{windowInfo.found ? t.found : t.notFound}</dd>
-            <dt>{t.title}</dt>
-            <dd>{windowInfo.title || dash}</dd>
-            <dt>{t.process}</dt>
-            <dd>
-              {[
-                windowInfo.process_name,
-                windowInfo.process_id && `#${windowInfo.process_id}`,
-              ]
-                .filter(Boolean)
-                .join(" ") || dash}
-            </dd>
-            <dt>{t.className}</dt>
-            <dd>{windowInfo.class_name || dash}</dd>
-            <dt>{t.clientRect}</dt>
-            <dd>
-              {windowInfo.client_rect
-                ? `(${windowInfo.client_rect.left ?? "?"}, ${windowInfo.client_rect.top ?? "?"}) · ${windowInfo.client_rect.width ?? "?"} × ${windowInfo.client_rect.height ?? "?"}`
-                : dash}
-            </dd>
-            <dt>{t.dpi}</dt>
-            <dd>
-              {windowInfo.dpi_scale == null ? dash : `${windowInfo.dpi_scale}×`}
-            </dd>
-            <dt>{t.windowState}</dt>
-            <dd>
-              {windowInfo.is_foreground == null &&
-              windowInfo.is_minimized == null
-                ? dash
-                : `${windowInfo.is_foreground ? t.foreground : t.background} · ${windowInfo.is_minimized ? t.minimized : t.restored}`}
-            </dd>
-            <dt>{t.responding}</dt>
-            <dd>
-              {windowInfo.is_responding == null
-                ? dash
-                : windowInfo.is_responding
-                  ? t.responsive
-                  : t.unresponsive}
-            </dd>
-            <dt>{t.matchReasons}</dt>
-            <dd>
-              {matchReasons?.length
-                ? matchReasons.join(language === "zh-CN" ? "、" : ", ")
-                : dash}
-            </dd>
-            <dt>{t.captureBackend}</dt>
-            <dd>{windowInfo.capture_backend ?? dash}</dd>
-            <dt>{t.configuredBackend}</dt>
-            <dd>{windowInfo.capture_backend_configured ?? dash}</dd>
-            <dt>{t.captureNote}</dt>
-            <dd>{windowInfo.capture_last_error ?? dash}</dd>
-            <dt>{t.requestId}</dt>
-            <dd>{windowInfo.request_id ?? dash}</dd>
-          </dl>
-        )}
-      </section>
-      <section className="panel">
-        <h2>{t.preview}</h2>
-        <p>{t.previewHint}</p>
-        <button
-          disabled={Boolean(busy)}
-          onClick={() => void request(t.captureFrame, bridge.captureFrame, true)}
-        >
-          {busy === t.captureFrame ? (language === "zh-CN" ? "捕获中…" : "Capturing…") : t.capture}
-        </button>
-        <div className="preview">
-          {frame?.imageUrl ? (
-            <img src={frame.imageUrl} alt={t.captureAlt} />
-          ) : frame ? (
-            <span>
-              {frame.width} × {frame.height}
-              <br />
-              {frame.source ?? "unknown"}
-              <br />
-              <small>{frame.path}</small>
-            </span>
-          ) : (
-            <span>{t.noFrame}</span>
-          )}
-        </div>
-        {frame && (
-          <dl className="key-values capture-details">
-            <dt>{t.resolution}</dt>
-            <dd>
-              {frame.width ?? "?"} × {frame.height ?? "?"}
-            </dd>
-            <dt>{t.captureBackend}</dt>
-            <dd>{frame.source ?? dash}</dd>
-            <dt>{t.filePath}</dt>
-            <dd>{frame.path ?? dash}</dd>
-            <dt>{t.capturedAt}</dt>
-            <dd>{frame.captured_at ?? dash}</dd>
-            <dt>{t.duration}</dt>
-            <dd>
-              {frame.capture_ms == null
-                ? dash
-                : `${frame.capture_ms.toFixed(1)} ms`}
-            </dd>
-            <dt>{t.fileSize}</dt>
-            <dd>
-              {frame.file_size == null
-                ? dash
-                : `${(frame.file_size / 1024).toFixed(1)} KiB`}
-            </dd>
-            <dt>{t.captureRegion}</dt>
-            <dd>
-              {frame.region
-                ? `(${frame.region.left ?? "?"}, ${frame.region.top ?? "?"}) · ${frame.region.width ?? "?"} × ${frame.region.height ?? "?"}`
-                : dash}
-            </dd>
-            <dt>{t.windowHandle}</dt>
-            <dd>
-              {frame.hwnd == null ? dash : `0x${frame.hwnd.toString(16)}`}
-            </dd>
-            <dt>{t.requestId}</dt>
-            <dd>{frame.request_id ?? dash}</dd>
-          </dl>
-        )}
-      </section>
-      <section className="panel">
-        <h2>{t.template}</h2>
-        <p>{t.templateHint}</p>
-        <label>
-          {t.templatePath}
-          <input
-            value={templateName}
-            onChange={(event) => setTemplateName(event.target.value)}
-            placeholder={t.templatePlaceholder}
-          />
-        </label>
-        <button
-          disabled={Boolean(busy) || !templateName.trim()}
-          onClick={() =>
-            void request(t.testTemplateRequest, () =>
-              bridge.testTemplate(templateName.trim()),
-            )
-          }
-        >
-          {t.testTemplate}
-        </button>
-        {templateMatch && (
-          <dl className="key-values">
-            <dt>{t.template}</dt>
-            <dd>{templateMatch.template ?? dash}</dd>
-            <dt>{t.result}</dt>
-            <dd>{templateMatch.found ? t.matched : t.unmatched}</dd>
-            <dt>{t.confidence}</dt>
-            <dd>{templateMatch.confidence?.toFixed(3) ?? dash}</dd>
-          </dl>
-        )}
-      </section>
-      <section className="panel">
-        <h2>{t.input}</h2>
-        <p>
-          {t.inputHint}
-          {developerInputEnabled ? t.enabled : t.disabled}.
+      <div className="debug-tabs" role="tablist" aria-label={language === "zh-CN" ? "诊断视图" : "Diagnostics views"}>
+        <button type="button" role="tab" aria-selected={tab === "capture"} className={`debug-tab${tab === "capture" ? " is-active" : ""}`} onClick={() => setTab("capture")}>{language === "zh-CN" ? "捕捉诊断" : "Capture"}</button>
+        <button type="button" role="tab" aria-selected={tab === "dev"} className={`debug-tab${tab === "dev" ? " is-active" : ""}`} onClick={() => setTab("dev")}>{language === "zh-CN" ? "开发工具" : "Developer tools"}</button>
+      </div>
+      {tab === "capture" && <>
+      <div className="debug-toolbar">
+        <p className={`debug-status${windowInfo?.found ? " is-found" : ""}`}>
+          <i className="debug-dot" aria-hidden="true" />
+          {windowInfo ? <>
+            <b>{windowInfo.found ? t.found : t.notFound}</b>
+            <span className="debug-sep">/</span>{windowInfo.title || dash}
+            <span className="debug-sep">/</span>{[windowInfo.process_name, windowInfo.process_id && `#${windowInfo.process_id}`].filter(Boolean).join(" ") || dash}
+            <span className="debug-sep">/</span>{windowInfo.client_rect ? `${windowInfo.client_rect.width ?? "?"} × ${windowInfo.client_rect.height ?? "?"}` : dash}
+          </> : <b>{language === "zh-CN" ? "尚未检测窗口" : "No window detected"}</b>}
         </p>
-        <div className="button-row">
-          <button
-            disabled={Boolean(busy)}
-            onClick={() =>
-              void sendInput(t.clickTest, { type: "click", x: 100, y: 100 })
-            }
-          >
-            {t.testClick}
-          </button>
-          <button
-            disabled={Boolean(busy)}
-            onClick={() =>
-              void sendInput(t.keyTest, { type: "press", key: "esc" })
-            }
-          >
-            {t.testEsc}
-          </button>
+        <div className="debug-actions">
+          <button type="button" className="ghost" disabled={Boolean(busy)} onClick={() => void request(t.detectWindow, bridge.detectWindow, true)}>{busy === t.detectWindow ? (language === "zh-CN" ? "检查中…" : "Checking…") : t.detect}</button>
+          <button type="button" className="primary" disabled={Boolean(busy)} onClick={() => void request(t.captureFrame, bridge.captureFrame, true)}>{busy === t.captureFrame ? (language === "zh-CN" ? "捕获中…" : "Capturing…") : t.capture}</button>
         </div>
-        {lastPlannedAction && (
-          <dl className="key-values">
-            <dt>{t.lastAction}</dt>
-            <dd>{lastPlannedAction.action ?? dash}</dd>
-          </dl>
-        )}
+      </div>
+      <section className="debug-card">
+        <div className="debug-card-head">
+          <h2>{t.preview}</h2>
+          <span>{frame ? <>{language === "zh-CN" ? "最近一帧" : "Latest frame"} <b>{frame.captured_at ?? dash}</b></> : (language === "zh-CN" ? "尚未捕获" : "No frame yet")}</span>
+        </div>
+        <div className="debug-card-body">
+          <div className={`debug-stage${frame?.imageUrl ? " has-frame" : ""}`}>
+            {frame?.imageUrl ? <img src={frame.imageUrl} alt={t.captureAlt} />
+              : frame ? <span>{frame.width} × {frame.height}<small>{frame.source ?? "unknown"} · {frame.path}</small></span>
+              : <span className="debug-empty"><b>{t.noFrame}</b><small>{language === "zh-CN" ? "捕获后在这里显示 16:9 游戏画面" : "The captured 16:9 frame appears here"}</small></span>}
+          </div>
+          <aside className="debug-facts">
+            <dl><dt>{t.resolution}</dt><dd>{frame ? `${frame.width ?? "?"} × ${frame.height ?? "?"}` : dash}</dd></dl>
+            <dl><dt>{t.duration}</dt><dd>{frame?.capture_ms == null ? dash : `${frame.capture_ms.toFixed(1)} ms`}</dd></dl>
+            <dl><dt>{t.fileSize}</dt><dd>{frame?.file_size == null ? dash : `${(frame.file_size / 1024).toFixed(1)} KiB`}</dd></dl>
+            <dl><dt>{t.captureBackend}</dt><dd>{frame?.source ?? dash}</dd></dl>
+            <div className="debug-path">
+              <span>{t.filePath}</span>
+              <code>{frame?.path ?? dash}</code>
+              <div className="debug-path-actions">
+                <button type="button" disabled={!frame?.path} onClick={() => { void bridge.openScreenshotsDirectory().catch(() => undefined); }}>{language === "zh-CN" ? "打开目录" : "Open folder"}</button>
+                <button type="button" disabled={!frame?.path} onClick={() => { if (frame?.path) void navigator.clipboard?.writeText(frame.path).then(() => setNotice(language === "zh-CN" ? "路径已复制" : "Path copied")).catch(() => undefined); }}>{language === "zh-CN" ? "复制路径" : "Copy path"}</button>
+              </div>
+            </div>
+          </aside>
+        </div>
       </section>
+      {windowInfo && <details className="debug-drawer">
+        <summary>
+          <span className="debug-drawer-title">{t.gameWindow}</span>
+          <span className="debug-drawer-summary">{windowInfo ? [windowInfo.title || dash, [windowInfo.process_name, windowInfo.process_id && `#${windowInfo.process_id}`].filter(Boolean).join(" "), windowInfo.is_foreground == null ? "" : windowInfo.is_foreground ? t.foreground : t.background, windowInfo.client_rect ? `${windowInfo.client_rect.width ?? "?"} × ${windowInfo.client_rect.height ?? "?"}` : ""].filter(Boolean).join(" · ") : (language === "zh-CN" ? "尚未检测" : "Not detected yet")}</span>
+          <i className="debug-drawer-caret" aria-hidden="true" />
+        </summary>
+        {windowInfo && <dl className="debug-spec">
+          <div><dt>{t.title}</dt><dd>{windowInfo.title || dash}</dd></div>
+          <div><dt>{t.process}</dt><dd>{[windowInfo.process_name, windowInfo.process_id && `#${windowInfo.process_id}`].filter(Boolean).join(" ") || dash}</dd></div>
+          <div><dt>{t.className}</dt><dd>{windowInfo.class_name || dash}</dd></div>
+          <div><dt>{t.clientRect}</dt><dd>{windowInfo.client_rect ? `(${windowInfo.client_rect.left ?? "?"}, ${windowInfo.client_rect.top ?? "?"}) · ${windowInfo.client_rect.width ?? "?"} × ${windowInfo.client_rect.height ?? "?"}` : dash}</dd></div>
+          <div><dt>{t.dpi}</dt><dd>{windowInfo.dpi_scale == null ? dash : `${windowInfo.dpi_scale}×`}</dd></div>
+          <div><dt>{t.windowState}</dt><dd>{windowInfo.is_foreground == null && windowInfo.is_minimized == null ? dash : `${windowInfo.is_foreground ? t.foreground : t.background} · ${windowInfo.is_minimized ? t.minimized : t.restored}`}</dd></div>
+          <div><dt>{t.responding}</dt><dd>{windowInfo.is_responding == null ? dash : windowInfo.is_responding ? t.responsive : t.unresponsive}</dd></div>
+          <div><dt>{t.matchReasons}</dt><dd>{matchReasons?.length ? matchReasons.join(language === "zh-CN" ? "、" : ", ") : dash}</dd></div>
+          <div><dt>{t.captureBackend}</dt><dd>{windowInfo.capture_backend ?? dash}</dd></div>
+          <div><dt>{t.configuredBackend}</dt><dd>{windowInfo.capture_backend_configured ?? dash}</dd></div>
+          <div><dt>{t.captureNote}</dt><dd>{windowInfo.capture_last_error ?? dash}</dd></div>
+          <div><dt>{t.requestId}</dt><dd>{windowInfo.request_id ?? dash}</dd></div>
+        </dl>}
+      </details>}
+      </>}
+      {tab === "dev" && <section className="debug-card debug-dev">
+        <div className="debug-dev-cols">
+          <div className="debug-dev-col">
+            <h3>{t.template}</h3>
+            <p>{t.templateHint}</p>
+            <div className="debug-dev-field">
+              <input value={templateName} onChange={(event) => setTemplateName(event.target.value)} placeholder={t.templatePlaceholder} aria-label={t.templatePath} />
+              <button type="button" className="primary" disabled={Boolean(busy) || !templateName.trim()} onClick={() => void request(t.testTemplateRequest, () => bridge.testTemplate(templateName.trim()))}>{t.testTemplate}</button>
+            </div>
+            {templateMatch && <div className="debug-dev-result">
+              <span>{t.result}</span>
+              <b>{templateMatch.found ? t.matched : t.unmatched}</b>
+              <span>{t.confidence} {templateMatch.confidence?.toFixed(3) ?? dash}</span>
+              <code>{templateMatch.template ?? dash}</code>
+            </div>}
+          </div>
+          <div className="debug-dev-col">
+            <h3>{t.input}</h3>
+            <p>{t.inputHint}{developerInputEnabled ? t.enabled : t.disabled}。</p>
+            <div className="debug-dev-buttons">
+              <button type="button" disabled={Boolean(busy)} onClick={() => void sendInput(t.clickTest, { type: "click", x: 100, y: 100 })}>{t.testClick}</button>
+              <button type="button" disabled={Boolean(busy)} onClick={() => void sendInput(t.keyTest, { type: "press", key: "esc" })}>{t.testEsc}</button>
+            </div>
+            {lastPlannedAction && <div className="debug-dev-result">
+              <span>{t.lastAction}</span>
+              <code>{lastPlannedAction.action ?? dash}</code>
+            </div>}
+          </div>
+        </div>
+      </section>}
     </div>
   );
 }
@@ -2471,18 +2677,49 @@ const Logs = memo(function Logs({
     </section>
   );
 });
-function SettingsPage({
+type OverlayStateCopy = {
+  overlayStateVisible: string;
+  overlayStateVisibleManual: string;
+  overlayStateHiddenTaskInactive: string;
+  overlayStateHiddenManualOff: string;
+  overlayStateHiddenModeOff: string;
+  overlayStateHiddenUnavailable: string;
+  overlayStateUnknown: string;
+};
+
+/** Maps the Rust `overlay_state` event to the bilingual status line. */
+export function overlayStateText(
+  state: OverlayRuntimeState | null | undefined,
+  mode: Settings["overlay"]["mode"] | undefined,
+  t: OverlayStateCopy,
+): string {
+  if (state?.visible) {
+    return state.reason === "manual_on" ? t.overlayStateVisibleManual : t.overlayStateVisible;
+  }
+  if (!state) return mode === "off" ? t.overlayStateHiddenModeOff : t.overlayStateUnknown;
+  switch (state.reason) {
+    case "mode_off": return t.overlayStateHiddenModeOff;
+    case "manual_off": return t.overlayStateHiddenManualOff;
+    case "manual_on":
+    case "task_active": return t.overlayStateHiddenUnavailable;
+    case "task_inactive": return t.overlayStateHiddenTaskInactive;
+    default: return t.overlayStateUnknown;
+  }
+}
+export function SettingsPage({
   language,
   settings,
   setSettings,
   support,
   onNotice,
+  overlayState,
 }: {
   language: Language;
   settings: Settings;
   setSettings: (value: Settings) => void;
   support: ReactNode;
   onNotice: (message: string, error?: boolean, details?: string) => void;
+  overlayState?: OverlayRuntimeState | null;
 }) {
   const t = translations[language].settings;
   const [settingsActionBusy, setSettingsActionBusy] = useState(false);
@@ -2505,11 +2742,23 @@ function SettingsPage({
     setSettings({ ...settings, capture: { ...settings.capture, ...patch } });
   const updateVision = (patch: Partial<Settings["vision"]>) =>
     setSettings({ ...settings, vision: { ...settings.vision, ...patch } });
+  const updateOverlay = (patch: Partial<Settings["overlay"]>) =>
+    setSettings({
+      ...settings,
+      overlay: { ...defaults.overlay, ...settings.overlay, ...patch },
+    });
+  const updateHotkeys = (patch: Partial<Settings["hotkeys"]>) =>
+    setSettings({
+      ...settings,
+      hotkeys: { ...DEFAULT_HOTKEYS, ...settings.hotkeys, ...patch },
+    });
+  const overlayHotkeyWarning = overlayHotkeyConflict(settings.hotkeys);
   return (
     <section className="settings-form">
       <section className="panel">
         <h2>{t.general}</h2>
         <p>{t.generalHint}</p>
+        <SettingGroup>
         <SettingRow icon="theme" title={t.theme} description={language === "zh-CN" ? "设置助手界面的外观" : "Choose the appearance of the assistant."} language={language}>
           <select
             value={settings.app.theme}
@@ -2541,17 +2790,35 @@ function SettingsPage({
         <SettingRow icon="scale" title={language === "zh-CN" ? "界面缩放" : "Interface scale"} description={language === "zh-CN" ? "调整文字与控件的显示大小" : "Adjust the size of text and controls."} language={language}>
           <select value={settings.app.ui_scale_percent} onChange={(event) => updateApp({ ui_scale_percent: Number(event.target.value) })}>{[75, 90, 100, 110, 125, 150].map((scale) => <option key={scale} value={scale}>{scale}%</option>)}</select>
         </SettingRow>
-        <SettingRow icon="window" title={language === "zh-CN" ? "恢复窗口默认大小" : "Restore default window size"} description={language === "zh-CN" ? "恢复助手窗口为 1000 × 680，不改变界面缩放" : "Restore the assistant to 1000 × 680 without changing interface scale."} language={language}>
+        <SettingRow icon="window" title={language === "zh-CN" ? "恢复窗口默认大小" : "Restore default window size"} description={language === "zh-CN" ? "恢复助手窗口为 1280 × 840，不改变界面缩放" : "Restore the assistant to 1280 × 840 without changing interface scale."} language={language}>
           <button disabled={settingsActionBusy || !isTauri()} onClick={() => void desktopAction(bridge.resetWindowSize)}>{language === "zh-CN" ? "恢复默认" : "Restore default"}</button>
         </SettingRow>
         <SettingRow icon="keyboard" title={language === "zh-CN" ? "启动 / 停止引擎快捷键" : "Start / stop engine shortcut"} description={language === "zh-CN" ? "在任何窗口中使用此快捷键切换引擎状态" : "Toggle the engine from any window."} language={language}>
           <select value={settings.app.engine_hotkey} onChange={(event) => updateApp({ engine_hotkey: event.target.value })}>{Array.from({ length: 12 }, (_, index) => `F${index + 1}`).map((key) => <option key={key} disabled={key === settings.app.recognition_hotkey || key === settings.app.floor_hotkey}>{key}</option>)}</select>
         </SettingRow>
+        </SettingGroup>
+        <SettingGroup>
+        <h3 className="setting-group-title">{t.globalHotkeys}</h3>
+        <p className="setting-group-hint">{t.globalHotkeysHint}</p>
         <SettingRow icon="keyboard" title={language === "zh-CN" ? "地图识别快捷键" : "Map recognition shortcut"} description={language === "zh-CN" ? "仅在游戏前台响应，保留原按键，不切走游戏焦点。先在手记中选择赛季、难度与显示方式。" : "Works only while the game is foreground; preserves game input and focus. Select the season, difficulty and display in Journal first."} language={language}>
           <select value={settings.app.recognition_hotkey} onChange={event => updateApp({ recognition_hotkey: event.target.value })}>{[..."ABCDEFGHIJKLMNOPQRSTUVWXYZ", ...Array.from({ length: 12 }, (_, index) => `F${index + 1}`)].map(key => <option key={key} disabled={key === settings.app.engine_hotkey || key === settings.app.floor_hotkey}>{key}</option>)}</select>
         </SettingRow>
         <SettingRow icon="keyboard" title={language === "zh-CN" ? "楼层切换快捷键" : "Floor switching shortcut"} description={language === "zh-CN" ? "进入地图的全窗口预览后，在游戏或助手前台切换显示楼层，不操作游戏。" : "Cycle displayed floors in the full-window map preview while the game or assistant is foreground. Does not control the game."} language={language}>
           <select value={settings.app.floor_hotkey} onChange={event => updateApp({ floor_hotkey: event.target.value })}>{[..."ABCDEFGHIJKLMNOPQRSTUVWXYZ", ...Array.from({ length: 12 }, (_, index) => `F${index + 1}`)].map(key => <option key={key} disabled={key === settings.app.engine_hotkey || key === settings.app.recognition_hotkey}>{key}</option>)}</select>
+        </SettingRow>
+        <SettingRow icon="keyboard" title={t.hotkeyStartLabel} description={t.hotkeyStartHint} language={language}>
+          <input type="text" spellCheck={false} placeholder={DEFAULT_HOTKEYS.start} value={settings.hotkeys?.start ?? DEFAULT_HOTKEYS.start} onChange={(event) => updateHotkeys({ start: event.target.value })} />
+        </SettingRow>
+        <SettingRow icon="keyboard" title={t.hotkeyStopLabel} description={t.hotkeyStopHint} language={language}>
+          <input type="text" spellCheck={false} placeholder={DEFAULT_HOTKEYS.stop} value={settings.hotkeys?.stop ?? DEFAULT_HOTKEYS.stop} onChange={(event) => updateHotkeys({ stop: event.target.value })} />
+        </SettingRow>
+        <SettingRow
+          icon="window"
+          title={t.hotkeyOverlayLabel}
+          description={<>{t.hotkeyOverlayHint}{overlayHotkeyWarning && <span className="setting-inline-note" role="alert">{t.hotkeyConflictWarning}</span>}</>}
+          language={language}
+        >
+          <input type="text" spellCheck={false} placeholder={DEFAULT_HOTKEYS.overlay_toggle} value={settings.hotkeys?.overlay_toggle ?? DEFAULT_HOTKEYS.overlay_toggle} onChange={(event) => updateHotkeys({ overlay_toggle: event.target.value })} />
         </SettingRow>
         <SettingRow icon="play" title={t.launch} description={language === "zh-CN" ? "打开助手时自动启动自动化引擎" : "Start the automation engine when the assistant opens."} language={language}>
           <input
@@ -2580,6 +2847,26 @@ function SettingsPage({
             }
           />
         </SettingRow>
+        <SettingRow icon="journal" title={t.overlayModeLabel} description={<>{t.overlayModeHint}<span className="setting-inline-note">{t.overlayStateLabel}：{overlayStateText(overlayState, settings.overlay?.mode ?? "sidebar", t)}<br />{t.overlayManualPreviewHint}</span></>} language={language}>
+          <select
+            value={settings.overlay?.mode ?? "sidebar"}
+            onChange={(event) => {
+              const mode = event.target.value as Settings["overlay"]["mode"];
+              updateOverlay({ mode });
+              void bridge.setOverlayMode(mode).catch(error =>
+                onNotice(language === "zh-CN" ? "实时日志依附设置失败" : "Live log overlay setting failed", true, asMessage(error)));
+            }}
+          >
+            <option value="off">{t.overlayOff}</option>
+            <option value="sidebar">{t.overlaySidebar}</option>
+            <option value="corner">{t.overlayCorner}</option>
+          </select>
+        </SettingRow>
+        <SettingRow icon="window" title={t.overlayInteractive} description={t.overlayInteractiveHint} language={language}>
+          <input type="checkbox" role="switch"
+            checked={settings.overlay?.interactive ?? false}
+            onChange={(event) => updateOverlay({ interactive: event.target.checked })} />
+        </SettingRow>
         <SettingRow icon="code" title={t.developerMode} description={t.developerModeHint} language={language}>
           <input
             type="checkbox" role="switch"
@@ -2589,10 +2876,13 @@ function SettingsPage({
             }
           />
         </SettingRow>
+        </SettingGroup>
       </section>
+      <details className="advanced-settings"><summary>{language === "zh-CN" ? "高级设置 · 游戏窗口 / 捕捉 / 识别诊断" : "Advanced · window / capture / diagnostics"}</summary>
       <section className="panel developer-panel">
         <h2>{t.gameWindow}</h2>
         <p>{t.gameWindowHint}</p>
+        <SettingGroup>
         <SettingRow icon="resolution" title={t.windowResolution} description={language === "zh-CN" ? "开启引擎时应用；单独启动游戏不应用" : "Apply when the engine is enabled, not when launching the game alone."} language={language}>
           <select value={settings.game_window.resolution} onChange={(event) => updateWindow({ resolution: event.target.value as Settings["game_window"]["resolution"] })}>
             {["2560x1440", "1920x1080", "1600x900", "1280x720"].map((value) => <option key={value} value={value}>{value.replace("x", " × ")}</option>)}
@@ -2602,6 +2892,31 @@ function SettingsPage({
           <select value={settings.game_window.position} onChange={(event) => updateWindow({ position: event.target.value as Settings["game_window"]["position"] })}>
             {Object.entries(t.windowPositions).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select>
+        </SettingRow>
+        <SettingRow icon="window" title={t.borderlessLayout} description={t.borderlessLayoutHint} language={language}>
+          <input type="checkbox" role="switch"
+            checked={settings.game_window.borderless_layout}
+            onChange={(event) => updateWindow({ borderless_layout: event.target.checked })} />
+        </SettingRow>
+        <SettingRow icon="window" title={t.alwaysOnTop} description={t.alwaysOnTopHint} language={language}>
+          <input type="checkbox" role="switch"
+            checked={settings.game_window.always_on_top}
+            onChange={(event) => updateWindow({ always_on_top: event.target.checked })} />
+        </SettingRow>
+        <SettingRow icon="play" title={t.focusGameOnStart} description={t.focusGameOnStartHint} language={language}>
+          <input type="checkbox" role="switch"
+            checked={settings.game_window.focus_game_on_start}
+            onChange={(event) => updateWindow({ focus_game_on_start: event.target.checked })} />
+        </SettingRow>
+        <SettingRow icon="position" title={t.refocusGameWhenRunning} description={t.refocusGameWhenRunningHint} language={language}>
+          <input type="checkbox" role="switch"
+            checked={settings.game_window.refocus_game_when_running ?? true}
+            onChange={(event) => updateWindow({ refocus_game_when_running: event.target.checked })} />
+        </SettingRow>
+        <SettingRow icon="window" title={t.overlayAlwaysOnTop} description={t.overlayAlwaysOnTopHint} language={language}>
+          <input type="checkbox" role="switch"
+            checked={settings.overlay?.always_on_top ?? true}
+            onChange={(event) => updateOverlay({ always_on_top: event.target.checked })} />
         </SettingRow>
         <SettingRow icon="search" title={t.titleKeywords} description={language === "zh-CN" ? "用于查找游戏窗口，多个关键词用逗号分隔" : "Find the game window using comma-separated title keywords."} language={language}>
           <KeywordsInput
@@ -2620,10 +2935,12 @@ function SettingsPage({
         <SettingRow icon="classes" title={t.classNames} description={language === "zh-CN" ? "可选窗口类名；留空使用默认识别" : "Optional window classes. Leave empty for default detection."} language={language}>
           <KeywordsInput value={settings.game_window.class_names} onValue={class_names => updateWindow({class_names})} />
         </SettingRow>
+        </SettingGroup>
       </section>
       <section className="panel developer-panel">
         <h2>{t.engineCapture}</h2>
         <p>{t.engineCaptureHint}</p>
+        <SettingGroup>
         <SettingRow icon="clock" title={t.heartbeat} description={language === "zh-CN" ? "检测自动化引擎连接状态的时间间隔" : "Interval between engine connection checks."} language={language}>
           <NumberInput language={language}
             min="0.5"
@@ -2652,9 +2969,11 @@ function SettingsPage({
             }
           />
         </SettingRow>
+        </SettingGroup>
       </section>
       <section className="panel developer-panel">
         <h2>{t.recognition}</h2>
+        <SettingGroup>
         <SettingRow icon="screenshots" title={language === "zh-CN" ? "任务失败时保存游戏画面" : "Save game frames on task failure"} description={language === "zh-CN" ? "默认开启，仅保存 WGC 游戏窗口画面，最多 20 张、共 100 MiB。可能包含昵称或聊天，也可能早于失败；其他捕捉后端不自动留图。导出需另行选择。" : "On by default for WGC game-window frames, up to 20 images / 100 MiB. May include names or chat and predate the failure. Other backends do not save automatic images; export requires separate selection."} language={language}>
           <input type="checkbox" checked={settings.debug.save_failure_screenshots} onChange={event => setSettings({...settings, debug: {...settings.debug, save_failure_screenshots: event.target.checked}})} />
         </SettingRow>
@@ -2669,8 +2988,10 @@ function SettingsPage({
             onValue={template_threshold => updateVision({template_threshold})}
           />
         </SettingRow>
+        </SettingGroup>
         {support}
       </section>
+      </details>
       <About language={language} />
     </section>
   );

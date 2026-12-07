@@ -6041,9 +6041,12 @@ def test_enter_gate():
         mo_w4 = _SM()
         s_w4, c_w4 = _walk_state(mo_w4)
         s_w4._walk_t0 = time.time() - 99.0            # 已经走满一轮
+        # ★ b17：交接改成**连续两次确认** ⇒ 第 1 次只记日志（返回 None），第 2 次才交还。
+        _out_w4a = s_w4.update(c_w4)
+        _out_w4b = s_w4.update(c_w4)
         check("EnterGate WALK：一轮走满 + 确认**已出房间** → 交还 Explore"
-              "（**新**：兜底边也能成功，不再『门还在视野就交还』）",
-              s_w4.update(c_w4) == "Explore", f"logs={c_w4.logs[-2:]}")
+              "（**新**：兜底边也能成功，不再『门还在视野就交还』；b17 双确认）",
+              _out_w4a is None and _out_w4b == "Explore", f"logs={c_w4.logs[-3:]}")
         check("EnterGate WALK：确认成功时**记了日志**（可回溯是谁判定成功的）",
               any("已确认出了准备房间" in w for w in c_w4.logs), f"logs={c_w4.logs[-3:]}")
 
@@ -7657,10 +7660,15 @@ def test_entry_suites():
     # 性能门禁先跑，避免后续数百项图像回归导致 CPU 热降频干扰热态耗时。
     suites = ("test_map_align", "test_map_align_truth",
               "test_entry_node", "test_entry_verify", "test_entry_fsm",
+              # ★ 2026-12-06（b18）：门口「棕色大门面积 → 近/远」纯合成图断言。
+              #   不接进来 = 新模块等于没写（同本节上方血债）。
+              "test_gate_visual",
               "test_node_nav", "test_nav_shift", "test_pickup",
               "test_cleanup", "test_fsm_recovery", "test_input_recovery",
               "test_loadout_alias", "test_loadout_back", "test_run_cleanup",
               "test_touch_startup",
+              # ★ 2026-12-06：onnxruntime「CUDA 不可用」警告静音（红只留真错误）
+              "test_ocr_warn",
               # ★★ 2026-10-01 本班新增（主人真机三条反馈的对应修复）：
               #   · `test_nav_block`   —— 「卡在栅栏处」⇒ 不可达靶拉黑（P1）
               #   · `test_night_vision` —— 「夜视仪没有打开」⇒ 进楼后自动开一次（P3）

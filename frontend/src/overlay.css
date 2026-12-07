@@ -1,0 +1,134 @@
+/* Transparent, always-on-top live log window attached to the game. */
+html[data-overlay="1"],
+html[data-overlay="1"] body {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: transparent !important;
+}
+
+html[data-overlay="1"] #root {
+  height: 100vh;
+  overflow: hidden;
+}
+
+.overlay-root {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: #f4f2ee;
+  background: rgba(10, 12, 16, 0.78);
+  font-family: "Cascadia Mono", "Consolas", "Microsoft YaHei UI", monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  user-select: none;
+}
+
+.overlay-sidebar {
+  padding: 10px 12px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 10px;
+}
+
+.overlay-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding-bottom: 7px;
+  margin-bottom: 8px;
+  color: #fff;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  font-size: 12px;
+  letter-spacing: 0.04em;
+}
+
+.overlay-dot {
+  width: 7px;
+  height: 7px;
+  background: #8be28b;
+  border-radius: 50%;
+  box-shadow: 0 0 6px rgba(139, 226, 139, 0.65);
+}
+
+.overlay-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px 10px;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  color: #d9d4c8;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.overlay-metrics span:nth-child(1) {
+  grid-column: 1 / -1;
+}
+
+.overlay-logs {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.overlay-log-line {
+  display: grid;
+  grid-template-columns: 62px minmax(0, 1fr);
+  gap: 8px;
+  padding: 2px 0;
+  color: #eeeae1;
+}
+
+.overlay-log-line time {
+  color: #8b877e;
+  font-variant-numeric: tabular-nums;
+}
+
+.overlay-log-line span {
+  overflow-wrap: anywhere;
+}
+
+/* Level colors: red is reserved for real errors, warnings are amber, and the
+   routine FSM chatter stays neutral so a healthy run never looks broken. */
+.overlay-log-line.warning span { color: #ffd27a; }
+.overlay-log-line.error span { color: #ff9a8a; }
+.overlay-log-line.debug span { color: #a8a29a; }
+
+.overlay-empty {
+  padding-top: 10px;
+  color: #8b877e;
+  font-size: 11px;
+}
+
+/* Corner mask: compact two rows, click-through is enforced at window level. */
+.overlay-corner {
+  justify-content: center;
+  padding: 10px 14px;
+  border-radius: 6px;
+  font-size: 11px;
+}
+
+.overlay-corner-metrics,
+.overlay-corner-log {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.overlay-corner-metrics {
+  color: #e8e3d8;
+  font-size: 11px;
+}
+
+.overlay-corner-log {
+  margin-top: 3px;
+  color: #cfc9bf;
+}
+
+.overlay-corner-log.warning { color: #ffd27a; }
+.overlay-corner-log.error { color: #ff9a8a; }
+.overlay-corner-log.debug { color: #a8a29a; }

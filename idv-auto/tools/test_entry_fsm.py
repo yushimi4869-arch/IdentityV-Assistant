@@ -1,6 +1,8 @@
 """首入楼节点的 FSM 接线回归；仅 mocks，不连接模拟器或发送真实输入。"""
+import inspect
 import pathlib
 import sys
+import time
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -10,7 +12,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import config
 from core.entry_node import EntryNode
 from core.state import StateMachine
-from tasks.states import EntryNodeState, EnterGate, Explore, LobbyWait, Prepare
+from tasks.states import EntryNodeState, EnterGate, Explore, LobbyWait, Loot, Prepare
 
 
 def context(**kwargs):
@@ -604,10 +606,6 @@ class EntryFsmTests(unittest.TestCase):
             ctx.motion.move.assert_not_called()
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
-
-
 class MidTakeoverEntryRequestTests(unittest.TestCase):
     """★ 2026-10-03（主人："角色在室外晃悠好几圈"）：**中途接管也要进楼**。
 
@@ -662,3 +660,2105 @@ class MidTakeoverEntryRequestTests(unittest.TestCase):
         ctx = self._ctx()
         self.assertFalse(f(ctx, False))
         self.assertFalse(ctx.entry_node_requested)
+
+
+class FixB8ArmRunCloseMapFirstTests(unittest.TestCase):
+    """fix_b8：开局右键防吞 —— 地图真开着时先闭环关图再点右键（D006 可回退）。
+
+    真机 journal_20261205_144828 14:49:51：`先开图确认是否出了准备房间`还没关图，
+    右键 (960,540) 落在地图 UI 上被吞；`act` 仍 True → `run_armed` 置位 → 整局不重试。
+    """
+
+    def _ctx(self):
+        ctx = context(run_armed=False)
+        self.calls = []
+        ctx.inp.right_click = Mock(
+            side_effect=lambda *a, **kw: self.calls.append("right_click"))
+        return ctx
+
+    @staticmethod
+    def _labels(ctx):
+        return "\n".join(str(c.args[0]) for c in ctx.log.call_args_list
+                         if c.args)
+
+    def test_config_key_default_on(self):
+        self.assertIs(config.RUN_ON_ENTRY["run_arm_close_map_first_enabled"], True)
+
+    def test_map_open_closes_map_before_right_click(self):
+        ctx = self._ctx()
+        with patch("core.nav.map_is_open", return_value=True), \
+                patch("core.nav.close_map",
+                      side_effect=lambda *a, **kw:
+                      self.calls.append("close") or True):
+            Explore()._arm_run(ctx)
+        self.assertEqual(self.calls, ["close", "right_click"],
+                         "必须先闭环关图，再发右键")
+        self.assertTrue(ctx.run_armed)
+        self.assertEqual(ctx.inp.right_click.call_args.args[:2], (960, 540))
+        self.assertEqual(ctx.inp.right_click.call_args.kwargs.get("hold_ms"), 70)
+        self.assertIn("开局②奔跑态(先关图防右键被地图吞)", self._labels(ctx))
+
+    def test_map_closed_does_not_press_g_again(self):
+        ctx = self._ctx()
+        with patch("core.nav.map_is_open", return_value=False), \
+                patch("core.nav.close_map") as close:
+            Explore()._arm_run(ctx)
+        close.assert_not_called()
+        self.assertEqual(self.calls, ["right_click"])
+        self.assertIn("开局②奔跑态(点一次鼠标右键，状态切换保持)",
+                      self._labels(ctx))
+
+    def test_icon_already_running_skips_right_click(self):
+        import numpy as np
+        ctx = self._ctx()
+        ctx.frame = np.zeros((2, 2, 3), dtype=np.uint8)
+        state = Explore()
+        state._run_icon_reader = SimpleNamespace(
+            read=lambda frame: {"present": True, "running": True})
+        with patch("core.nav.map_is_open", return_value=False), \
+                patch("core.nav.close_map") as close:
+            state._arm_run(ctx)
+        close.assert_not_called()
+        ctx.inp.right_click.assert_not_called()
+        self.assertTrue(ctx.run_armed, "图标实锤奔跑 → 只置位不点右键")
+        self.assertIn("左下角跑步图标已亮黄", self._labels(ctx))
+
+    def test_map_close_then_regrab_new_frame_before_icon_check(self):
+        """fix_b8v2 F1：关图成功后必须重抓新帧再做图标防反切（防旧帧误判）。"""
+        import numpy as np
+        ctx = self._ctx()
+        old_frame = np.full((4, 4, 3), 7, dtype=np.uint8)
+        new_frame = np.full((4, 4, 3), 200, dtype=np.uint8)
+        ctx.frame = old_frame
+        grabbed = []
+
+        def _grab():
+            grabbed.append(1)
+            # 与真机 core/state.py::grab 一致：抓到的新帧写回 ctx.frame。
+            ctx.frame = new_frame if len(grabbed) >= 2 else old_frame
+            return ctx.frame
+        ctx.grab = Mock(side_effect=_grab)
+        state = Explore()
+        seen = []
+        state._run_icon_reader = SimpleNamespace(
+            read=lambda frame: (seen.append(frame)
+                                or {"present": True, "running": True}))
+        with patch("core.nav.map_is_open", return_value=True), \
+                patch("core.nav.close_map",
+                      side_effect=lambda *a, **kw: True):
+            state._arm_run(ctx)
+        self.assertEqual(ctx.grab.call_count, 2, "关图成功后必须再抓一帧")
+        self.assertEqual(len(seen), 1)
+        self.assertIs(seen[0], new_frame, "图标检查必须用关图后的新帧")
+        ctx.inp.right_click.assert_not_called()
+        self.assertTrue(ctx.run_armed)
+        self.assertIn("左下角跑步图标已亮黄", self._labels(ctx))
+
+    def test_switch_off_keeps_legacy_no_close(self):
+        """D006 回退 False：地图开着也照旧直接右键（逐字节旧行为）。"""
+        ctx = self._ctx()
+        with patch.object(config, "RUN_ON_ENTRY",
+                          dict(config.RUN_ON_ENTRY,
+                               run_arm_close_map_first_enabled=False)), \
+                patch("core.nav.map_is_open", return_value=True), \
+                patch("core.nav.close_map") as close:
+            Explore()._arm_run(ctx)
+        close.assert_not_called()
+        self.assertEqual(self.calls, ["right_click"])
+
+
+class _EntryCtx:
+    """EntryNode 走位段的最小桩（不连接模拟器，只走离线闭环）。"""
+
+    def __init__(self, position=(1454, 578), offset=(0, 0), motion=None):
+        self.log = Mock()
+        self.inp = _Input()
+        self.motion = motion
+        self.frame = object()
+        self.position = tuple(position)
+        self.offset = tuple(offset)
+        self.map_open = True
+        self.cap = SimpleNamespace(quarantined=False)
+        self.quota = None
+        self.strict = False
+        self.interact_policy = None
+        self.entry_node_done = False
+
+    def grab(self):
+        return self.frame
+
+    def record_intent(self, *args, **kwargs):
+        pass
+
+
+class _Input:
+    def __init__(self):
+        self.events = []
+        self.held = set()
+
+    def key_down(self, key):
+        self.events.append(("down", key))
+        self.held.add(key)
+
+    def key_up(self, key):
+        self.events.append(("up", key))
+        self.held.discard(key)
+
+    def key_tap(self, key):
+        self.events.append(("tap", key))
+
+
+class _MapReaderStub:
+    def __init__(self, ctx):
+        self.ctx = ctx
+
+    def is_open(self, frame):
+        return self.ctx.map_open
+
+    def read(self, frame):
+        return dict(found=True, player={"center": self.ctx.position},
+                    chests=[], rooms=[])
+
+
+class _LandmarksStub:
+    def __init__(self, ctx):
+        self.ctx = ctx
+
+    def read(self, frame, map_view, pin=None):
+        return dict(found=True, offset=self.ctx.offset, reason="桩：双锚一致",
+                    solo=False, pinned=False)
+
+
+class _DoorsStub:
+    def read(self, frame):
+        return dict(present=False, active=False, kind=None)
+
+
+class _FlakyLandmarks:
+    """b17：前 `fails` 拍返回"锚暂未读到"，之后恢复正常（模拟相机刚转过时的暂态）。"""
+
+    def __init__(self, ctx, fails=2):
+        self.ctx = ctx
+        self.fails = int(fails)
+        self.calls = 0
+
+    def read(self, frame, map_view, pin=None):
+        self.calls += 1
+        if self.calls <= self.fails:
+            return dict(found=False, reason="桩：喷泉上弧定位锚 响应 0.463 < 0.870")
+        return dict(found=True, offset=self.ctx.offset, reason="桩：双锚一致",
+                    solo=False, pinned=False)
+
+
+def _entry_node(ctx, **cfg_changes):
+    from core.entry_node import EntryNode
+    cfg = dict(config.ENTRY_NODE, enabled=True, calib_enabled=False,
+               step_sec=0, min_step_sec=0, gate_max_step_sec=0, settle_sec=0,
+               waypoint_set="stable")
+    cfg.update(cfg_changes)
+    return EntryNode(cfg, map_reader=_MapReaderStub(ctx),
+                     landmark_reader=_LandmarksStub(ctx),
+                     door_reader=_DoorsStub(), log=ctx.log)
+
+
+class ResumeWaypointOnRetryTests(unittest.TestCase):
+    """b12b-A：重试/重入航点续跑（`ENTRY_NODE.resume_nearest_waypoint_on_retry`）。
+
+    现场（`journal_20261205_174437.log` 17:47:11~17:47:28）：玩家 (1454,578) 读不到
+    标记失败 → `tasks/states.py:3788` 重试 `begin(waypoint=entry_start_waypoint=0)`
+    → `core/entry_node.py` 把 `self.waypoint` 归零 ⇒ 目标跳回走廊起点 ⇒ 倒走 10 拍。
+    """
+
+    WAYPOINTS = ((837, 560), (947, 560), (1027, 560), (1292, 560), (1498, 562))
+
+    def test_player_behind_selects_forward_waypoint_not_zero(self):
+        from core.entry_node import resume_waypoint_index
+        idx = resume_waypoint_index((1454, 578), self.WAYPOINTS, start=0, fallback=0)
+        self.assertGreaterEqual(idx, 3, "必须选到玩家前方/附近的航点")
+        self.assertNotEqual(idx, 0, "绝不许选 0 号（走廊起点，身后 600px）")
+        self.assertEqual(idx, 4, "最近的是 (1498,562)（44px）")
+
+    def test_never_jumps_back_before_start(self):
+        from core.entry_node import resume_waypoint_index
+        idx = resume_waypoint_index((1454, 578), self.WAYPOINTS, start=3, fallback=3)
+        self.assertIn(idx, (3, 4), "只在「上次航点及之后」里选")
+
+    def test_switch_off_keeps_zero(self):
+        """D006：关闭 ⇒ 逐字节回退旧行为（从 0 重走）。"""
+        from core.entry_node import resume_waypoint_index
+        idx = resume_waypoint_index((1454, 578), self.WAYPOINTS, start=0, fallback=0,
+                                    enabled=False)
+        self.assertEqual(idx, 0)
+
+    def test_no_player_uses_last_waypoint_then_zero(self):
+        from core.entry_node import resume_waypoint_index
+        self.assertEqual(resume_waypoint_index(None, self.WAYPOINTS, start=2,
+                                               fallback=2), 2)
+        self.assertEqual(resume_waypoint_index(None, self.WAYPOINTS, start=0,
+                                               fallback=0), 0)
+
+    def test_zero_waypoint_is_closer_keeps_original(self):
+        """玩家贴着 0 号点 ⇒ 不许为了"最近"把目标拉到身后。"""
+        from core.entry_node import resume_waypoint_index
+        idx = resume_waypoint_index((840, 560), self.WAYPOINTS, start=0, fallback=0)
+        self.assertEqual(idx, 0)
+
+    def test_uses_base_coords_after_view_shift(self):
+        """视窗平移必须扣掉：屏幕 (1454,578) + offset(103,54) ⇒ base(1351,524)。
+
+        真机 17:47:14 重开图后 offset 变成 (-103,52)，若不扣平移就会选错航点。
+        """
+        ctx = _EntryCtx(position=(1454, 578), offset=(103, 54))
+        node = _entry_node(ctx, waypoints_base=self.WAYPOINTS)
+        from tasks.states import _Base
+        node.begin(ctx)
+        node.tick(ctx, _Base().act)
+        node.waypoint = 2
+        node.phase = "failed"
+        node.begin(ctx)
+        node.tick(ctx, _Base().act)
+        node.tick(ctx, _Base().act)
+        # base(1351,524)：到 (1292,560) 69px、到 (1498,562) 152px ⇒ 选 3
+        self.assertEqual(node.waypoint, 3)
+        self.assertEqual(node.result.get("target"), (1292 + 103, 560 + 54))
+
+    def test_retry_begin_does_not_reset_to_zero_and_refines_on_first_read(self):
+        ctx = _EntryCtx(position=(1454, 578))
+        node = _entry_node(ctx, waypoints_base=self.WAYPOINTS)
+        from tasks.states import _Base
+        node.begin(ctx)
+        node.tick(ctx, _Base().act)          # open_map → walk
+        node.waypoint = 3                    # 模拟上次已走到点3
+        node.phase = "failed"                # 模拟节点失败
+        node.begin(ctx)                      # 重试：waypoint 参数仍是 0（CLI 默认）
+        self.assertEqual(node.waypoint, 3, "拿不到玩家坐标时也必须沿用上次航点")
+        node.tick(ctx, _Base().act)          # open_map → walk
+        node.tick(ctx, _Base().act)          # 首个有效读帧 → 按玩家坐标精修
+        self.assertEqual(node.waypoint, 4)
+        self.assertNotEqual(node.result.get("target"), (837, 560),
+                            "目标绝不许回到 0 号航点")
+
+    def test_retry_switch_off_keeps_legacy_zero(self):
+        ctx = _EntryCtx(position=(1454, 578))
+        node = _entry_node(ctx, waypoints_base=self.WAYPOINTS,
+                           resume_nearest_waypoint_on_retry=False)
+        from tasks.states import _Base
+        node.begin(ctx)
+        node.tick(ctx, _Base().act)
+        node.waypoint = 3
+        node.phase = "failed"
+        node.begin(ctx)
+        self.assertEqual(node.waypoint, 0, "关闭开关必须逐字节回退旧行为")
+        node.tick(ctx, _Base().act)
+        node.tick(ctx, _Base().act)
+        self.assertEqual(node.waypoint, 0)
+        self.assertEqual(node.result.get("target"), (837, 560))
+
+
+class BackwardTurnTests(unittest.TestCase):
+    """b12b-B：目标在身后 → 先转镜头，不按 s（`ENTRY_NODE.backward_turn_*`）。
+
+    现场（同日志 17:47:16~17:47:28）：`W=(+37,-0)`（相机朝东）、目标在正后方 ⇒
+    `plan_keys` 只能选 `s` ⇒ 游戏里倒退走 10 拍。
+    """
+
+    def test_target_behind_turns_180_and_sends_no_s(self):
+        from core.node_nav import backward_turn_plan
+        out = backward_turn_plan(-500.0, 0.0, ["s"], (1.0, 0.0), (0.0, 1.0))
+        self.assertTrue(out["turn"])
+        self.assertEqual(out["keys"], [], "转身这一拍绝不发 s")
+        self.assertAlmostEqual(abs(out["deg"]), 180.0, places=6)
+
+    def test_within_threshold_keeps_original_combo(self):
+        import math
+        from core.node_nav import backward_turn_plan
+        ex = math.cos(math.radians(120.0)) * 100
+        ey = math.sin(math.radians(120.0)) * 100
+        out = backward_turn_plan(ex, ey, ["s", "d"], (1.0, 0.0), (0.0, 1.0))
+        self.assertFalse(out["turn"])
+        self.assertEqual(out["keys"], ["s", "d"])
+        self.assertAlmostEqual(out["angle"], 120.0, places=6)
+
+    def test_switch_off_keeps_s(self):
+        from core.node_nav import backward_turn_plan
+        out = backward_turn_plan(-500.0, 0.0, ["s"], (1.0, 0.0), (0.0, 1.0),
+                                 enabled=False)
+        self.assertFalse(out["turn"])
+        self.assertEqual(out["keys"], ["s"])
+
+    def test_turn_quota_exhausted_falls_back_to_s(self):
+        from core.node_nav import backward_turn_plan
+        out = backward_turn_plan(-500.0, 0.0, ["s"], (1.0, 0.0), (0.0, 1.0),
+                                 turns_used=2, max_per_node=2)
+        self.assertFalse(out["turn"])
+        self.assertEqual(out["keys"], ["s"])
+        self.assertIn("已转", out["reason"])
+
+    def test_no_primitive_falls_back_to_s(self):
+        from core.node_nav import backward_turn_plan
+        out = backward_turn_plan(-500.0, 0.0, ["s"], (1.0, 0.0), (0.0, 1.0),
+                                 turn_available=False)
+        self.assertFalse(out["turn"])
+        self.assertEqual(out["keys"], ["s"])
+        self.assertIn("原语不可用", out["reason"])
+
+    def test_no_s_in_combo_never_turns(self):
+        from core.node_nav import backward_turn_plan
+        out = backward_turn_plan(-500.0, 0.0, ["a"], (1.0, 0.0), (0.0, 1.0))
+        self.assertFalse(out["turn"])
+
+    def test_uncalibrated_never_turns(self):
+        from core.node_nav import backward_turn_plan
+        out = backward_turn_plan(-500.0, 0.0, ["s"], None, None)
+        self.assertFalse(out["turn"])
+        self.assertEqual(out["keys"], ["s"])
+
+    def test_turn_sign_follows_right_vector(self):
+        from core.node_nav import backward_turn_plan
+        right = backward_turn_plan(-300.0, 300.0, ["s"], (1.0, 0.0), (0.0, 1.0))
+        left = backward_turn_plan(-300.0, -300.0, ["s"], (1.0, 0.0), (0.0, 1.0))
+        self.assertTrue(right["turn"] and left["turn"])
+        self.assertGreater(right["deg"], 0, "目标在右后 ⇒ 右转（正角）")
+        self.assertLess(left["deg"], 0, "目标在左后 ⇒ 左转（负角）")
+
+    def test_max_deg_caps_the_turn(self):
+        from core.node_nav import backward_turn_plan
+        out = backward_turn_plan(-500.0, 0.0, ["s"], (1.0, 0.0), (0.0, 1.0),
+                                 max_deg=90.0)
+        self.assertTrue(out["turn"])
+        self.assertAlmostEqual(out["deg"], 90.0, places=6)
+
+    # ---------- 接线（走 `EntryNode._walk_tick` 的真实分支）----------
+    @staticmethod
+    def _motion(turn_ready=True, turn_deg=None):
+        return SimpleNamespace(turn_ready=turn_ready,
+                               turn_deg=turn_deg or Mock(return_value=True),
+                               move=Mock(), stop=Mock())
+
+    def _run_one_walk(self, ctx, node):
+        from tasks.states import _Base
+        node.begin(ctx)
+        node.walker.set_vectors((1.0, 0.0), (0.0, 1.0))   # 相机朝东（真机 17:47:16）
+        node.tick(ctx, _Base().act)                        # open_map → walk
+        return node.tick(ctx, _Base().act)                 # walk → 决策
+
+    @staticmethod
+    def _pressed_backward(motion):
+        """这一拍是否真的按了 s（走 `KeyMotion.move` 的差量语义）。"""
+        return any(float(c.kwargs.get("forward", 0)) == -1.0
+                   for c in motion.move.call_args_list)
+
+    def _behind_ctx(self, **cfg):
+        motion = self._motion()
+        ctx = _EntryCtx(position=(1454, 578), motion=motion)
+        node = _entry_node(ctx, waypoints_base=((837, 560),), continuous=False,
+                           resume_nearest_waypoint_on_retry=False, **cfg)
+        with patch("core.nav.close_map",
+                   side_effect=lambda *a, **k: setattr(ctx, "map_open", False) or True):
+            result = self._run_one_walk(ctx, node)
+        return ctx, node, motion, result
+
+    def test_walk_tick_closes_map_turns_and_never_presses_s(self):
+        # b17：默认已改成 stuck_only（身后不转镜头）⇒ 这条 b12b 用例显式要 old 行为。
+        ctx, node, motion, result = self._behind_ctx(backward_turn_mode="always")
+        motion.turn_deg.assert_called_once()
+        deg = motion.turn_deg.call_args.args[0]
+        # 玩家 (1454,578) → 目标 (837,560)：夹角 178.3°，目标略偏镜头左侧 ⇒ 负角。
+        self.assertGreater(abs(deg), 170.0, "目标在身后必须大角度转身")
+        self.assertLess(deg, 0.0, "目标在左后 ⇒ 左转（负角）")
+        self.assertFalse(self._pressed_backward(motion), "这一拍绝不许按 s")
+        self.assertEqual(ctx.inp.events, [], "转身这一拍不发任何 WASD")
+        self.assertTrue(ctx.map_open is False, "转向必须在关图之后")
+        self.assertIsNone(node.walker.vec_w, "转镜头后旧标定必须作废")
+        self.assertEqual(node.phase, "open_map", "下拍必须重开图重定位")
+        self.assertIn("转镜头", result.get("reason", ""))
+
+    def test_walk_tick_keeps_s_when_switch_off(self):
+        ctx, node, motion, result = self._behind_ctx(backward_turn_enabled=False)
+        motion.turn_deg.assert_not_called()
+        self.assertTrue(self._pressed_backward(motion), "关闭开关 ⇒ 逐字节旧行为（按 s）")
+        self.assertEqual(node.phase, "walk")
+
+    def test_walk_tick_keeps_s_within_threshold(self):
+        ctx, node, motion, result = self._behind_ctx(
+            backward_turn_deg_threshold=179.9)
+        motion.turn_deg.assert_not_called()
+        self.assertTrue(self._pressed_backward(motion))
+
+    def test_walk_tick_keeps_s_without_turn_ready(self):
+        motion = self._motion(turn_ready=False)
+        ctx = _EntryCtx(position=(1454, 578), motion=motion)
+        node = _entry_node(ctx, waypoints_base=((837, 560),), continuous=False,
+                           resume_nearest_waypoint_on_retry=False)
+        with patch("core.nav.close_map", return_value=True):
+            self._run_one_walk(ctx, node)
+        motion.turn_deg.assert_not_called()
+        self.assertTrue(self._pressed_backward(motion))
+
+    def test_walk_tick_keeps_s_after_two_turns(self):
+        motion = self._motion()
+        ctx = _EntryCtx(position=(1454, 578), motion=motion)
+        node = _entry_node(ctx, waypoints_base=((837, 560),), continuous=False,
+                           resume_nearest_waypoint_on_retry=False)
+        node.begin(ctx)
+        node._backward_turns = 2
+        node.walker.set_vectors((1.0, 0.0), (0.0, 1.0))
+        from tasks.states import _Base
+        node.tick(ctx, _Base().act)          # open_map → walk
+        with patch("core.nav.close_map", return_value=True):
+            node.tick(ctx, _Base().act)
+        self.assertTrue(self._pressed_backward(motion), "转满 2 次 ⇒ 回退按 s")
+
+    def test_turn_blocked_after_close_does_not_send_s_or_stay_on_closed_map(self):
+        """关图成功但 READY 拦下转向 ⇒ 本拍不动、下拍重开图（绝不留在关图态走位）。"""
+        ctx = _EntryCtx(position=(1454, 578), motion=self._motion())
+        node = _entry_node(ctx, waypoints_base=((837, 560),), continuous=False,
+                           resume_nearest_waypoint_on_retry=False,
+                           backward_turn_mode="always")
+        from tasks.states import _Base
+        node.begin(ctx)
+        node.walker.set_vectors((1.0, 0.0), (0.0, 1.0))
+        node.tick(ctx, _Base().act)
+        with patch("core.nav.close_map",
+                   side_effect=lambda *a, **k: setattr(ctx, "map_open", False) or True), \
+                patch.dict("tasks.states.READY", {"motion": False}):
+            node.tick(ctx, _Base().act)
+        self.assertEqual(ctx.inp.events, [])
+        self.assertEqual(node.phase, "open_map")
+        self.assertEqual(node._backward_turns,
+                         config.ENTRY_NODE["backward_turn_max_per_node"])
+
+    # ---------- b17：身后不转镜头 / 单帧锚不判死 / 位置跳变不决策 ----------
+    def test_quant_residual_zero_on_key_axes(self):
+        import math
+        from core.node_nav import key_quant_residual_deg
+        self.assertAlmostEqual(key_quant_residual_deg(100.0, 0.0, (1.0, 0.0)),
+                               0.0, places=6)
+        self.assertAlmostEqual(key_quant_residual_deg(100.0, 100.0, (1.0, 0.0)),
+                               0.0, places=6)
+        # 23:09 局实测：相机偏 −19°、目标正东 ⇒ 残差 19°（每拍必带侧向误差）
+        vw = (math.cos(math.radians(-19.0)), math.sin(math.radians(-19.0)))
+        self.assertAlmostEqual(key_quant_residual_deg(100.0, 0.0, vw), 19.0, delta=0.6)
+        self.assertIsNone(key_quant_residual_deg(0.0, 0.0, (1.0, 0.0)))
+        self.assertIsNone(key_quant_residual_deg(1.0, 1.0, None))
+
+    def test_walk_tick_stuck_only_never_turns_and_keeps_backing(self):
+        """b17 主线：目标在身后 ⇒ 只后退/横移，**不关图、不转镜头、不作废标定**。"""
+        ctx, node, motion, result = self._behind_ctx(backward_turn_mode="stuck_only")
+        motion.turn_deg.assert_not_called()
+        self.assertTrue(self._pressed_backward(motion), "身后只准后退/横移")
+        self.assertEqual(node.phase, "walk", "不许关图（关图=丢掉可靠标定的起点）")
+        self.assertIsNotNone(node.walker.vec_w, "标定必须保留")
+
+    def test_landmark_miss_retries_before_abort(self):
+        """b17：单帧锚读失败（0.463）只重读，连续 3 拍才判死。"""
+        from tasks.states import _Base
+        ctx = _EntryCtx(position=(837, 560))
+        node = _entry_node(ctx, waypoints_base=((1292, 560),), continuous=False,
+                           resume_nearest_waypoint_on_retry=False,
+                           landmark_miss_max=3, calib_enabled=False)
+        node.landmarks = _FlakyLandmarks(ctx, fails=2)
+        node.begin(ctx)
+        node.walker.set_vectors((1.0, 0.0), (0.0, 1.0))
+        node.tick(ctx, _Base().act)          # open_map → walk
+        r1 = node.tick(ctx, _Base().act)     # miss 1
+        self.assertEqual(r1["status"], "running")
+        self.assertIn("重读", r1.get("reason", ""))
+        r2 = node.tick(ctx, _Base().act)     # miss 2
+        self.assertEqual(r2["status"], "running")
+        r3 = node.tick(ctx, _Base().act)     # 恢复
+        self.assertEqual(r3["status"], "running")
+        self.assertEqual(node.landmarks.calls, 3)
+        self.assertEqual(node._landmark_miss, 0)
+
+    def test_position_jump_is_not_used_for_any_decision(self):
+        """b17：单拍跳变 > pos_jump_px ⇒ 只重读，不计卡死、不判到位。"""
+        from tasks.states import _Base
+        ctx = _EntryCtx(position=(837, 560))
+        node = _entry_node(ctx, waypoints_base=((1292, 560),), continuous=False,
+                           resume_nearest_waypoint_on_retry=False,
+                           pos_jump_px=40.0, calib_enabled=False)
+        node.begin(ctx)
+        node.walker.set_vectors((1.0, 0.0), (0.0, 1.0))
+        node.tick(ctx, _Base().act)          # open_map → walk
+        node.tick(ctx, _Base().act)          # 正常走一拍（_moved=True）
+        ctx.position = (1200, 900)           # 视图平移/粗定位换锚：单拍跳 ~500px
+        r = node.tick(ctx, _Base().act)
+        self.assertEqual(r["status"], "running")
+        self.assertIn("跳变", r.get("reason", ""))
+        self.assertEqual(node._stuck, 0, "跳变不许计入卡死")
+
+
+class B17HandoffDoubleConfirmTests(unittest.TestCase):
+    """b17：`EnterGate` 交接**双确认**（单帧"读到玩家标记"不再直接交棒）。"""
+
+    def _gate(self):
+        ctx = context()
+        gate = EnterGate()
+        gate._last_cmd = None
+        gate._last_servo_t = 0.0
+        gate._handoff_ok = 0
+        return ctx, gate
+
+    def test_needs_two_independent_confirms(self):
+        ctx, gate = self._gate()
+        c = {"verify_player": True, "handoff_double_confirm": True}
+        with patch("core.nav.confirm_player", return_value=True):
+            self.assertIsNone(gate._finish_walk(ctx, c, why_lost=True, area=0),
+                              "第 1 次读到标记 → 再走一段复核，不交棒")
+            self.assertEqual(gate._finish_walk(ctx, c, why_lost=True, area=0), "Explore",
+                             "第 2 次仍读到 → 交还 Explore")
+
+    def test_switch_off_hands_off_on_first_confirm(self):
+        ctx, gate = self._gate()
+        c = {"verify_player": True, "handoff_double_confirm": False}
+        with patch("core.nav.confirm_player", return_value=True):
+            self.assertEqual(gate._finish_walk(ctx, c, why_lost=True, area=0), "Explore")
+
+
+class EnterGateB19AlignTests(unittest.TestCase):
+    """b19：转向比例自标定 + 门偏过大停步 + 死区收紧（2026-12-06 10:28 局实锤）。
+
+    本局（`journal_20261206_102836.log`）：
+      · `+8° → off 264→133`（16.4px/°）、`+4° → 133→83`、`+2° → 83→50`
+        ⇒ 配置 35px/° 只转到位所需的一半；
+      · WALK 起步 +50px（旧死区 70 内），随后 +146/+267/+482 → 从门左侧擦过、
+        门滑出视野、地图确认仍在准备房间。
+    """
+
+    @staticmethod
+    def _cfg(**over):
+        cfg = dict(enabled=True, align_dead_px=30, align_settle_sec=0.0,
+                   align_max_ticks=40, px_per_deg=35.0, align_auto_calib=True,
+                   align_mode="px", align_gain=1.0, align_max_step_deg=30.0,
+                   walk_sec=99.0, walk_servo=True, walk_servo_every=0.0,
+                   walk_gain=1.0, walk_servo_mode="px",
+                   walk_rebreak_off_px=260.0, lost_need=2,
+                   verify_player=False, max_sec=28.0)
+        cfg.update(over)
+        return cfg
+
+    def _gate(self, cfg):
+        ctx = context(gate_pending=True)
+        # WALK 伺服会读这两个属性做死区换算；Mock 不设会被 float() 拒绝。
+        ctx.motion.dead_zone_px = 8
+        ctx.motion.deg_per_px = 0.092
+        ctx.perceive.return_value = SimpleNamespace(
+            prep={"prep": False}, ui_mode={"mode": "prepare"})
+        gate = EnterGate()
+        gate.enter(ctx)
+        gate._rd = Mock()
+        return ctx, gate
+
+    @staticmethod
+    def _logs(ctx):
+        return [str(c) for c in ctx.log.call_args_list]
+
+    def test_auto_calib_learns_true_px_per_deg(self):
+        """上一条 +10° 命令让 off 300→125（17.5px/°）⇒ 本条按实测比例转 7.1°。"""
+        cfg = self._cfg()
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg)
+            gate._phase = gate.ALIGN
+            gate._ppd_prev_off = 300.0
+            gate._ppd_prev_deg = 10.0
+            gate._rd.read.return_value = {"found": True, "area": 90000,
+                                          "center": (gate._cx + 125, 540)}
+            gate.update(ctx)
+        self.assertAlmostEqual(gate._ppd_est, 17.5, places=3)
+        sent = ctx.motion.turn_deg.call_args[0][0]
+        self.assertAlmostEqual(sent, 125.0 / 17.5, places=2,
+                               msg="自标定后必须用实测 px/°，而不是配置 35")
+        self.assertTrue(any("转向比例自标定" in m for m in self._logs(ctx)))
+
+    def test_auto_calib_switch_off_uses_config_value(self):
+        """D006：`align_auto_calib=False` ⇒ 仍用配置 35px/°。"""
+        cfg = self._cfg(align_auto_calib=False)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg)
+            gate._phase = gate.ALIGN
+            gate._ppd_prev_off = 300.0
+            gate._ppd_prev_deg = 10.0
+            gate._rd.read.return_value = {"found": True, "area": 90000,
+                                          "center": (gate._cx + 125, 540)}
+            gate.update(ctx)
+        self.assertIsNone(gate._ppd_est)
+        sent = ctx.motion.turn_deg.call_args[0][0]
+        self.assertAlmostEqual(sent, 125.0 / 35.0, places=2)
+
+    def test_dead_zone_50px_no_longer_enters_walk(self):
+        """旧死区 70 会让 +50px 直接走路（本局擦门事故）；新死区 30 必须先对准。"""
+        cfg = self._cfg()
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg)
+            gate._phase = gate.ALIGN
+            gate._rd.read.return_value = {"found": True, "area": 200000,
+                                          "center": (gate._cx + 50, 540)}
+            gate.update(ctx)
+        self.assertEqual(gate._phase, gate.ALIGN)
+        self.assertTrue(ctx.motion.turn_deg.called)
+
+    def test_walk_rebreak_when_gate_drifts_too_far(self):
+        """WALK 中门偏 +400px ＞ 260 ⇒ 停步 + 回 ALIGN（不许继续擦过去）。"""
+        cfg = self._cfg()
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg)
+            gate._phase = gate.WALK
+            gate._walk_t0 = time.time() - 1.0
+            gate._rd.read.return_value = {"found": True, "area": 200000,
+                                          "center": (gate._cx + 400, 540)}
+            gate.update(ctx)
+        self.assertEqual(gate._phase, gate.ALIGN)
+        self.assertTrue(ctx.motion.stop.called, "停步必须真的松 W")
+        self.assertTrue(any("停步重新对准" in m for m in self._logs(ctx)))
+
+    def test_walk_rebreak_switch_off_keeps_walking(self):
+        """D006：`walk_rebreak_off_px=0` ⇒ 旧行为（继续走到 walk_sec）。"""
+        cfg = self._cfg(walk_rebreak_off_px=0.0)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg)
+            gate._phase = gate.WALK
+            gate._walk_t0 = time.time() - 1.0
+            gate._rd.read.return_value = {"found": True, "area": 200000,
+                                          "center": (gate._cx + 400, 540)}
+            gate.update(ctx)
+        self.assertEqual(gate._phase, gate.WALK)
+        self.assertFalse(ctx.motion.stop.called)
+
+
+class B21ExploreIndoorRecoverTests(unittest.TestCase):
+    """b21（2026-12-06 11:53 局）P0-A：Explore 兜底"已实际进楼 → 接管 GlobalRoute"。
+
+    真机链条：EntryNode 两连败交还 Explore 仅 29 秒后，`Explore→Loot` 已按 F
+    开了大门、人真的进楼了，可 `ctx.entry_node_done` 永远是 False
+    ⇒ `GlobalRoute` 整局 1 拍未启，退回旧 Explore 盲走 10 分钟。
+    """
+
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.clock = 200.0
+        self.stack.enter_context(
+            patch("tasks.states.time.time", side_effect=lambda: self.clock))
+        # 生产默认（含 explore_indoor_recover_*=True/2.0/15.0/6）+ 全局路线启用。
+        self.stack.enter_context(
+            patch.object(config, "ENTRY_NODE", dict(config.ENTRY_NODE)))
+        self.stack.enter_context(
+            patch.object(config, "GLOBAL_ROUTE",
+                         dict(getattr(config, "GLOBAL_ROUTE", {}) or {}, enabled=True)))
+
+    @staticmethod
+    def _readers(map_data=None, panel=None, lm=None):
+        default_map = dict(found=True, player={"center": (1200.0, 180.0), "n": 1},
+                           view="myloc")
+        default_panel = dict(found=True)
+        default_lm = dict(found=False)
+        return {
+            "map_reader": _StaticReader(default_map if map_data is None else map_data),
+            "panel_reader": _StaticReader(default_panel if panel is None else panel),
+            "landmarks": _StaticReader(default_lm if lm is None else lm),
+        }
+
+    @staticmethod
+    def _ctx(**kw):
+        from core.interact import InteractPolicy
+        pol = InteractPolicy(log=None)
+        pol.poll_pickup = lambda *a, **k: False        # 离线不跑 OCR
+        pol._door_armed = True
+        ctx = SimpleNamespace(
+            log=Mock(), inp=Mock(), motion=Mock(), quota=None, strict=False,
+            record_intent=Mock(), frame=object(),
+            grab=Mock(return_value=object()),
+            cap=SimpleNamespace(quarantined=False),
+            entry_node_done=False, entry_node_ever_run=True,
+            entry_node_requested=False, entry_node_pending=False,
+            entry_just_finished=False,
+            _explore_gate_f_at=0.0, _explore_indoor_probe_at=0.0,
+            _explore_indoor_probes=0,
+            interact_policy=pol, backpack_peak=None, gate_pending=False,
+            evacuating=False, evac_clicked_t=0.0,
+            initial_walk_done=True, initial_walk_t0=None,
+            stall=Mock(), q_loot_badge=None, perceive=Mock(),
+            badge=lambda: {"found": False},
+            guide_ok=lambda: False, push_locked=lambda: False)
+        for key, value in kw.items():
+            setattr(ctx, key, value)
+        return ctx
+
+    @staticmethod
+    def _door_percept():
+        return SimpleNamespace(
+            door=dict(present=True, kind="gate", active=False,
+                      icon_bright=0.9, ring_bright=0.1, kind_score=0.99),
+            guides=[], prep={"prep": False}, settings_page={"found": False},
+            hp={"found": False}, backpack_value=None,
+            eye={"found": False}, arrow={"found": False},
+            nav_button={"found": False}, radar_present=False,
+            ui_mode={"mode": "in_raid"})
+
+    def test_loot_gate_f_records_then_recovery_activates_route(self):
+        """① Loot 按 kind="gate" 记时刻 → delay 后探图确认 → done/pol 同拍生效。"""
+        ctx = self._ctx()
+        ctx.perceive.return_value = self._door_percept()
+        loot = Loot()
+        loot.enter(ctx)
+        # 门的边沿语义：按过一次、提示仍在 ⇒ 本拍就交还 Explore（正常，不是缺陷）。
+        self.assertEqual(loot.update(ctx), "Explore")
+        self.assertEqual(ctx._explore_gate_f_at, self.clock)
+        self.assertTrue(ctx.inp.key_tap.called, "门 kind=gate 应产生 F 按键意图")
+
+        self.clock += 2.0                              # = recover_delay_sec
+        state = Explore()
+        state._recover_readers = self._readers()
+        open_map, close_map_mock = Mock(return_value=True), Mock(return_value=True)
+        with patch("core.nav.open_map", open_map), \
+                patch("core.nav.close_map", close_map_mock):
+            self.assertTrue(state._try_recover_indoor_entry(ctx, self.clock))
+        self.assertTrue(ctx.entry_node_done)
+        self.assertTrue(ctx.entry_just_finished, "gate_f 触发应置 entry_just_finished")
+        self.assertTrue(ctx.interact_policy.indoor, "必须同步 pol.indoor=True")
+        self.assertEqual(ctx._explore_indoor_probes, 1)
+        self.assertEqual(ctx._explore_gate_f_at, 0.0, "gate_f 用掉即清，防重复触发")
+        open_map.assert_called_once()
+        close_map_mock.assert_called_once()
+        self.assertGreaterEqual(ctx.grab.call_count, 2, "开图后/关图后都要重抓")
+
+    def test_recovery_call_precedes_gr_active_in_update(self):
+        """①b 接线钉子：兜底调用必须在 `gr_active` 判定之前（同拍激活）。"""
+        src = inspect.getsource(Explore.update)
+        call = src.index("_try_recover_indoor_entry(ctx, now)")
+        gate = src.index("gr_active = bool(")
+        self.assertLess(call, gate,
+                        "b21 P0-A 接线错误：兜底必须在 gr_active 判定之前调用")
+
+    def test_prepare_room_and_outdoor_fail_closed(self):
+        """② 准备房间（player=None）/室外（室外锚 found / 出口按钮阴性 / 无地图）
+        ⇒ 全部 fail-closed，绝不伪报 `entry_node_done`。"""
+        cases = {
+            "player_none": dict(map_data=dict(found=True, player=None, view="myloc")),
+            "no_panel": dict(panel=dict(found=False)),
+            "outdoor_anchor": dict(lm=dict(found=True, center=(500, 500))),
+            "no_map": dict(map_data=dict(found=False, player=None)),
+        }
+        for name, readers_kw in cases.items():
+            with self.subTest(case=name):
+                ctx = self._ctx(_explore_gate_f_at=self.clock - 2.0)
+                state = Explore()
+                state._recover_readers = self._readers(**readers_kw)
+                open_map, close_map_mock = Mock(return_value=True), Mock(return_value=True)
+                with patch("core.nav.open_map", open_map), \
+                        patch("core.nav.close_map", close_map_mock):
+                    ok = state._try_recover_indoor_entry(ctx, self.clock)
+                self.assertFalse(ok)
+                self.assertFalse(ctx.entry_node_done)
+                self.assertFalse(ctx.entry_just_finished)
+                self.assertFalse(ctx.interact_policy.indoor)
+                close_map_mock.assert_called_once()
+                self.assertEqual(ctx._explore_indoor_probes, 1)
+
+    def test_periodic_trigger_bounds_and_prepare_reset(self):
+        """③ 定期兜底不置 just_finished；max_probes 有界停探；Prepare.enter 跨局复位。"""
+        # --- 定期触发成功（无 gate_f）：不得置 entry_just_finished ---
+        ctx = self._ctx(_explore_indoor_probe_at=self.clock - 16.0,
+                        _explore_gate_f_at=0.0)
+        state = Explore()
+        state._recover_readers = self._readers()
+        with patch("core.nav.open_map", Mock(return_value=True)), \
+                patch("core.nav.close_map", Mock(return_value=True)):
+            self.assertTrue(state._try_recover_indoor_entry(ctx, self.clock))
+        self.assertTrue(ctx.entry_node_done)
+        self.assertFalse(ctx.entry_just_finished,
+                         "定期兜底时人已在室内游走 → 不盲目走红毯")
+        self.assertTrue(ctx.interact_policy.indoor)
+
+        # --- 达到 max_probes ⇒ 一拍都不开图（有界停探） ---
+        ctx2 = self._ctx(_explore_indoor_probes=6,
+                         _explore_gate_f_at=self.clock - 5.0)
+        state2 = Explore()
+        state2._recover_readers = self._readers()
+        open_map = Mock(return_value=True)
+        with patch("core.nav.open_map", open_map), \
+                patch("core.nav.close_map", Mock(return_value=True)):
+            self.assertFalse(state2._try_recover_indoor_entry(ctx2, self.clock))
+        open_map.assert_not_called()
+        self.assertFalse(ctx2.entry_node_done)
+
+        # --- Prepare.enter 跨局复位三个计数 ---
+        ctx3 = self._ctx(_explore_gate_f_at=12.0, _explore_indoor_probe_at=34.0,
+                         _explore_indoor_probes=5)
+        with patch("core.global_route.controller", return_value=Mock()), \
+                patch("core.nav.brain", return_value=Mock()), \
+                patch("core.nightvision.policy", return_value=Mock()), \
+                patch("core.indoor_route.route", return_value=Mock()):
+            Prepare().enter(ctx3)
+        self.assertEqual(ctx3._explore_gate_f_at, 0.0)
+        self.assertEqual(ctx3._explore_indoor_probe_at, 0.0)
+        self.assertEqual(ctx3._explore_indoor_probes, 0)
+
+    def test_d006_switch_off_never_probes(self):
+        """④ D006：`explore_indoor_recover_enabled=False` ⇒ 一个字节都不探图。"""
+        with patch.object(config, "ENTRY_NODE",
+                          dict(config.ENTRY_NODE,
+                               explore_indoor_recover_enabled=False)):
+            ctx = self._ctx(_explore_gate_f_at=self.clock - 2.0)
+            state = Explore()
+            state._recover_readers = self._readers()
+            open_map = Mock(return_value=True)
+            with patch("core.nav.open_map", open_map), \
+                    patch("core.nav.close_map", Mock(return_value=True)):
+                self.assertFalse(state._try_recover_indoor_entry(ctx, self.clock))
+            open_map.assert_not_called()
+            self.assertFalse(ctx.entry_node_done)
+            self.assertEqual(ctx._explore_indoor_probes, 0)
+
+
+class B23EntryNodeFixesTests(unittest.TestCase):
+    """★ 2026-12-06 b23：3 个新 D006 键默认值 + `EntryNode.begin` 运行态复位。
+
+    行为级用例（贴门补按 / dt 自适应 / 短向量纠偏）在 `tools/test_entry_node.py`
+    的 `B23EntryNodeFixesTests`；这里只钉生产接线，防"加了键但没接线/跨局残留"。
+    """
+
+    def test_config_new_keys_defaults(self):
+        cfg = config.ENTRY_NODE
+        self.assertIs(cfg["gate_visual_near_retry_enabled"], True)
+        self.assertEqual(cfg["pos_jump_dt_px_per_sec"], 65.0)
+        self.assertEqual(cfg["calib_short_vec_heal_px"], 20.0)
+
+    def test_begin_resets_b23_run_state(self):
+        ctx = context()
+        node = EntryNode()
+        node._gate_visual_near_retries = 7
+        node._last_pos_t = 123.0
+        node._calib_needs_heal = True
+        node._last_step_keys = ("w",)
+        node.begin(ctx)
+        self.assertEqual(node._gate_visual_near_retries, 0)
+        self.assertIsNone(node._last_pos_t)
+        self.assertIs(node._calib_needs_heal, False)
+        self.assertEqual(node._last_step_keys, ())
+
+    def test_begin_works_with_legacy_cfg_without_new_keys(self):
+        ctx = context()
+        node = EntryNode(cfg={"enabled": True})
+        node.begin(ctx)
+        self.assertEqual(node._gate_visual_near_retries, 0)
+        self.assertIsNone(node._last_pos_t)
+        self.assertIs(node._calib_needs_heal, False)
+        self.assertEqual(node._last_step_keys, ())
+
+
+class _StaticReader:
+    """只读读者桩：返回构造时给定的字典（兼容 `read(frame[, map][, pin=])`）。"""
+
+    def __init__(self, data):
+        self.data = data
+
+    def read(self, *args, **kwargs):
+        return dict(self.data or {})
+
+
+class _Portal:
+    """`EnterGate` 的门读者桩：可给一串读数（按调用顺序弹），也可固定。"""
+
+    def __init__(self, readings=None, x=0, found=True, area=9000, min_area=300):
+        self._readings = list(readings) if readings is not None else None
+        self.x = x
+        self.found = found
+        self.area = area
+        self.min_area = min_area
+
+    def read(self, frame=None):
+        if self._readings:
+            return dict(self._readings.pop(0))
+        if not self.found:
+            return dict(found=False, area=0)
+        return dict(found=True, area=self.area, center=(self.x, 540))
+
+
+class B24EnterGateAndOutdoorReentryTests(unittest.TestCase):
+    """★ 2026-12-06 b24（`journal_20261206_144543.log` 14:45 局）四项修复。
+
+    P0-1 ALIGN 硬件死区守卫 / P0-2 穿门三处时序 / P0-3 室外自动重拉 `EntryNode`。
+    全部只跑离线桩，不连模拟器、不发真实输入。
+    """
+
+    def setUp(self):
+        self.clock = 100.0
+        self._clock_patch = patch("tasks.states.time.time",
+                                 side_effect=lambda: self.clock)
+        self._clock_patch.start()
+        self.addCleanup(self._clock_patch.stop)
+
+    # ---------------- 公共桩 ----------------
+    @staticmethod
+    def _gate_cfg(**over):
+        cfg = dict(config.ENTER_GATE)
+        cfg.update(dict(
+            enabled=True, align_dead_px=30, align_max_ticks=40,
+            align_settle_sec=0.0, align_mode="px", px_per_deg=35.0,
+            align_auto_calib=False, align_gain=1.0, align_max_step_deg=30.0,
+            align_deadband_guard_enabled=True, seek_settle_sec=0.0,
+            look_max_steps=11, look_step_deg=35.0,
+            walk_sec=99.0, walk_servo=True, walk_servo_every=0.0,
+            walk_gain=1.0, walk_servo_mode="px", walk_rebreak_off_px=260.0,
+            lost_need=2, lost_hold_sec=0.0,
+            stop_walk_before_confirm_enabled=True,
+            verify_player=False, max_sec=28.0))
+        cfg.update(over)
+        return cfg
+
+    @staticmethod
+    def _gate_ctx(**over):
+        ctx = context(gate_pending=True)
+        # WALK 伺服/ALIGN 守卫会读这两个属性做死区换算；Mock 不设会被 float() 拒绝。
+        ctx.motion.dead_zone_px = 8
+        ctx.motion.deg_per_px = 0.2336
+        ctx.perceive.return_value = SimpleNamespace(
+            prep={"prep": False}, ui_mode={"mode": "prepare"})
+        for key, value in over.items():
+            setattr(ctx, key, value)
+        return ctx
+
+    def _new_gate(self, cfg, ctx):
+        gate = EnterGate()
+        gate.enter(ctx)
+        return gate
+
+    @staticmethod
+    def _sent_deg(ctx):
+        return ctx.motion.turn_deg.call_args[0][0]
+
+    # ---------------- P0-1：ALIGN 硬件死区守卫 ----------------
+    def test_align_guard_lifts_silently_dropped_turn(self):
+        """① +33px @ 20.4px/°、dz=8、dpd=0.2336：转角必须抬到 ≥8 拖动像素。"""
+        cfg = self._gate_cfg(px_per_deg=20.4, align_deadband_guard_enabled=True)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx = self._gate_ctx()
+            gate = self._new_gate(cfg, ctx)
+            gate._phase = gate.ALIGN
+            gate._rd = _Portal(x=gate._cx + 33)
+            gate.update(ctx)
+        sent = self._sent_deg(ctx)
+        self.assertGreaterEqual(int(round(abs(sent) / 0.2336)), 8,
+                                "抬升后必须 ≥ dead_zone_px 拖动像素，绝不静默丢包")
+        self.assertAlmostEqual(sent, (8 + 0.1) * 0.2336, places=3,
+                               msg="抬升目标 = (dz+0.1)×deg_per_px")
+        self.assertEqual(gate._phase, gate.ALIGN, "33px 仍大于有效死区 → 继续对准")
+        self.assertFalse(any("准心已对上大门" in str(c) for c in ctx.log.call_args_list),
+                         "抬高后的这一拍不能误判已对上（33px > eff_dead）")
+
+    def test_align_guard_near_dead_zone_goes_straight_to_walk(self):
+        """② +33px @ 35px/°：有效死区 ≥33px ⇒ 直接 WALK，不震荡不空转。"""
+        cfg = self._gate_cfg(px_per_deg=35.0, align_deadband_guard_enabled=True)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx = self._gate_ctx()
+            gate = self._new_gate(cfg, ctx)
+            gate._phase = gate.ALIGN
+            gate._rd = _Portal(x=gate._cx + 33)
+            gate.update(ctx)
+        self.assertEqual(gate._phase, gate.WALK)
+        ctx.motion.turn_deg.assert_not_called()
+        self.assertTrue(any("≤ 35px" in str(c) for c in ctx.log.call_args_list),
+                        "ppd=35 的有效死区必须是 35px（规格数字）")
+
+    def test_align_guard_switch_off_keeps_raw_angle(self):
+        """③ D006：`align_deadband_guard_enabled=False` ⇒ 仍发原始 33/20.4≈1.62°。"""
+        cfg = self._gate_cfg(px_per_deg=20.4, align_deadband_guard_enabled=False)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx = self._gate_ctx()
+            gate = self._new_gate(cfg, ctx)
+            gate._phase = gate.ALIGN
+            gate._rd = _Portal(x=gate._cx + 33)
+            gate.update(ctx)
+        sent = self._sent_deg(ctx)
+        self.assertAlmostEqual(sent, 33.0 / 20.4, places=3,
+                               msg="开关关掉必须逐字节回到旧行为（不抬升）")
+        self.assertLess(int(round(abs(sent) / 0.2336)), 8,
+                        "旧行为的 1.62° 正是会被硬件死区丢弃的值")
+
+    # ---------------- P0-2：穿门三处时序 ----------------
+    def test_finish_walk_stops_w_before_confirm(self):
+        """④a 开图确认前必须先松 W（顺序 stop → confirm）。"""
+        events = []
+        ctx = self._gate_ctx()
+        ctx.motion = Mock()
+        ctx.motion.stop = Mock(side_effect=lambda: events.append("stop"))
+        gate = self._new_gate(self._gate_cfg(), ctx)
+        gate._phase = gate.WALK
+
+        def _confirm(*args, **kwargs):
+            events.append("confirm")
+            return None
+        with patch("core.nav.confirm_player", side_effect=_confirm):
+            self.assertEqual(
+                gate._finish_walk(ctx, {"verify_player": True,
+                                        "stop_walk_before_confirm_enabled": True},
+                                  why_lost=True, area=0),
+                "Explore")
+        self.assertEqual(events, ["stop", "confirm"],
+                         "必须先松 W 再 confirm_player（开图期间不许移动）")
+        self.assertIsNone(gate._last_cmd, "松手后下一拍必须重发 move(forward=1)")
+
+    def test_finish_walk_switch_off_never_stops(self):
+        """④b D006：`stop_walk_before_confirm_enabled=False` ⇒ 不调 stop。"""
+        ctx = self._gate_ctx()
+        ctx.motion = Mock()
+        gate = self._new_gate(self._gate_cfg(), ctx)
+        gate._phase = gate.WALK
+        with patch("core.nav.confirm_player", return_value=None):
+            self.assertEqual(
+                gate._finish_walk(ctx, {"verify_player": True,
+                                        "stop_walk_before_confirm_enabled": False},
+                                  why_lost=True, area=0),
+                "Explore")
+        ctx.motion.stop.assert_not_called()
+
+    def test_seek_settle_sleeps_regrabs_and_rechecks(self):
+        """⑤ SEEK 刚转过：等 `seek_settle_sec` + 重抓帧；门一出现就切 ALIGN 不盲转。"""
+        cfg = self._gate_cfg(seek_settle_sec=0.25)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx = self._gate_ctx()
+            gate = self._new_gate(cfg, ctx)
+            gate._phase = gate.SEEK
+            gate._just_turned = True
+            gate._rd = _Portal(x=gate._cx)
+            with patch("tasks.states.time.sleep") as sleep:
+                gate.update(ctx)
+            self.assertTrue(sleep.called, "刚转过必须等画面稳定")
+            self.assertEqual(sleep.call_args[0][0], 0.25)
+        ctx.grab.assert_called_once()
+        self.assertEqual(gate._phase, gate.ALIGN, "新帧已有门 ⇒ 本拍切 ALIGN")
+        ctx.motion.turn_deg.assert_not_called()
+
+    def test_seek_settle_zero_restores_old_behaviour(self):
+        """⑤b D006：`seek_settle_sec=0.0` ⇒ 不 sleep、不重抓、不盲转。"""
+        cfg = self._gate_cfg(seek_settle_sec=0.0)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx = self._gate_ctx()
+            gate = self._new_gate(cfg, ctx)
+            gate._phase = gate.SEEK
+            gate._just_turned = True
+            gate._rd = _Portal(x=gate._cx)
+            with patch("tasks.states.time.sleep") as sleep:
+                gate.update(ctx)
+            sleep.assert_not_called()
+        ctx.grab.assert_not_called()
+        self.assertEqual(gate._phase, gate.ALIGN)
+
+    def test_walk_lost_hold_reappears_cancels_finish(self):
+        """⑥a 蓝带消失达 lost_need：保持等待；门重新出现 ⇒ 取消收口继续 WALK。"""
+        cfg = self._gate_cfg(lost_hold_sec=0.75)
+        fake_mono = [5.0]
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch("tasks.states.time.monotonic",
+                      side_effect=lambda: fake_mono[0]), \
+                patch("tasks.states.time.sleep",
+                      side_effect=lambda s: fake_mono.__setitem__(0,
+                                                                  fake_mono[0] + s)), \
+                patch("core.nav.confirm_player") as confirm:
+            ctx = self._gate_ctx()
+            gate = self._new_gate(cfg, ctx)
+            gate._phase = gate.WALK
+            gate._walk_t0 = self.clock
+            gate._lost = 1
+            gate._lost_mono_t0 = 5.0
+            gate._rd = _Portal(readings=[
+                dict(found=False, area=0),
+                dict(found=True, area=9000, center=(gate._cx, 540))])
+            self.assertIsNone(gate.update(ctx))
+        self.assertEqual(gate._phase, gate.WALK)
+        self.assertEqual(gate._lost, 0)
+        self.assertEqual(gate._lost_mono_t0, 0.0)
+        self.assertFalse(confirm.called, "门只是短暂抖动 ⇒ 绝不提前开图确认")
+        self.assertGreater(fake_mono[0], 5.0,
+                           "至少要在 hold 窗内轮询过一次，不能一拍都不等")
+        self.assertTrue(ctx.motion.move.called, "继续走：必须保持 W")
+
+    def test_walk_lost_hold_finishes_in_same_tick(self):
+        """⑥b 持续消失满 `lost_hold_sec` ⇒ 同一拍进 `_finish_walk`。"""
+        cfg = self._gate_cfg(lost_hold_sec=0.75, verify_player=True)
+        fake_mono = [5.0]
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch("tasks.states.time.monotonic",
+                      side_effect=lambda: fake_mono[0]), \
+                patch("tasks.states.time.sleep",
+                      side_effect=lambda s: fake_mono.__setitem__(0,
+                                                                  fake_mono[0] + s)), \
+                patch("core.nav.confirm_player", return_value=None) as confirm:
+            ctx = self._gate_ctx()
+            gate = self._new_gate(cfg, ctx)
+            gate._phase = gate.WALK
+            gate._walk_t0 = self.clock
+            gate._lost = 1
+            gate._lost_mono_t0 = 5.0
+            gate._rd = _Portal(found=False)
+            self.assertEqual(gate.update(ctx), "Explore")
+        self.assertEqual(confirm.call_count, 1, "满 hold 后本拍就收口，不拖下一拍")
+        self.assertGreaterEqual(fake_mono[0], 5.75)
+
+    def test_walk_lost_hold_zero_no_wait(self):
+        """⑥c D006：`lost_hold_sec=0.0` ⇒ 不等待，按 lost_need 拍直接收口。"""
+        cfg = self._gate_cfg(lost_hold_sec=0.0, verify_player=True)
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch("tasks.states.time.sleep") as sleep, \
+                patch("core.nav.confirm_player", return_value=None):
+            ctx = self._gate_ctx()
+            gate = self._new_gate(cfg, ctx)
+            gate._phase = gate.WALK
+            gate._walk_t0 = self.clock
+            gate._lost = 1
+            gate._lost_mono_t0 = 5.0
+            gate._rd = _Portal(found=False)
+            self.assertEqual(gate.update(ctx), "Explore")
+        sleep.assert_not_called()
+
+    # ---------------- P0-3：室外自动重拉 EntryNode ----------------
+    @staticmethod
+    def _recover_ctx(**kw):
+        """b21 兜底测试同款最小 ctx + b24 新字段（默认"准备房间已耗尽"）。"""
+        from core.interact import InteractPolicy
+        pol = InteractPolicy(log=None)
+        pol.poll_pickup = lambda *a, **k: False
+        ctx = SimpleNamespace(
+            log=Mock(), inp=Mock(), motion=Mock(), quota=None, strict=False,
+            record_intent=Mock(), frame=object(), grab=Mock(return_value=object()),
+            perceive=Mock(),
+            cap=SimpleNamespace(quarantined=False),
+            entry_node_done=False, entry_node_ever_run=True,
+            entry_node_requested=False, entry_node_pending=False,
+            entry_node_controller=Mock(), entry_just_finished=False,
+            _explore_gate_f_at=0.0, _explore_indoor_probe_at=0.0,
+            _explore_indoor_probes=6,
+            _entry_failed_at=0.0, _entry_outdoor_reentry_count=0,
+            _nav_player_seen_at=0.0, _last_nav_player_at=0.0,
+            _explore_nav_player_probes=0,
+            interact_policy=pol, backpack_peak=None, gate_pending=False,
+            evacuating=False, evac_clicked_t=0.0,
+            initial_walk_done=True, initial_walk_t0=None,
+            stall=None, q_loot_badge=None,
+            badge=lambda: {"found": False},
+            guide_ok=lambda: False, push_locked=lambda: False)
+        for key, value in kw.items():
+            setattr(ctx, key, value)
+        return ctx
+
+    def _outdoor_readers(self):
+        return {
+            "map_reader": _StaticReader(
+                dict(found=True, player={"center": (1200.0, 180.0), "n": 1},
+                     view="myloc")),
+            "panel_reader": _StaticReader(dict(found=False)),
+            "landmarks": _StaticReader(dict(found=True, center=(500, 500))),
+        }
+
+    def test_nav_brain_read0_records_player_seen_on_ctx(self):
+        """⑦a `NavBrain.READ0` 读到 player ⇒ 写 `ctx._nav_player_seen_at`（零额外开图）。"""
+        from core.nav import NavBrain
+        brain = NavBrain(cfg=dict(config.NAV, open_wait=0.0, min_gap=0.0))
+        brain.reset()
+        self.assertEqual(brain.last_player_seen_at, 0.0, "reset 必须清零")
+        brain.phase = NavBrain.READ0
+        brain.t0 = 0.0
+        ctx = SimpleNamespace(frame=None, motion=Mock(), inp=Mock(), log=Mock(),
+                              stall=None, cap=SimpleNamespace(quarantined=False),
+                              quota=None, strict=False, record_intent=Mock())
+        with patch.object(brain, "_wait_map", return_value=True), \
+                patch.object(brain, "_read_map", return_value=dict(
+                    found=True, player={"center": (1, 2)}, chests=[], rooms=[])), \
+                patch.object(brain, "_close_map", return_value=True), \
+                patch.object(brain, "_pick_target", return_value=None):
+            handled, _note = brain.tick(ctx, 42.0, Mock(return_value=True))
+        self.assertTrue(handled)
+        self.assertEqual(ctx._nav_player_seen_at, 42.0)
+        self.assertEqual(brain.last_player_seen_at, 42.0)
+
+    def test_nav_player_signal_probes_outdoor_and_returns_entry_node(self):
+        """⑦b 准备房间耗尽 max_probes=6 也不阻断：NavBrain 信号 → 同拍重返 EntryNode。"""
+        with patch.object(config, "ENTRY_NODE", dict(config.ENTRY_NODE)), \
+                patch.object(config, "GLOBAL_ROUTE",
+                             dict(getattr(config, "GLOBAL_ROUTE", {}) or {},
+                                  enabled=True)):
+            ctx = self._recover_ctx(
+                _nav_player_seen_at=self.clock - 3.0,
+                _explore_gate_f_at=0.0)
+            ctx.perceive.return_value = SimpleNamespace(
+                door=dict(present=False, kind="", active=False,
+                          icon_bright=0.0, ring_bright=0.0, kind_score=0.0),
+                guides=[], prep={"prep": False}, settings_page={"found": False},
+                hp={"found": False}, backpack_value=None,
+                eye={"found": False}, arrow={"found": False},
+                nav_button={"found": False}, radar_present=False,
+                ui_mode={"mode": "in_raid"})
+            state = Explore()
+            state._recover_readers = self._outdoor_readers()
+            with patch("core.nav.open_map", return_value=True), \
+                    patch("core.nav.close_map", return_value=True), \
+                    patch("core.nav.map_is_open", return_value=False):
+                out = state.update(ctx)
+        self.assertEqual(out, "EntryNode", "确认室外后必须同拍让位给 EntryNode")
+        self.assertTrue(ctx.entry_node_requested)
+        self.assertIsNone(ctx.entry_node_controller, "重拉前必须清掉旧控制器")
+        self.assertEqual(ctx._entry_outdoor_reentry_count, 1)
+        self.assertEqual(ctx._explore_nav_player_probes, 1)
+        self.assertEqual(ctx._explore_indoor_probes, 6,
+                         "nav_player 走独立账本，绝不能消耗已耗尽的室内探图额度")
+        self.assertTrue(ctx.inp.right_click.called, "重启节点前要补奔跑态")
+
+    def test_outdoor_reentry_bounds_cooldown_and_extract_threshold(self):
+        """⑧ 有界次数 / 失败冷却 / 撤离阈值：任一不满足都不重拉。"""
+        with patch.object(config, "ENTRY_NODE", dict(config.ENTRY_NODE)), \
+                patch.object(config, "GLOBAL_ROUTE",
+                             dict(getattr(config, "GLOBAL_ROUTE", {}) or {},
+                                  enabled=True)):
+            cases = {
+                "max_reached": dict(_entry_outdoor_reentry_count=2),
+                "cooldown": dict(_entry_failed_at=self.clock - 3.0),
+                "peak_over_threshold": dict(_peak=config.EXTRACT_VALUE_THRESHOLD),
+            }
+            for name, extra in cases.items():
+                with self.subTest(case=name):
+                    ctx = self._recover_ctx(
+                        _nav_player_seen_at=self.clock - 3.0,
+                        _explore_gate_f_at=0.0, **extra)
+                    state = Explore()
+                    state._recover_readers = self._outdoor_readers()
+                    if "_peak" in extra:
+                        state._peak = extra["_peak"]
+                    open_map = Mock(return_value=True)
+                    with patch("core.nav.open_map", open_map), \
+                            patch("core.nav.close_map", return_value=True):
+                        self.assertFalse(
+                            state._try_recover_indoor_entry(ctx, self.clock))
+                    self.assertFalse(ctx.entry_node_requested)
+                    self.assertEqual(ctx._entry_outdoor_reentry_count,
+                                     2 if name == "max_reached" else 0)
+                    open_map.assert_called_once()
+
+    def test_gate_f_never_triggers_outdoor_reentry(self):
+        """⑨a 保 b21 语义：`gate_f` 只认室内，绝不因"探到室外"就拉回 EntryNode。"""
+        with patch.object(config, "ENTRY_NODE", dict(config.ENTRY_NODE)), \
+                patch.object(config, "GLOBAL_ROUTE",
+                             dict(getattr(config, "GLOBAL_ROUTE", {}) or {},
+                                  enabled=True)):
+            ctx = self._recover_ctx(_explore_gate_f_at=self.clock - 3.0,
+                                    _explore_indoor_probes=0)
+            state = Explore()
+            state._recover_readers = self._outdoor_readers()
+            with patch("core.nav.open_map", return_value=True), \
+                    patch("core.nav.close_map", return_value=True):
+                self.assertFalse(
+                    state._try_recover_indoor_entry(ctx, self.clock))
+        self.assertFalse(ctx.entry_node_requested)
+        self.assertEqual(ctx._entry_outdoor_reentry_count, 0)
+        self.assertEqual(ctx._explore_indoor_probes, 1, "gate_f 仍走 b21 账本")
+
+        # 刚按完大门 F 的 delay 窗口内，即使有 nav_player 也不得抢跑探图。
+        with patch.object(config, "ENTRY_NODE", dict(config.ENTRY_NODE)), \
+                patch.object(config, "GLOBAL_ROUTE",
+                             dict(getattr(config, "GLOBAL_ROUTE", {}) or {},
+                                  enabled=True)):
+            ctx_wait = self._recover_ctx(
+                _explore_gate_f_at=self.clock - 0.5,
+                _explore_indoor_probes=0,
+                _nav_player_seen_at=self.clock - 1.0)
+            st_wait = Explore()
+            st_wait._recover_readers = self._outdoor_readers()
+            open_map = Mock(return_value=True)
+            with patch("core.nav.open_map", open_map), \
+                    patch("core.nav.close_map", return_value=True):
+                self.assertFalse(st_wait._try_recover_indoor_entry(ctx_wait, self.clock))
+            open_map.assert_not_called()
+            self.assertFalse(ctx_wait.entry_node_requested)
+
+    def test_prepare_enter_resets_b24_cross_round_state(self):
+        """⑨b `Prepare.enter` 必须跨局复位 b24 五项计数/信号。"""
+        ctx = self._recover_ctx(
+            _entry_failed_at=12.0, _entry_outdoor_reentry_count=2,
+            _nav_player_seen_at=34.0, _last_nav_player_at=34.0,
+            _explore_nav_player_probes=3, _explore_indoor_probes=5,
+            _explore_gate_f_at=1.0, _explore_indoor_probe_at=2.0)
+        with patch("core.global_route.controller", return_value=Mock()), \
+                patch("core.nav.brain", return_value=Mock()), \
+                patch("core.nightvision.policy", return_value=Mock()), \
+                patch("core.indoor_route.route", return_value=Mock()):
+            Prepare().enter(ctx)
+        self.assertEqual(ctx._entry_failed_at, 0.0)
+        self.assertEqual(ctx._entry_outdoor_reentry_count, 0)
+        self.assertEqual(ctx._nav_player_seen_at, 0.0)
+        self.assertEqual(ctx._last_nav_player_at, 0.0)
+        self.assertEqual(ctx._explore_nav_player_probes, 0)
+        self.assertEqual(ctx._explore_indoor_probes, 0)
+        self.assertEqual(ctx._explore_gate_f_at, 0.0)
+        self.assertEqual(ctx._explore_indoor_probe_at, 0.0)
+
+    def test_outdoor_reentry_d006_switch_off_never_restarts(self):
+        """⑩ D006：`explore_outdoor_reentry_enabled=False` ⇒ 玩家信号不触发重拉。"""
+        with patch.object(config, "ENTRY_NODE",
+                          dict(config.ENTRY_NODE,
+                               explore_outdoor_reentry_enabled=False)), \
+                patch.object(config, "GLOBAL_ROUTE",
+                             dict(getattr(config, "GLOBAL_ROUTE", {}) or {},
+                                  enabled=True)):
+            ctx = self._recover_ctx(
+                _nav_player_seen_at=self.clock - 3.0,
+                _explore_indoor_probe_at=self.clock,   # 定期探图也没到期
+                _explore_gate_f_at=0.0)
+            state = Explore()
+            state._recover_readers = self._outdoor_readers()
+            open_map = Mock(return_value=True)
+            with patch("core.nav.open_map", open_map), \
+                    patch("core.nav.close_map", return_value=True):
+                self.assertFalse(
+                    state._try_recover_indoor_entry(ctx, self.clock))
+        open_map.assert_not_called()
+        self.assertFalse(ctx.entry_node_requested)
+        self.assertEqual(ctx._entry_outdoor_reentry_count, 0)
+        self.assertEqual(ctx._explore_nav_player_probes, 0)
+
+    def test_b24_config_keys_defaults(self):
+        """b24 七个 D006 键的生产默认值（防"加了键但没接线"）。"""
+        eg = config.ENTER_GATE
+        self.assertIs(eg["align_deadband_guard_enabled"], True)
+        self.assertIs(eg["stop_walk_before_confirm_enabled"], True)
+        self.assertEqual(eg["seek_settle_sec"], 0.25)
+        self.assertEqual(eg["lost_hold_sec"], 0.75)
+        en = config.ENTRY_NODE
+        self.assertIs(en["explore_outdoor_reentry_enabled"], True)
+        self.assertEqual(en["explore_outdoor_reentry_max"], 2)
+        self.assertEqual(en["explore_outdoor_reentry_cooldown_sec"], 8.0)
+
+
+class B26EnterGatePrepRecoveryTests(unittest.TestCase):
+    """★ 2026-12-06 b26（`journal_20261206_170910.log` 17:09 局）准备房间稳出四修。
+
+    P0-1 PC 初始 px/° + 裁边/面积突变样本过滤 / P0-2 `lost_hold` 边缘残片 /
+    P0-3 ALIGN→WALK 清 SEEK 步数 / P0-4 Explore 准备房间指纹重返 EnterGate。
+    全部只跑离线桩，不连模拟器、不发真实输入。
+    """
+
+    def setUp(self):
+        self.clock = 100.0
+        self._clock_patch = patch("tasks.states.time.time",
+                                 side_effect=lambda: self.clock)
+        self._clock_patch.start()
+        self.addCleanup(self._clock_patch.stop)
+
+    # ---------------- 公共桩 ----------------
+    @staticmethod
+    def _gate_cfg(**over):
+        cfg = dict(config.ENTER_GATE)
+        cfg.update(dict(
+            enabled=True, align_dead_px=30, align_max_ticks=40,
+            align_settle_sec=0.0, align_mode="px", px_per_deg=35.0,
+            pc_px_per_deg=16.0, align_auto_calib=False, align_gain=1.0,
+            align_max_step_deg=30.0, align_deadband_guard_enabled=True,
+            align_calib_filter_clipped_enabled=True,
+            seek_settle_sec=0.0, look_max_steps=11, look_step_deg=35.0,
+            walk_sec=99.0, walk_servo=True, walk_servo_every=0.0,
+            walk_gain=1.0, walk_servo_mode="px", walk_rebreak_off_px=260.0,
+            lost_need=2, lost_hold_sec=0.0,
+            lost_hold_ignore_edge_enabled=True,
+            reset_seek_steps_on_walk_enabled=True,
+            stop_walk_before_confirm_enabled=True,
+            verify_player=False, max_sec=28.0))
+        cfg.update(over)
+        return cfg
+
+    @staticmethod
+    def _gate_ctx(**over):
+        ctx = context(gate_pending=True)
+        # ALIGN 守卫 / WALK 伺服会读这两个属性做死区换算；Mock 不设会被 float() 拒绝。
+        ctx.motion.dead_zone_px = 8
+        ctx.motion.deg_per_px = 0.2336
+        ctx.perceive.return_value = SimpleNamespace(
+            prep={"prep": False}, ui_mode={"mode": "prepare"})
+        for key, value in over.items():
+            setattr(ctx, key, value)
+        return ctx
+
+    def _new_gate(self, cfg, ctx):
+        gate = EnterGate()
+        gate.enter(ctx)
+        return gate
+
+    @staticmethod
+    def _sent_deg(ctx):
+        return ctx.motion.turn_deg.call_args[0][0]
+
+    # ---------------- P0-1a：PC 通道初始 px/° ----------------
+    def test_p0_1a_pc_channel_uses_pc_ppd_in_align_and_walk(self):
+        """① `touch_backend="windows"`：+160px → +10°（ALIGN 与 WALK 伺服同用 16）。"""
+        cfg = self._gate_cfg()
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx = self._gate_ctx()
+            ctx.motion.touch_backend = "windows"
+            gate = self._new_gate(cfg, ctx)
+            gate._phase = gate.ALIGN
+            gate._rd = _Portal(x=gate._cx + 160)
+            gate.update(ctx)
+            self.assertAlmostEqual(self._sent_deg(ctx), 10.0, places=3,
+                                   msg="PC +160px / 16px/° = +10°（不是 35 的 4.6°）")
+            _cmd, _deg = gate._servo_cmd(
+                ctx, cfg, {"center": (gate._cx + 160, 540), "area": 9000},
+                self.clock)
+        self.assertEqual(_cmd, 0.0)
+        self.assertAlmostEqual(_deg, 10.0, places=3,
+                               msg="WALK 伺服必须同用 pc_px_per_deg=16")
+
+    def test_p0_1a_touch_cfg_windows_and_mumu_d006_keep_35(self):
+        """② `touch_cfg={"backend":"windows"}` 同样命中；MuMu/D006 保持 35。"""
+        cfg = self._gate_cfg()
+        ctx = self._gate_ctx()
+        ctx.motion.touch_cfg = {"backend": "windows"}
+        gate = self._new_gate(cfg, ctx)
+        self.assertEqual(gate._base_px_per_deg(ctx, cfg), 16.0)
+
+        cfg_m = self._gate_cfg()
+        ctx_m = self._gate_ctx()
+        ctx_m.motion.touch_backend = "minitouch"
+        gate_m = self._new_gate(cfg_m, ctx_m)
+        self.assertEqual(gate_m._base_px_per_deg(ctx_m, cfg_m), 35.0)
+        gate_m._phase = gate_m.ALIGN
+        gate_m._rd = _Portal(x=gate_m._cx + 160)
+        gate_m.update(ctx_m)
+        self.assertAlmostEqual(self._sent_deg(ctx_m), 160.0 / 35.0, places=3,
+                               msg="MuMu 通道必须逐字节沿用 35px/°")
+
+        cfg0 = self._gate_cfg(pc_px_per_deg=0.0)
+        ctx0 = self._gate_ctx()
+        ctx0.motion.touch_backend = "windows"
+        gate0 = self._new_gate(cfg0, ctx0)
+        self.assertEqual(gate0._base_px_per_deg(ctx0, cfg0), 35.0,
+                         "D006：pc_px_per_deg=0.0 必须回退 35px/°")
+
+    # ---------------- P0-1b：裁边/面积突变样本过滤 ----------------
+    def test_p0_1b_update_ppd_filters_clipped_and_area_jump_samples(self):
+        """③ 贴 ROI 左右边界（≤4px）与面积突变 >1.8× 的样本一律丢弃。"""
+        cfg = self._gate_cfg(align_auto_calib=True)
+        cases = {
+            "prev_right_clipped": ((1100, 200, 600, 400), (856, 200, 300, 400),
+                                   120000, 118000),
+            "cur_left_clipped": ((900, 200, 300, 400), (300, 200, 70, 400),
+                                 120000, 118000),
+            "area_jump": ((900, 200, 300, 400), (856, 200, 300, 400),
+                          190000, 60000),
+        }
+        for name, (pbox, cbox, parea, carea) in cases.items():
+            with self.subTest(case=name):
+                ctx = self._gate_ctx()
+                gate = self._new_gate(cfg, ctx)
+                gate._ppd_prev_off = 112.0
+                gate._ppd_prev_deg = 8.0
+                gate._ppd_prev_box = pbox
+                gate._ppd_prev_area = parea
+                gate._update_ppd(ctx, cfg, 0,
+                                 r=dict(box=cbox, area=carea,
+                                        center=(gate._cx, 540)))
+                self.assertIsNone(gate._ppd_est, "裁边/面积突变样本必须被丢弃")
+                self.assertIsNone(gate._ppd_prev_box, "样本生命周期必须同 prev_deg")
+                self.assertIsNone(gate._ppd_prev_area)
+
+    def test_p0_1b_stable_sample_writes_14_and_d006_accepts_clipped(self):
+        """④ 未裁边+面积平稳（+8° 移 -112px）写 14.0；D006 关过滤接受裁边样本。"""
+        cfg = self._gate_cfg(align_auto_calib=True)
+        ctx = self._gate_ctx()
+        gate = self._new_gate(cfg, ctx)
+        gate._ppd_prev_off = 112.0
+        gate._ppd_prev_deg = 8.0
+        gate._ppd_prev_box = (900, 200, 300, 400)
+        gate._ppd_prev_area = 120000
+        gate._update_ppd(ctx, cfg, 0,
+                         r=dict(box=(856, 200, 300, 400), area=118000,
+                                center=(gate._cx, 540)))
+        self.assertAlmostEqual(gate._ppd_est, 14.0, places=3)
+
+        cfg_off = self._gate_cfg(align_auto_calib=True,
+                                 align_calib_filter_clipped_enabled=False)
+        ctx2 = self._gate_ctx()
+        gate2 = self._new_gate(cfg_off, ctx2)
+        gate2._ppd_prev_off = 112.0
+        gate2._ppd_prev_deg = 8.0
+        gate2._ppd_prev_box = (1100, 200, 600, 400)
+        gate2._ppd_prev_area = 120000
+        gate2._update_ppd(ctx2, cfg_off, 0,
+                          r=dict(box=(856, 200, 300, 400), area=118000,
+                                 center=(gate2._cx, 540)))
+        self.assertAlmostEqual(gate2._ppd_est, 14.0, places=3,
+                               msg="D006 关掉过滤必须回到旧行为（接受裁边样本）")
+
+    # ---------------- P0-2：lost_hold 极边缘残片 ----------------
+    def test_p0_2_edge_fragment_does_not_cancel_finish(self):
+        """⑤ 边缘残片（x=333、off=-627 > 260）不取消收口，走完 0.75s 正常确认。"""
+        cfg = self._gate_cfg(lost_hold_sec=0.75, verify_player=True)
+        fake_mono = [5.0]
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch("tasks.states.time.monotonic",
+                      side_effect=lambda: fake_mono[0]), \
+                patch("tasks.states.time.sleep",
+                      side_effect=lambda s: fake_mono.__setitem__(
+                          0, fake_mono[0] + s)), \
+                patch("core.nav.confirm_player", return_value=None) as confirm:
+            ctx = self._gate_ctx()
+            gate = self._new_gate(cfg, ctx)
+            gate._phase = gate.WALK
+            gate._walk_t0 = self.clock - 1.0
+            gate._lost = 1
+            gate._lost_mono_t0 = 5.0
+            gate._rd = _Portal(found=False, readings=[
+                dict(found=False, area=0),
+                dict(found=True, area=7866, center=(333, 540)),
+                dict(found=True, area=7902, center=(333, 540))])
+            self.assertEqual(gate.update(ctx), "Explore")
+        self.assertEqual(confirm.call_count, 1,
+                         "边缘残片不许取消收口；满 hold 后必须正常 confirm_player")
+        self.assertEqual(gate._phase, gate.WALK, "不许因残片切回 ALIGN")
+        self.assertGreaterEqual(fake_mono[0], 5.75)
+
+    def test_p0_2_front_door_cancels_hold_and_keeps_walking(self):
+        """⑥ 正前方真门（off=+20 ≤ 260）正常取消收口继续 WALK。"""
+        cfg = self._gate_cfg(lost_hold_sec=0.75, verify_player=True)
+        fake_mono = [5.0]
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch("tasks.states.time.monotonic",
+                      side_effect=lambda: fake_mono[0]), \
+                patch("tasks.states.time.sleep",
+                      side_effect=lambda s: fake_mono.__setitem__(
+                          0, fake_mono[0] + s)), \
+                patch("core.nav.confirm_player") as confirm:
+            ctx = self._gate_ctx()
+            gate = self._new_gate(cfg, ctx)
+            gate._phase = gate.WALK
+            gate._walk_t0 = self.clock - 1.0
+            gate._lost = 1
+            gate._lost_mono_t0 = 5.0
+            gate._rd = _Portal(readings=[
+                dict(found=False, area=0),
+                dict(found=True, area=200000,
+                     center=(gate._cx + 20, 540))])
+            self.assertIsNone(gate.update(ctx))
+        confirm.assert_not_called()
+        self.assertEqual(gate._phase, gate.WALK)
+        self.assertEqual(gate._lost, 0)
+        self.assertTrue(ctx.motion.move.called, "真门重现 ⇒ 继续按 W")
+
+    def test_p0_2_d006_edge_restores_old_rebreak(self):
+        """⑦ D006：`lost_hold_ignore_edge_enabled=False` ⇒ 边缘蓝块照样取消收口+急刹。"""
+        cfg = self._gate_cfg(lost_hold_sec=0.75, verify_player=True,
+                             lost_hold_ignore_edge_enabled=False)
+        fake_mono = [5.0]
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch("tasks.states.time.monotonic",
+                      side_effect=lambda: fake_mono[0]), \
+                patch("tasks.states.time.sleep",
+                      side_effect=lambda s: fake_mono.__setitem__(
+                          0, fake_mono[0] + s)), \
+                patch("core.nav.confirm_player") as confirm:
+            ctx = self._gate_ctx()
+            gate = self._new_gate(cfg, ctx)
+            gate._phase = gate.WALK
+            gate._walk_t0 = self.clock - 1.0
+            gate._lost = 1
+            gate._lost_mono_t0 = 5.0
+            gate._rd = _Portal(readings=[
+                dict(found=False, area=0),
+                dict(found=True, area=7866, center=(333, 540))])
+            self.assertIsNone(gate.update(ctx))
+        confirm.assert_not_called()
+        self.assertEqual(gate._phase, gate.ALIGN, "D006：必须复现旧的急刹回 ALIGN")
+        self.assertTrue(ctx.motion.stop.called)
+        self.assertTrue(any("停步重新对准" in str(c)
+                            for c in ctx.log.call_args_list))
+
+    # ---------------- P0-3：ALIGN→WALK 清 SEEK 步数 ----------------
+    def test_p0_3_align_to_walk_resets_seek_steps_both_paths(self):
+        """⑧ 达标路与 `align_max_ticks` 兜底路：`_steps` 都必须清零。"""
+        cfg = self._gate_cfg()
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx = self._gate_ctx()
+            gate = self._new_gate(cfg, ctx)
+            gate._phase = gate.ALIGN
+            gate._steps = 11
+            gate._rd = _Portal(x=gate._cx)
+            gate.update(ctx)
+            self.assertEqual(gate._phase, gate.WALK)
+            self.assertEqual(gate._steps, 0)
+
+            ctx2 = self._gate_ctx()
+            gate2 = self._new_gate(cfg, ctx2)
+            gate2._phase = gate2.ALIGN
+            gate2._steps = 11
+            gate2._align_ticks = 40
+            gate2._rd = _Portal(x=gate2._cx + 500)
+            gate2.update(ctx2)
+            self.assertEqual(gate2._phase, gate2.WALK)
+            self.assertEqual(gate2._steps, 0)
+
+    def test_p0_3_d006_keeps_old_seek_steps(self):
+        """⑨ D006：`reset_seek_steps_on_walk_enabled=False` ⇒ 保持旧值 11。"""
+        cfg = self._gate_cfg(reset_seek_steps_on_walk_enabled=False)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx = self._gate_ctx()
+            gate = self._new_gate(cfg, ctx)
+            gate._phase = gate.ALIGN
+            gate._steps = 11
+            gate._rd = _Portal(x=gate._cx)
+            gate.update(ctx)
+            self.assertEqual(gate._phase, gate.WALK)
+            self.assertEqual(gate._steps, 11)
+
+            ctx2 = self._gate_ctx()
+            gate2 = self._new_gate(cfg, ctx2)
+            gate2._phase = gate2.ALIGN
+            gate2._steps = 11
+            gate2._align_ticks = 40
+            gate2._rd = _Portal(x=gate2._cx + 500)
+            gate2.update(ctx2)
+            self.assertEqual(gate2._phase, gate2.WALK)
+            self.assertEqual(gate2._steps, 11)
+
+    # ---------------- P0-4：Explore 准备房间指纹重返 EnterGate ----------------
+    def _prep_ctx(self, **kw):
+        from core.interact import InteractPolicy
+        pol = InteractPolicy(log=None)
+        pol.poll_pickup = lambda *a, **k: False
+        ctx = SimpleNamespace(
+            log=Mock(), inp=Mock(), motion=Mock(), quota=None, strict=False,
+            record_intent=Mock(), frame=object(),
+            grab=Mock(return_value=object()),
+            cap=SimpleNamespace(quarantined=False),
+            entry_node_done=False, entry_node_ever_run=True,
+            entry_node_requested=False, entry_node_pending=False,
+            entry_node_controller=Mock(), entry_just_finished=False,
+            _explore_gate_f_at=0.0,
+            _explore_indoor_probe_at=self.clock - 16.0,
+            _explore_indoor_probes=0,
+            _entry_failed_at=0.0, _entry_outdoor_reentry_count=0,
+            _nav_player_seen_at=0.0, _last_nav_player_at=0.0,
+            _explore_nav_player_probes=0,
+            _explore_prep_reentry_count=0, _explore_prep_reentry_at=0.0,
+            _explore_prep_reentry_pending=False,
+            interact_policy=pol, backpack_peak=None, gate_pending=False,
+            evacuating=False, evac_clicked_t=0.0,
+            initial_walk_done=True, initial_walk_t0=None,
+            stall=None, q_loot_badge=None, perceive=Mock(),
+            badge=lambda: {"found": False},
+            guide_ok=lambda: False, push_locked=lambda: False)
+        for key, value in kw.items():
+            setattr(ctx, key, value)
+        return ctx
+
+    @staticmethod
+    def _prep_readers():
+        return {
+            "map_reader": _StaticReader(dict(found=True, player=None,
+                                             view="myloc")),
+            "panel_reader": _StaticReader(dict(found=False)),
+            "landmarks": _StaticReader(dict(found=False)),
+        }
+
+    @staticmethod
+    def _raid_percept(prep=False):
+        return SimpleNamespace(
+            door=dict(present=False, kind="", active=False, icon_bright=0.0,
+                      ring_bright=0.0, kind_score=0.0),
+            guides=[], prep={"prep": prep}, settings_page={"found": False},
+            hp={"found": False}, backpack_value=None,
+            eye={"found": False}, arrow={"found": False},
+            nav_button={"found": False}, radar_present=False,
+            ui_mode={"mode": "in_raid"})
+
+    def test_p0_4a_prep_fingerprint_returns_entergate_same_tick(self):
+        """⑩ 定期探图命中 `map=True player=None panel=False` ⇒ 同拍让位 EnterGate。"""
+        with patch.object(config, "ENTRY_NODE", dict(config.ENTRY_NODE)), \
+                patch.object(config, "GLOBAL_ROUTE",
+                             dict(getattr(config, "GLOBAL_ROUTE", {}) or {},
+                                  enabled=True)):
+            ctx = self._prep_ctx()
+            ctx.perceive.return_value = self._raid_percept()
+            state = Explore()
+            state._recover_readers = self._prep_readers()
+            with patch("core.nav.open_map", return_value=True) as open_map, \
+                    patch("core.nav.close_map", return_value=True):
+                out = state.update(ctx)
+        self.assertEqual(out, "EnterGate", "探到准备房间指纹必须同拍重返穿门")
+        open_map.assert_called_once()
+        self.assertTrue(ctx.gate_pending, "EnterGate 的触发凭据")
+        self.assertTrue(ctx.entry_node_requested, "EntryNode 必须让位、不许抢跑")
+        self.assertFalse(ctx.entry_node_pending)
+        self.assertIsNone(ctx.entry_node_controller, "旧控制器必须清掉")
+        self.assertEqual(ctx._explore_prep_reentry_count, 1)
+        self.assertEqual(ctx._explore_prep_reentry_at, self.clock)
+        self.assertFalse(ctx._explore_prep_reentry_pending, "pending 只消费一次")
+        self.assertEqual(ctx._explore_indoor_probes, 1)
+        self.assertTrue(any("仍在准备房间" in str(c)
+                            for c in ctx.log.call_args_list))
+        ctx.motion.stop.assert_called_once()
+
+    def test_p0_4a_gate_f_or_prep_hold_never_reenters(self):
+        """⑪ `gate_f` 触发与 `_prep_hold=True` 都绝不重返 EnterGate。"""
+        with patch.object(config, "ENTRY_NODE", dict(config.ENTRY_NODE)), \
+                patch.object(config, "GLOBAL_ROUTE",
+                             dict(getattr(config, "GLOBAL_ROUTE", {}) or {},
+                                  enabled=True)):
+            ctx = self._prep_ctx(_explore_gate_f_at=self.clock - 3.0)
+            state = Explore()
+            state._recover_readers = self._prep_readers()
+            with patch("core.nav.open_map", return_value=True), \
+                    patch("core.nav.close_map", return_value=True):
+                self.assertFalse(
+                    state._try_recover_indoor_entry(ctx, self.clock))
+            self.assertFalse(ctx.entry_node_requested)
+            self.assertEqual(ctx._explore_prep_reentry_count, 0)
+
+            ctx2 = self._prep_ctx()
+            ctx2.perceive.return_value = self._raid_percept(prep=True)
+            state2 = Explore()
+            state2._recover_readers = self._prep_readers()
+            open_map = Mock(return_value=True)
+            with patch("core.nav.open_map", open_map), \
+                    patch("core.nav.close_map", return_value=True):
+                self.assertIsNone(state2.update(ctx2))
+            open_map.assert_not_called()
+            self.assertEqual(ctx2._explore_prep_reentry_count, 0)
+            self.assertFalse(ctx2.gate_pending)
+
+    def test_p0_4b_bounds_cooldown_threshold_and_d006(self):
+        """⑫ 上限 / 冷却（重返或失败） / 撤离阈值 / D006 关闭都不重返。"""
+        with patch.object(config, "ENTRY_NODE", dict(config.ENTRY_NODE)), \
+                patch.object(config, "GLOBAL_ROUTE",
+                             dict(getattr(config, "GLOBAL_ROUTE", {}) or {},
+                                  enabled=True)):
+            cases = {
+                "max_reached": dict(_explore_prep_reentry_count=2),
+                "cooldown_since_reentry": dict(
+                    _explore_prep_reentry_at=self.clock - 3.0),
+                "cooldown_since_failure": dict(
+                    _entry_failed_at=self.clock - 3.0),
+                "peak_over_threshold": dict(),
+            }
+            for name, extra in cases.items():
+                with self.subTest(case=name):
+                    ctx = self._prep_ctx(**extra)
+                    state = Explore()
+                    state._recover_readers = self._prep_readers()
+                    if name == "peak_over_threshold":
+                        state._peak = config.EXTRACT_VALUE_THRESHOLD
+                    with patch("core.nav.open_map", return_value=True), \
+                            patch("core.nav.close_map", return_value=True):
+                        self.assertFalse(
+                            state._try_recover_indoor_entry(ctx, self.clock))
+                    self.assertFalse(ctx.entry_node_requested)
+                    self.assertFalse(ctx._explore_prep_reentry_pending)
+                    self.assertEqual(
+                        ctx._explore_prep_reentry_count,
+                        2 if name == "max_reached" else 0)
+
+            cfg_off = dict(config.ENTER_GATE,
+                           explore_prep_reentry_enabled=False)
+            with patch.object(config, "ENTER_GATE", cfg_off), \
+                    patch.object(config, "ENTRY_NODE",
+                                 dict(config.ENTRY_NODE)), \
+                    patch.object(config, "GLOBAL_ROUTE",
+                                 dict(getattr(config, "GLOBAL_ROUTE", {}) or {},
+                                      enabled=True)):
+                ctx_off = self._prep_ctx()
+                state_off = Explore()
+                state_off._recover_readers = self._prep_readers()
+                with patch("core.nav.open_map", return_value=True), \
+                        patch("core.nav.close_map", return_value=True):
+                    self.assertFalse(
+                        state_off._try_recover_indoor_entry(ctx_off,
+                                                           self.clock))
+                self.assertFalse(ctx_off.entry_node_requested)
+                self.assertEqual(ctx_off._explore_prep_reentry_count, 0)
+                self.assertFalse(ctx_off._explore_prep_reentry_pending)
+                self.assertFalse(ctx_off.gate_pending)
+
+    def test_p0_4b_prepare_enter_resets_prep_reentry_state(self):
+        """⑬ `Prepare.enter` 跨局复位三项准备房间重返计数/信号。"""
+        ctx = self._prep_ctx(_explore_prep_reentry_count=2,
+                             _explore_prep_reentry_at=55.0,
+                             _explore_prep_reentry_pending=True)
+        with patch("core.global_route.controller", return_value=Mock()), \
+                patch("core.nav.brain", return_value=Mock()), \
+                patch("core.nightvision.policy", return_value=Mock()), \
+                patch("core.indoor_route.route", return_value=Mock()):
+            Prepare().enter(ctx)
+        self.assertEqual(ctx._explore_prep_reentry_count, 0)
+        self.assertEqual(ctx._explore_prep_reentry_at, 0.0)
+        self.assertFalse(ctx._explore_prep_reentry_pending)
+
+    # ---------------- 配置默认值钉子 ----------------
+    def test_b26_config_keys_defaults(self):
+        """⑭ b26 七个 D006 键的生产默认值（防"加了键但没接线"）。"""
+        eg = config.ENTER_GATE
+        self.assertEqual(eg["pc_px_per_deg"], 16.0)
+        self.assertIs(eg["align_calib_filter_clipped_enabled"], True)
+        self.assertIs(eg["lost_hold_ignore_edge_enabled"], True)
+        self.assertIs(eg["reset_seek_steps_on_walk_enabled"], True)
+        self.assertIs(eg["explore_prep_reentry_enabled"], True)
+        self.assertEqual(eg["explore_prep_reentry_max"], 2)
+        self.assertEqual(eg["explore_prep_reentry_cooldown_sec"], 12.0)
+
+
+class B32EnterGatePingPongTests(unittest.TestCase):
+    """★ 2026-12-07 b32 P0-2（`journal_20261207_115303.log` L278-314）。
+
+    WGC 取帧 <5ms 暴露三处 ALIGN/SEEK 抖动：
+      ① ALIGN 首帧 not found 在 `_settle_align` 之前就回 SEEK（转向还没走完）；
+      ② 单帧遮挡 / 闪光抖动 1 拍即弃对准；
+      ③ ALIGN 刚 -30° 对左，丢门后 SEEK 永远 +35° ⇒ 左右 ping-pong 7 次。
+    三把 D006 闸：align_settle_before_lost_enabled / align_lost_grace_ticks /
+    seek_follow_last_turn_dir_enabled。全部离线桩，不连模拟器、不发真实输入。
+    """
+
+    def setUp(self):
+        self.clock = 100.0
+        self._clock_patch = patch("tasks.states.time.time",
+                                  side_effect=lambda: self.clock)
+        self._clock_patch.start()
+        self.addCleanup(self._clock_patch.stop)
+
+    # ---------------- 公共桩 ----------------
+    @staticmethod
+    def _gate_cfg(**over):
+        cfg = dict(config.ENTER_GATE)
+        cfg.update(dict(
+            enabled=True, align_dead_px=30, align_max_ticks=40,
+            align_settle_sec=0.0, align_settle_tol=4.0, align_settle_poll=0.05,
+            align_mode="px", px_per_deg=35.0, pc_px_per_deg=16.0,
+            align_auto_calib=False, align_gain=1.0, align_max_step_deg=30.0,
+            align_deadband_guard_enabled=True,
+            align_calib_filter_clipped_enabled=True,
+            align_settle_before_lost_enabled=True,
+            align_lost_grace_ticks=2,
+            seek_follow_last_turn_dir_enabled=True,
+            seek_settle_sec=0.0, look_max_steps=11, look_step_deg=35.0,
+            walk_sec=99.0, walk_servo=True, walk_servo_every=0.0,
+            walk_gain=1.0, walk_servo_mode="px", walk_rebreak_off_px=260.0,
+            lost_need=2, lost_hold_sec=0.0,
+            lost_hold_ignore_edge_enabled=True,
+            reset_seek_steps_on_walk_enabled=True,
+            stop_walk_before_confirm_enabled=True,
+            verify_player=False, max_sec=28.0))
+        cfg.update(over)
+        return cfg
+
+    @staticmethod
+    def _gate_ctx(**over):
+        ctx = context(gate_pending=True)
+        # ALIGN 守卫 / WALK 伺服会读这两个属性做死区换算；Mock 不设会被 float() 拒绝。
+        ctx.motion.dead_zone_px = 8
+        ctx.motion.deg_per_px = 0.2336
+        ctx.perceive.return_value = SimpleNamespace(
+            prep={"prep": False}, ui_mode={"mode": "prepare"})
+        for key, value in over.items():
+            setattr(ctx, key, value)
+        return ctx
+
+    def _new_gate(self, cfg, ctx):
+        gate = EnterGate()
+        gate.enter(ctx)
+        return gate
+
+    @staticmethod
+    def _sent_deg(ctx):
+        return ctx.motion.turn_deg.call_args[0][0]
+
+    # ---------------- 配置默认值 / 红线 ----------------
+    def test_config_defaults_and_red_lines_intact(self):
+        eg = config.ENTER_GATE
+        self.assertIs(eg["align_settle_before_lost_enabled"], True)
+        self.assertEqual(int(eg["align_lost_grace_ticks"]), 2)
+        self.assertIs(eg["seek_follow_last_turn_dir_enabled"], True)
+        it = config.INTERACT
+        self.assertAlmostEqual(float(it["chest_post_pickup_wait_sec"]), 6.5, places=6)
+        self.assertEqual(int(it["loot_max_ticks"]), 320)
+        self.assertAlmostEqual(float(it["chest_blacklist_sec"]), 75.0, places=6)
+        self.assertAlmostEqual(float(it["chest_blacklist_px"]), 45.0, places=6)
+        self.assertEqual(int(eg["explore_prep_reentry_max"]), 2)
+        self.assertAlmostEqual(float(eg["explore_prep_reentry_cooldown_sec"]), 12.0,
+                               places=6)
+
+    # ---------------- P0-2①：丢门前先等转向稳定 ----------------
+    def test_align_settles_before_lost_and_switch_off_drops_immediately(self):
+        """首帧 unsettled found=False → 先 `_settle_align`；稳定后门回来 ⇒ 留 ALIGN。"""
+        cfg = self._gate_cfg(align_settle_sec=0.20,
+                             align_settle_before_lost_enabled=True)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx = self._gate_ctx()
+            gate = self._new_gate(cfg, ctx)
+            gate._phase = gate.ALIGN
+            gate._just_turned = True
+            x = gate._cx + 100
+            gate._rd = _Portal(readings=[
+                {"found": False, "area": 0},                        # 本拍首读（unsettled）
+                {"found": True, "area": 9000, "center": (x, 540)},  # settle 第 1 读
+                {"found": True, "area": 9000, "center": (x, 540)},  # settle 稳定
+            ], x=x)
+            gate.update(ctx)
+        self.assertEqual(gate._phase, gate.ALIGN, "稳定后门回来了 ⇒ 必须留在 ALIGN")
+        self.assertEqual(gate._align_lost_streak, 0)
+        self.assertGreaterEqual(ctx.grab.call_count, 2,
+                                "丢门前必须先等稳定并重抓帧")
+        self.assertAlmostEqual(self._sent_deg(ctx), 100.0 / 35.0, places=3,
+                               msg="门回来后继续按偏差对准")
+
+        # D006：settle 开关 False + grace<=1 ⇒ 首帧 not found 立即回 SEEK（一步不等）
+        cfg_off = self._gate_cfg(align_settle_sec=0.20,
+                                 align_settle_before_lost_enabled=False,
+                                 align_lost_grace_ticks=0)
+        with patch.object(config, "ENTER_GATE", cfg_off):
+            ctx2 = self._gate_ctx()
+            gate2 = self._new_gate(cfg_off, ctx2)
+            gate2._phase = gate2.ALIGN
+            gate2._just_turned = True
+            gate2._rd = _Portal(readings=[{"found": False, "area": 0}],
+                                x=gate2._cx + 100)
+            gate2.update(ctx2)
+        self.assertEqual(gate2._phase, gate2.SEEK, "D006：首帧 not found 立即回 SEEK")
+        self.assertEqual(ctx2.grab.call_count, 0, "settle 开关 False ⇒ 一步都不等")
+
+    # ---------------- P0-2②：单帧 flicker 宽限 ----------------
+    def test_align_one_frame_flicker_grace_and_two_ticks_drop(self):
+        cfg = self._gate_cfg(align_lost_grace_ticks=2, align_settle_sec=0.0)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx = self._gate_ctx()
+            gate = self._new_gate(cfg, ctx)
+            gate._phase = gate.ALIGN
+            gate._just_turned = False
+            x = gate._cx + 120
+            gate._rd = _Portal(readings=[
+                {"found": False, "area": 0},                        # tick1：1 帧闪丢
+                {"found": True, "area": 9000, "center": (x, 540)},  # tick2：门回来
+            ], x=x)
+            self.assertIsNone(gate.update(ctx))
+            self.assertEqual(gate._phase, gate.ALIGN, "宽限第 1 拍必须留在 ALIGN")
+            self.assertEqual(gate._align_lost_streak, 1)
+            self.assertGreaterEqual(ctx.grab.call_count, 1, "宽限拍必须补抓一帧")
+            self.assertIsNone(gate.update(ctx))
+            self.assertEqual(gate._phase, gate.ALIGN, "下一拍门回来 ⇒ 不得掉 SEEK")
+            self.assertEqual(gate._align_lost_streak, 0)
+            self.assertGreater(ctx.motion.turn_deg.call_count, 0, "门回来后继续对准")
+
+            # 连续 2 拍 found=False ⇒ 第 2 拍掉 SEEK
+            gate2 = self._new_gate(cfg, self._gate_ctx())
+            gate2._phase = gate2.ALIGN
+            gate2._just_turned = False
+            gate2._rd = _Portal(readings=[{"found": False, "area": 0},
+                                          {"found": False, "area": 0}])
+            gate2.update(self._gate_ctx())
+            self.assertEqual(gate2._align_lost_streak, 1)
+            gate2.update(self._gate_ctx())
+            self.assertEqual(gate2._phase, gate2.SEEK, "连续 2 拍 not found ⇒ 回 SEEK")
+
+            # D006：grace=0 ⇒ 第 1 拍就回 SEEK
+            cfg0 = self._gate_cfg(align_lost_grace_ticks=0, align_settle_sec=0.0)
+            with patch.object(config, "ENTER_GATE", cfg0):
+                gate3 = self._new_gate(cfg0, self._gate_ctx())
+                gate3._phase = gate3.ALIGN
+                gate3._just_turned = False
+                gate3._rd = _Portal(readings=[{"found": False, "area": 0}])
+                gate3.update(self._gate_ctx())
+            self.assertEqual(gate3._phase, gate3.SEEK, "D006 grace<=1：1 拍即回 SEEK")
+            self.assertEqual(gate3._align_lost_streak, 0)
+
+    # ---------------- P0-2③：SEEK 跟随最近一次 ALIGN 转向方向 ----------------
+    def test_align_minus30_then_seek_continues_minus35_no_pingpong(self):
+        cfg = self._gate_cfg(px_per_deg=14.2, align_settle_sec=0.0,
+                             align_lost_grace_ticks=2,
+                             seek_follow_last_turn_dir_enabled=True)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx = self._gate_ctx()
+            gate = self._new_gate(cfg, ctx)
+            gate._phase = gate.ALIGN
+            gate._just_turned = False
+            gate._rd = _Portal(x=gate._cx - 426)
+            gate.update(ctx)
+            self.assertAlmostEqual(self._sent_deg(ctx), -30.0, places=2,
+                                   msg="门在 off=-426px ⇒ ALIGN 向左 -30°")
+            self.assertAlmostEqual(gate._last_align_deg, -30.0, places=3)
+            # 两拍真丢门 → SEEK；方向必须跟随刚才的 -30°（继续向左）
+            gate._rd = _Portal(found=False)
+            gate.update(ctx)     # 先 settle（settle=0）+ grace 第 1 拍
+            gate.update(ctx)     # grace 满 → SEEK
+            self.assertEqual(gate._phase, gate.SEEK)
+            self.assertEqual(gate._seek_dir, -1.0)
+            gate.update(ctx)     # SEEK：找不到门 → -35°
+        self.assertAlmostEqual(self._sent_deg(ctx), -35.0, places=3,
+                               msg="SEEK 必须继续 -35°，绝不再 +35° 反手 ping-pong")
+
+        # D006：seek_follow=False ⇒ SEEK 仍永远 +35°
+        cfg_off = self._gate_cfg(px_per_deg=14.2, align_settle_sec=0.0,
+                                 seek_follow_last_turn_dir_enabled=False)
+        with patch.object(config, "ENTER_GATE", cfg_off):
+            ctx2 = self._gate_ctx()
+            gate2 = self._new_gate(cfg_off, ctx2)
+            gate2._phase = gate2.ALIGN
+            gate2._just_turned = False
+            gate2._rd = _Portal(x=gate2._cx - 426)
+            gate2.update(ctx2)
+            gate2._rd = _Portal(found=False)
+            gate2.update(ctx2)
+            gate2.update(ctx2)
+            self.assertEqual(gate2._phase, gate2.SEEK)
+            self.assertEqual(gate2._seek_dir, 1.0)
+            gate2.update(ctx2)
+        self.assertAlmostEqual(self._sent_deg(ctx2), 35.0, places=3,
+                               msg="D006 False：SEEK 永远 +look_step_deg")
+
+    # ---------------- P0-2④：ALIGN→WALK / WALK→ALIGN 复位 ----------------
+    def test_align_to_walk_and_walk_rebreak_reset_direction_state(self):
+        cfg = self._gate_cfg(align_settle_sec=0.0, align_dead_px=30)
+        with patch.object(config, "ENTER_GATE", cfg):
+            # ① 对准达标 → WALK：三项全清
+            ctx = self._gate_ctx()
+            gate = self._new_gate(cfg, ctx)
+            gate._phase = gate.ALIGN
+            gate._just_turned = False
+            gate._seek_dir = -1.0
+            gate._last_align_deg = -30.0
+            gate._align_lost_streak = 1
+            gate._rd = _Portal(x=gate._cx)
+            gate.update(ctx)
+            self.assertEqual(gate._phase, gate.WALK)
+            self.assertEqual(gate._seek_dir, 1.0)
+            self.assertEqual(gate._last_align_deg, 0.0)
+            self.assertEqual(gate._align_lost_streak, 0)
+
+            # ② align_max_ticks 兜底 → WALK：同样全清
+            cfg_t = self._gate_cfg(align_settle_sec=0.0, align_dead_px=30,
+                                   align_max_ticks=0)
+            with patch.object(config, "ENTER_GATE", cfg_t):
+                ctx2 = self._gate_ctx()
+                gate2 = self._new_gate(cfg_t, ctx2)
+                gate2._phase = gate2.ALIGN
+                gate2._seek_dir = -1.0
+                gate2._last_align_deg = -30.0
+                gate2._align_lost_streak = 1
+                gate2._rd = _Portal(x=gate2._cx + 100)
+                gate2.update(ctx2)
+            self.assertEqual(gate2._phase, gate2.WALK, "超拍兜底必须进 WALK")
+            self.assertEqual(gate2._seek_dir, 1.0)
+            self.assertEqual(gate2._last_align_deg, 0.0)
+            self.assertEqual(gate2._align_lost_streak, 0)
+
+            # ③ WALK 门偏过大 → 回 ALIGN：同样全清
+            ctx3 = self._gate_ctx()
+            gate3 = self._new_gate(cfg, ctx3)
+            gate3._phase = gate3.WALK
+            gate3._walk_t0 = self.clock - 1.0
+            gate3._seek_dir = -1.0
+            gate3._last_align_deg = -30.0
+            gate3._align_lost_streak = 1
+            gate3._rd = _Portal(x=gate3._cx + 300)
+            gate3.update(ctx3)
+            self.assertEqual(gate3._phase, gate3.ALIGN, "门偏 >260px 必须停步回 ALIGN")
+            self.assertEqual(gate3._seek_dir, 1.0)
+            self.assertEqual(gate3._last_align_deg, 0.0)
+            self.assertEqual(gate3._align_lost_streak, 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

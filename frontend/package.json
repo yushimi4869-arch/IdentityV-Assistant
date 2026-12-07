@@ -8,7 +8,8 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "tsc -b --pretty false",
-    "typecheck": "tsc -b --pretty false"
+    "typecheck": "tsc -b --pretty false",
+    "test": "node --test tests/logs.test.mjs tests/download-progress.test.mjs tests/journal-data.test.mjs tests/message-language.test.mjs tests/journal-run.test.mjs tests/window-settings.test.mjs tests/overlay.test.mjs tests/hotkeys.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",

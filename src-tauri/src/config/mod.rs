@@ -53,6 +53,7 @@ pub fn load() -> Result<Value, String> {
 
 fn migrate(settings: &mut Value) -> bool {
     let before = settings.clone();
+    crate::hotkeys::migrate(settings);
     crate::journal_shortcut::migrate(settings);
     if let Some(app) = settings.get_mut("app").and_then(Value::as_object_mut) {
         app.remove("check_component_updates_on_launch");
@@ -111,8 +112,68 @@ fn migrate(settings: &mut Value) -> bool {
                 window.insert(key.to_owned(), Value::from(default));
             }
         }
+        // Shell-only refocus keys; the engine ignores them.
+        if !window
+            .get("refocus_game_when_running")
+            .is_some_and(Value::is_boolean)
+        {
+            window.insert("refocus_game_when_running".into(), Value::Bool(true));
+        }
+        if !window
+            .get("refocus_grace_sec")
+            .and_then(Value::as_f64)
+            .is_some_and(|value| value.is_finite() && value >= 0.0)
+        {
+            window.insert("refocus_grace_sec".into(), json!(1.0));
+        }
+        if !window
+            .get("refocus_cooldown_sec")
+            .and_then(Value::as_f64)
+            .is_some_and(|value| value.is_finite() && value >= 0.0)
+        {
+            window.insert("refocus_cooldown_sec".into(), json!(3.0));
+        }
+        if !window
+            .get("refocus_max_per_min")
+            .and_then(Value::as_u64)
+            .is_some()
+        {
+            window.insert("refocus_max_per_min".into(), json!(10));
+        }
+        if !window
+            .get("refocus_respect_user_switch")
+            .is_some_and(Value::is_boolean)
+        {
+            window.insert("refocus_respect_user_switch".into(), Value::Bool(true));
+        }
     }
     if let Some(root) = settings.as_object_mut() {
+        let overlay = root
+            .entry("overlay")
+            .or_insert_with(|| json!({"mode": "sidebar"}));
+        let valid = overlay
+            .get("mode")
+            .and_then(Value::as_str)
+            .is_some_and(|value| ["off", "sidebar", "corner"].contains(&value));
+        if !valid {
+            if !overlay.is_object() {
+                *overlay = json!({});
+            }
+            overlay["mode"] = Value::from("sidebar");
+        }
+        if !overlay.get("always_on_top").is_some_and(Value::is_boolean) {
+            overlay["always_on_top"] = Value::Bool(true);
+        }
+        if !overlay
+            .get("reassert_sec")
+            .and_then(Value::as_f64)
+            .is_some_and(|value| value.is_finite() && value >= 0.0)
+        {
+            overlay["reassert_sec"] = json!(1.0);
+        }
+        if !overlay.get("interactive").is_some_and(Value::is_boolean) {
+            overlay["interactive"] = Value::Bool(false);
+        }
         let tasks = root
             .entry("tasks")
             .or_insert_with(|| json!({"enabled": ["login_lobby"]}));
@@ -237,6 +298,76 @@ mod tests {
         assert_eq!(settings["game_window"]["resolution"], "1600x900");
         assert_eq!(settings["game_window"]["position"], "top_right");
         assert!(!migrate(&mut settings));
+    }
+
+    #[test]
+    fn migrates_global_hotkey_defaults_without_touching_explicit_values() {
+        let mut settings = json!({});
+        assert!(migrate(&mut settings));
+        assert_eq!(
+            settings["hotkeys"],
+            json!({
+                "start": crate::hotkeys::DEFAULT_START,
+                "stop": crate::hotkeys::DEFAULT_STOP,
+                "overlay_toggle": crate::hotkeys::DEFAULT_OVERLAY,
+                "overlay_toggle_enabled": true
+            })
+        );
+        assert!(!migrate(&mut settings));
+        settings["hotkeys"]["start"] = json!("Ctrl+Shift+J");
+        migrate(&mut settings);
+        assert_eq!(settings["hotkeys"]["start"], "Ctrl+Shift+J");
+        settings["hotkeys"]["stop"] = json!("");
+        migrate(&mut settings);
+        assert_eq!(settings["hotkeys"]["stop"], crate::hotkeys::DEFAULT_STOP);
+        settings["hotkeys"]["overlay_toggle"] = json!("");
+        migrate(&mut settings);
+        assert_eq!(
+            settings["hotkeys"]["overlay_toggle"],
+            crate::hotkeys::DEFAULT_OVERLAY
+        );
+    }
+
+    #[test]
+    fn migrates_overlay_mode_with_sidebar_default() {
+        let mut settings = json!({});
+        assert!(migrate(&mut settings));
+        assert_eq!(settings["overlay"]["mode"], json!("sidebar"));
+        assert_eq!(settings["overlay"]["always_on_top"], json!(true));
+        assert_eq!(settings["overlay"]["reassert_sec"], json!(1.0));
+        assert_eq!(settings["overlay"]["interactive"], json!(false));
+        assert!(!migrate(&mut settings));
+        let mut invalid = json!({"overlay": {"mode": "floating"}});
+        assert!(migrate(&mut invalid));
+        assert_eq!(invalid["overlay"]["mode"], json!("sidebar"));
+        let mut corner = json!({"overlay": {"mode": "corner", "always_on_top": false, "reassert_sec": 0.0, "interactive": true}});
+        migrate(&mut corner);
+        assert_eq!(corner["overlay"]["mode"], json!("corner"));
+        assert_eq!(corner["overlay"]["always_on_top"], json!(false));
+        assert_eq!(corner["overlay"]["reassert_sec"], json!(0.0));
+        assert_eq!(corner["overlay"]["interactive"], json!(true));
+    }
+
+    #[test]
+    fn migrates_refocus_defaults_and_preserves_explicit_values() {
+        let mut settings = json!({"game_window": {}});
+        assert!(migrate(&mut settings));
+        assert_eq!(settings["game_window"]["refocus_game_when_running"], json!(true));
+        assert_eq!(settings["game_window"]["refocus_grace_sec"], json!(1.0));
+        assert_eq!(settings["game_window"]["refocus_cooldown_sec"], json!(3.0));
+        assert_eq!(settings["game_window"]["refocus_max_per_min"], json!(10));
+        assert_eq!(settings["game_window"]["refocus_respect_user_switch"], json!(true));
+        assert!(!migrate(&mut settings));
+        settings["game_window"]["refocus_game_when_running"] = json!(false);
+        settings["game_window"]["refocus_grace_sec"] = json!(2.5);
+        settings["game_window"]["refocus_max_per_min"] = json!(4);
+        migrate(&mut settings);
+        assert_eq!(settings["game_window"]["refocus_game_when_running"], json!(false));
+        assert_eq!(settings["game_window"]["refocus_grace_sec"], json!(2.5));
+        assert_eq!(settings["game_window"]["refocus_max_per_min"], json!(4));
+        settings["game_window"]["refocus_grace_sec"] = json!("slow");
+        migrate(&mut settings);
+        assert_eq!(settings["game_window"]["refocus_grace_sec"], json!(1.0));
     }
 
     #[test]

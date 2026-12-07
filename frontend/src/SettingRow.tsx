@@ -4,7 +4,11 @@ import Icon, { type IconName } from "./Icon";
 
 export const SettingIcon = Icon;
 
-export default function SettingRow({ icon, title, description, language, children }: {
+export function SettingGroup({ children }: { children: ReactNode }) {
+  return <div className="setting-group">{children}</div>;
+}
+
+export default function SettingRow({ icon, title, description, children }: {
   icon: IconName; title: ReactNode; description: ReactNode; language: "zh-CN" | "en-US";
   children: ReactElement<{ type?: string; checked?: boolean; "aria-labelledby"?: string; "aria-describedby"?: string }>;
 }) {
@@ -15,7 +19,6 @@ export default function SettingRow({ icon, title, description, language, childre
     <SettingIcon name={icon} />
     <div className="setting-copy"><span id={`${id}-title`} className="setting-title">{title}</span><span id={`${id}-description`} className="setting-description">{description}</span></div>
     <div className={`setting-control${toggle ? " setting-toggle" : ""}`}>
-      {toggle && <span aria-hidden="true">{language === "zh-CN" ? (children.props.checked ? "开" : "关") : (children.props.checked ? "On" : "Off")}</span>}
       {control}
     </div>
   </div>;

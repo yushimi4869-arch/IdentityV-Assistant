@@ -42,6 +42,13 @@ ALIGN_TOL = 18.0        # 轴对齐容差：直=0°/90°，斜≈45~50°
 HSV_LO = (15, 100, 140)   # 黄带下限（门条 HSV≈(21,149,246)，玩家标记同色系）
 HSV_HI = (35, 255, 255)
 SCALE_MIN, SCALE_MAX = 0.04, 3.0   # 比例尺护栏：防异常玩家面积把窗炸开
+# ★ 2026-12-06 b22（12:49 局真机 · D006 可回退）：PC 全览「大地图面板」ROI（1920x1080）；
+#   只扫面板内以排除左下小地图 / 左侧背景黄条假门。调用方传 None = 旧全屏扫（D006）。
+MAP_PANEL_ROI = (470, 60, 1520, 1000)
+# 全览缩到最小档（scale <= 0.15）时门黄线细且偏暗（PC 全览实测 S≈80 / V≈130），
+# 旧 HSV_LO(S>=100, V>=140) 漏检；small_scale_relax=True 时改用下述低饱和下限补检。
+SMALL_SCALE_MAX = 0.15
+SMALL_SCALE_HSV_LO = (15, 75, 120)
 
 
 def _axis_stats(sub_mask):
@@ -66,12 +73,16 @@ def _axis_stats(sub_mask):
     return (cx, cy), int(m00), elong, ang
 
 
-def read_doors(img_bgr, scale=1.0):
+def read_doors(img_bgr, scale=1.0, *, map_roi=None, small_scale_relax=False):
     """从全览图 BGR 帧读门标记。返回 list[dict]：
         {"xy": (cx, cy), "open": bool, "angle": deg, "elong": float, "area": int}
     `scale` = 当帧玩家标记面积 / REF_PLAYER_AREA（缩放档比例尺；1.0 = 门样本档，
     路点档 ≈0.08）。面积窗按比例缩放；调用方（IndoorRoute._scan_doors）从
     `d["player"]["area"]` 取。缺省 1.0 = 旧行为（样本档校准）。
+    `map_roi`：4 元组 `(x1, y1, x2, y2)` 画布像素，按图像宽高 clamp 后把 ROI 外的
+    掩码像素置 0（输出坐标原点**不变**）；None = 旧全屏扫（D006 逐字节兼容）。
+    `small_scale_relax`：仅当（夹紧后）`scale <= SMALL_SCALE_MAX` 时改用
+    `SMALL_SCALE_HSV_LO` 补检 PC 全览小尺度细黄线门；False = 旧 HSV_LO（D006）。
     不在地图上 / 无门 / 非全览帧 ⇒ 返回 []（调用方自行门控 view 口径）。
     """
     if img_bgr is None:
@@ -80,7 +91,23 @@ def read_doors(img_bgr, scale=1.0):
     a_min = AREA_MIN * scale
     a_max = AREA_MAX * scale
     hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
-    m = cv2.inRange(hsv, np.array(HSV_LO, np.uint8), np.array(HSV_HI, np.uint8))
+    lo = (SMALL_SCALE_HSV_LO
+          if (small_scale_relax and scale <= SMALL_SCALE_MAX) else HSV_LO)
+    m = cv2.inRange(hsv, np.array(lo, np.uint8), np.array(HSV_HI, np.uint8))
+    if map_roi:
+        try:
+            x1, y1, x2, y2 = (float(v) for v in map_roi)
+            mh, mw = int(m.shape[0]), int(m.shape[1])
+            xa, xb = int(min(x1, x2)), int(max(x1, x2))
+            ya, yb = int(min(y1, y2)), int(max(y1, y2))
+            xa, xb = max(0, xa), min(mw - 1, xb)
+            ya, yb = max(0, ya), min(mh - 1, yb)
+            keep = np.zeros_like(m)
+            if xa <= xb and ya <= yb:
+                keep[ya:yb + 1, xa:xb + 1] = m[ya:yb + 1, xa:xb + 1]
+            m = keep
+        except (TypeError, ValueError):
+            pass
     n, lab, st, _ = cv2.connectedComponentsWithStats(m, 8)
     doors = []
     for i in range(1, n):
