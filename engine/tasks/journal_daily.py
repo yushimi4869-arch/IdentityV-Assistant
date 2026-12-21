@@ -6,7 +6,7 @@
   2. 按日期（周一起始 7 列）定位今日格子：先验模型 + 日历内日期数字 OCR 平面拟合自校准；
   3. 格子内有绿色勾（G 明显高于 R/B 的像素数 ≥ ``GREEN_MIN_PIXELS``）→ 今日已签，跳过；
   4. 未签则点今日格子 → 识别「获得新记忆 / 确认记录」弹窗 → 点「确认记录」→ 复核绿勾；
-  5. 回到大厅（ESC 关闭面板，直到重新识别到「开始推演」）。
+  5. 回到大厅（活动/日历子页忽略 ESC，点左上角返回箭头；直到重新识别到「开始推演」）。
 坐标均为 1920×1080 客户区基准。D006 可回退：``config.journal.journal_checkin=false``
 即整段不执行；「任务/里程碑奖励」仍为原 OCR 实验脚手架（``journal_rewards`` 默认关）。
 """
@@ -30,6 +30,8 @@ LOBBY_ACTIVITY_POINT = Point(1836.0, 387.0)
 ACTIVITY_DAILY_RECT = (0.0, 0.30, 0.13, 0.12)
 ACTIVITY_DAILY_POINT = Point(89.0, 386.0)
 CONFIRM_RECORD_POINT = Point(961.0, 966.0)
+# 加页手记大厅子页（活动 / 日历）左上角返回箭头；子页忽略 ESC，只认这个按钮
+BACK_ARROW_POINT = Point(46.0, 80.0)
 
 JOURNAL_LOBBY_ANCHORS = ("开始推演",)
 ACTIVITY_PAGE_ANCHORS = ("精彩活动", "每日任务", "每日签到")
@@ -421,6 +423,13 @@ class JournalDailyRoutine:
             if frame is not None and frame.text.has(*JOURNAL_LOBBY_ANCHORS, min_confidence=0.55):
                 self._dirty = False
                 return True
+            # 子页（活动/日历）忽略 ESC，先点左上角返回箭头；未离开时再用 ESC 兜底（弹窗可关）
+            if await self.ui.click_reference(BACK_ARROW_POINT, f"journal_daily_back_{step + 1}"):
+                await self.ui.sleep(0.6)
+                frame = await self.ui.read()
+                if frame is not None and frame.text.has(*JOURNAL_LOBBY_ANCHORS, min_confidence=0.55):
+                    self._dirty = False
+                    return True
             await self.ui.press("esc", f"journal_daily_back_esc_{step + 1}")
             await self.ui.sleep(0.5)
         return False

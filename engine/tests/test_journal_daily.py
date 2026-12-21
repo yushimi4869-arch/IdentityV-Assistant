@@ -211,8 +211,9 @@ def test_journal_checkin_clicks_today_confirms_and_persists(tmp_path: Path) -> N
     assert "签到成功" in first[0].message
     actions = [a for a, _ in ui.clicks]
     assert actions[:3] == ["journal_checkin_open_activity", "journal_checkin_open_calendar", "journal_checkin_confirm"]
-    assert len(ui.refs) == 1
-    clicked_point, ref_action = ui.refs[0]
+    today_refs = [(pt, act) for pt, act in ui.refs if act.startswith("journal_checkin_today_")]
+    assert len(today_refs) == 1
+    clicked_point, ref_action = today_refs[0]
     assert ref_action == "journal_checkin_today_1"
     expect = _expected_cell(21)
     assert abs(clicked_point.x - expect.x) <= 1.5 and abs(clicked_point.y - expect.y) <= 1.5
@@ -231,9 +232,11 @@ def test_journal_checkin_already_signed_skips_without_clicking_cell(tmp_path: Pa
     state = LoginRoutineState(tmp_path / "state.json")
     res = asyncio.run(_runner(ui, tmp_path, state=state).run())
     assert res[0].status == "skipped_already" and "已签到" in res[0].message
-    assert ui.refs == []
+    assert not any(act.startswith("journal_checkin_today_") for _, act in ui.refs)
     assert state.get("acc-1", "journal_checkin") == "skipped_already"
-    assert ui.keys and ui.keys[-1][0] == "esc"  # 日历页 ESC 回大厅
+    # 日历子页忽略 ESC：点左上角返回箭头回大厅，回到大厅后不再按 ESC
+    assert ui.refs and ui.refs[-1] == (journal_daily.BACK_ARROW_POINT, "journal_daily_back_1")
+    assert ui.keys == []
 
 
 def test_journal_checkin_not_in_lobby_returns_unavailable_without_input(tmp_path: Path) -> None:
@@ -257,7 +260,8 @@ def test_journal_checkin_no_popup_retries_twice_then_unavailable(tmp_path: Path,
     state = LoginRoutineState(tmp_path / "state.json")
     res = asyncio.run(_runner(ui, tmp_path, state=state).run())
     assert res[0].status == "unavailable" and "未出现签到弹窗" in res[0].message
-    assert [a for _, a in ui.refs] == ["journal_checkin_today_1", "journal_checkin_today_2"]
+    today_refs = [a for _, a in ui.refs if a.startswith("journal_checkin_today_")]
+    assert today_refs == ["journal_checkin_today_1", "journal_checkin_today_2"]
     assert state.get("acc-1", "journal_checkin") is None
     assert any("未确认回到大厅" in msg for _, msg in ui.logs)
 
