@@ -124,3 +124,4 @@ def test_resume_rechecks_screen_before_login_click() -> None:
 
     assert not clicked
     assert clicks == []
+

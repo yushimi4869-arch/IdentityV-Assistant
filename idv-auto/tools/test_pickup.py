@@ -320,7 +320,7 @@ class NoRegressionTests(unittest.TestCase):
 
 
 class GateDoorGuardTests(unittest.TestCase):
-    """★ 2026-10-03（主人"进室内后就别出门了"）：大门门禁的**三分语义**。
+    """★ 2026-10-03（用户"进室内后就别出门了"）：大门门禁的**三分语义**。
 
     语义（**别搞错**，我第一版就错了）：
       · 进楼前（`indoor=False`）        ⇒ **开**（进楼要开大门）
@@ -342,7 +342,7 @@ class GateDoorGuardTests(unittest.TestCase):
         self.assertTrue(d["act"], "进楼前必须能开大门：%s" % (d,))
 
     def test_gate_blocked_after_indoor(self):
-        """★★ 进楼后未撤离 ⇒ **不开**（主人的核心诉求：别出门）。"""
+        """★★ 进楼后未撤离 ⇒ **不开**（用户的核心诉求：别出门）。"""
         pol = self._gate()
         pol.indoor, pol.evacuating = True, False
         d = pol.decide(dict(present=True, active=False, kind="gate"), None, now=1000.0)
@@ -365,12 +365,27 @@ class GateDoorGuardTests(unittest.TestCase):
         self.assertTrue(d["act"], "回退开关必须恢复旧行为：%s" % (d,))
 
     def test_indoor_door_is_not_blocked(self):
-        """★ 室内门**不受门禁**（主人：室内部分空间的门要手动交互开）。"""
+        """★ 室内门**不受门禁**（用户：室内部分空间的门要手动交互开）。"""
         pol = self._gate()
         pol.indoor, pol.evacuating = True, False
         d = pol.decide(dict(present=True, active=False, kind="indoor_shut",
                             kind_score=1.0), None, now=1000.0)
         self.assertTrue(d["act"], "室内门不该被门禁拦住：%s" % (d,))
+
+    def test_should_engage_matches_gate_guard_for_loot_entry(self):
+        """★ Wave 2C：进楼未撤离面对大门时 should_engage 必须 False，防 Explore↔Loot 空转 320 拍。"""
+        from core.interact import InteractPolicy
+        gate_door = dict(present=True, active=False, kind="gate", kind_score=0.98)
+        pol = self._gate()
+        pol.indoor, pol.evacuating = False, False
+        self.assertTrue(pol.should_engage(gate_door, None, now=1000.0))
+        pol.indoor, pol.evacuating = True, False
+        self.assertFalse(pol.should_engage(gate_door, None, now=1001.0))
+        pol.indoor, pol.evacuating = True, True
+        self.assertTrue(pol.should_engage(gate_door, None, now=1002.0))
+        pol_off = InteractPolicy(gate_only_when_evac=False)
+        pol_off.indoor, pol_off.evacuating = True, False
+        self.assertTrue(pol_off.should_engage(gate_door, None, now=1003.0))
 
 
 class ChestDedupTests(unittest.TestCase):
@@ -446,7 +461,7 @@ class ChestDedupTests(unittest.TestCase):
 class BagFullTests(unittest.TestCase):
     """★ 特殊区域解锁流程 02：识别**背包已满** ⇒ 才走丢弃分支（03）。
 
-    主人 2026-10-05：「只丢辞章那六个格子里的最低价值物品，道具栏不用动」。
+    用户 2026-10-05：「只丢辞章那六个格子里的最低价值物品，道具栏不用动」。
     ⚠️ **不盲点**（D008）：必须**识别到**背包满才动手丢弃。
     """
 
@@ -2502,6 +2517,201 @@ class FixB32PrepRoomLootLoopTests(unittest.TestCase):
             self.assertEqual(pol._suppress_until, 0.0)
             self.assertTrue(pol.should_engage(None, dict(self._CHEST), now=1008.1),
                             "旧行为下同一徽章仍可立即重入")
+        finally:
+            config.INTERACT.clear()
+            config.INTERACT.update(old)
+
+
+class ChestRepositionNoPromptTests(unittest.TestCase):
+    """★ TODO-1212（2026-12-12）：贴身紫箱无 `[F]`/可拾取 → 后撤/侧移有界重试。
+
+    闭环口径：每步 = 移动一小步 → 下一拍重抓帧重检；最多 3 步；仍无提示 →
+    记 `chest_no_prompt` 诊断、转下一目标。禁止原地长按 F / 空按不记诊断。
+    """
+
+    _CHEST = {"found": True, "score": 0.85, "center": (800, 700), "scale": 1.0}
+    _GONE = {"found": False, "score": -1.0, "center": None, "scale": None}
+
+    def _ctx(self, pol):
+        import types
+        downs, ups, taps, logs = [], [], [], []
+        inp = types.SimpleNamespace(
+            key_tap=lambda key, **kw: taps.append(key),
+            key_down=lambda key: downs.append(key),
+            key_up=lambda key: ups.append(key),
+        )
+        ctx = types.SimpleNamespace(
+            frame=object(), inp=inp, motion=None, strict=False, quota=None,
+            interact_policy=pol, badge_sampler=None, evacuating=False,
+            entry_node_done=True, _door={},
+            _badge=dict(self._GONE), taps=taps, downs=downs, ups=ups, logs=logs,
+            # Q 交接票据已过期（age>2s）→ 首拍不再拿旧徽章顶替；但「确有紫箱目标」
+            # 标记在 enter() 快照时已置位。
+            q_loot_badge={"badge": dict(self._CHEST), "at": 900.0},
+        )
+        ctx.log = lambda m: logs.append(str(m))
+        ctx.badge = lambda: dict(ctx._badge)
+        ctx.perceive = lambda refresh=False: types.SimpleNamespace(door=ctx._door)
+        return ctx
+
+    @staticmethod
+    def _stub_pickup(pol, found=False):
+        class _MockPickup:
+            def read(self, _frame):
+                return {"found": found, "keys": [], "texts": []}
+        pol._pickup = _MockPickup()
+
+    @staticmethod
+    def _base_cfg(**over):
+        cfg = dict(
+            chest_reposition_enabled=True,
+            chest_reposition_max_steps=3,
+            chest_reposition_retreat_sec=0.0,
+            chest_reposition_side_sec=0.0,
+            chest_post_pickup_wait_sec=0.0,
+            chest_post_pickup_poll_sec=0.0,
+            chest_min_open_total_sec=0.0,
+            chest_stale_badge_sec=0.0,
+            loot_max_sec=0.0,
+            chest_cancel_esc_on_exit_enabled=True,
+            chest_bag_delta_confirm_enabled=True,
+            chest_esc_skip_if_pickup_panel_enabled=True,
+            chest_blacklist_sec=0.0,
+            chest_blacklist_px=0.0,
+            loot_give_up_on_timeout_enabled=False,
+        )
+        cfg.update(over)
+        return cfg
+
+    def _run(self, ctx, lo, now):
+        import tasks.states as ts  # noqa: F401  (保证状态类可解析)
+        return lo.update(ctx)
+
+    def test_policy_plan_sequence_retreat_then_sides(self):
+        """纯策略：步骤序列 = 后撤 S → 侧 A → 侧 D；超限 exhausted。"""
+        from core.interact import ChestRepositionPolicy
+        rep = ChestRepositionPolicy(max_steps=3, retreat_sec=0.35, side_sec=0.2)
+        self.assertEqual(rep.plan(), {"kind": "retreat", "key": "s", "sec": 0.35})
+        rep.advance()
+        self.assertEqual(rep.plan(), {"kind": "side", "key": "a", "sec": 0.2})
+        rep.advance()
+        self.assertEqual(rep.plan(), {"kind": "side", "key": "d", "sec": 0.2})
+        rep.advance()
+        self.assertTrue(rep.exhausted)
+        self.assertIsNone(rep.plan())
+
+    def test_retreat_recovers_prompt_then_presses_f(self):
+        """后撤一步后徽章重现 → 退出重试链，按 F 开箱。"""
+        from unittest import mock
+        import config
+        import tasks.states as ts
+
+        now = [1000.0]
+        old = dict(config.INTERACT)
+        config.INTERACT.update(self._base_cfg())
+        try:
+            pol = I.InteractPolicy(pickup_poll=0.0, pickup_enabled=True, chest_cd=0.0)
+            self._stub_pickup(pol)
+            ctx = self._ctx(pol)
+            with mock.patch("tasks.states.time.time", side_effect=lambda: now[0]):
+                lo = ts.Loot()
+                lo.enter(ctx)
+                # 第 1 拍：无门/面板/徽章 → 后撤 S 一小步，留停重检
+                self.assertIsNone(lo.update(ctx))
+                self.assertEqual(ctx.downs, ["s"], "第 1 步必须后撤 S")
+                self.assertEqual(ctx.ups, ["s"])
+                self.assertEqual(ctx.taps, [], "重试期间禁止按 F")
+                # 第 2 拍：徽章重现 → 既有开箱链接管，按 F
+                ctx._badge = dict(self._CHEST)
+                self.assertIsNone(lo.update(ctx))
+                self.assertEqual(ctx.taps, ["f"])
+        finally:
+            config.INTERACT.clear()
+            config.INTERACT.update(old)
+
+    def test_sidestep_recovers_prompt_after_retreat(self):
+        """后撤仍无按钮 → 侧移微调；侧移后徽章重现 → 按 F。"""
+        from unittest import mock
+        import config
+        import tasks.states as ts
+
+        now = [1000.0]
+        old = dict(config.INTERACT)
+        config.INTERACT.update(self._base_cfg())
+        try:
+            pol = I.InteractPolicy(pickup_poll=0.0, pickup_enabled=True, chest_cd=0.0)
+            self._stub_pickup(pol)
+            ctx = self._ctx(pol)
+            with mock.patch("tasks.states.time.time", side_effect=lambda: now[0]):
+                lo = ts.Loot()
+                lo.enter(ctx)
+                self.assertIsNone(lo.update(ctx))
+                self.assertEqual(ctx.downs, ["s"])
+                # 第 2 拍：后撤无效 → 侧移（徽章票据中心偏左 → 先 A）
+                self.assertIsNone(lo.update(ctx))
+                self.assertEqual(ctx.downs, ["s", "a"])
+                # 第 3 拍：徽章重现 → 按 F
+                ctx._badge = dict(self._CHEST)
+                self.assertIsNone(lo.update(ctx))
+                self.assertEqual(ctx.taps, ["f"])
+        finally:
+            config.INTERACT.clear()
+            config.INTERACT.update(old)
+
+    def test_exhausted_logs_chest_no_prompt_and_leaves_without_f(self):
+        """3 步仍无按钮 → 记 chest_no_prompt 诊断、转下一目标；全程不按 F。"""
+        from unittest import mock
+        import config
+        import tasks.states as ts
+
+        now = [1000.0]
+        old = dict(config.INTERACT)
+        config.INTERACT.update(self._base_cfg())
+        try:
+            pol = I.InteractPolicy(pickup_poll=0.0, pickup_enabled=True, chest_cd=0.0)
+            self._stub_pickup(pol)
+            ctx = self._ctx(pol)
+            with mock.patch("tasks.states.time.time", side_effect=lambda: now[0]):
+                lo = ts.Loot()
+                lo.enter(ctx)
+                self.assertIsNone(lo.update(ctx))   # 后撤 S
+                self.assertIsNone(lo.update(ctx))   # 侧移 A
+                self.assertIsNone(lo.update(ctx))   # 侧移 D
+                nxt = lo.update(ctx)                # 超限 → 诊断退出
+            self.assertEqual(nxt, "Explore")
+            self.assertEqual(ctx.taps, [], "超限放弃全程禁止按 F（禁止空按）")
+            self.assertEqual(ctx.downs, ["s", "a", "d"])
+            self.assertEqual(ctx.ups, ["s", "a", "d"])
+            self.assertTrue(any("chest_no_prompt" in s for s in ctx.logs),
+                            "超限必须落 chest_no_prompt 诊断日志")
+            self.assertEqual(getattr(ctx, "_chest_no_prompt_count", 0), 1)
+            self.assertGreater(pol._suppress_until, now[0],
+                               "放弃后应 give_up 短时抑制，防 1s 内重入同一箱")
+        finally:
+            config.INTERACT.clear()
+            config.INTERACT.update(old)
+
+    def test_d006_off_keeps_legacy_immediate_exit(self):
+        """D006：chest_reposition_enabled=False ⇒ 旧行为，无后撤/侧移，一拍交还 Explore。"""
+        from unittest import mock
+        import config
+        import tasks.states as ts
+
+        now = [1000.0]
+        old = dict(config.INTERACT)
+        config.INTERACT.update(self._base_cfg(chest_reposition_enabled=False))
+        try:
+            pol = I.InteractPolicy(pickup_poll=0.0, pickup_enabled=True, chest_cd=0.0)
+            self._stub_pickup(pol)
+            ctx = self._ctx(pol)
+            with mock.patch("tasks.states.time.time", side_effect=lambda: now[0]):
+                lo = ts.Loot()
+                lo.enter(ctx)
+                nxt = lo.update(ctx)
+            self.assertEqual(nxt, "Explore", "D006 关闭必须逐字节旧行为（立即退出）")
+            self.assertEqual(ctx.downs, [], "旧行为不得发任何后撤/侧移")
+            self.assertEqual(ctx.taps, [])
+            self.assertFalse(any("chest_no_prompt" in s for s in ctx.logs))
         finally:
             config.INTERACT.clear()
             config.INTERACT.update(old)

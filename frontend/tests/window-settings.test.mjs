@@ -23,7 +23,7 @@ before(async () => {
 });
 after(async () => { await server?.close(); });
 
-function settings(borderless, alwaysOnTop = true, focusOnStart = true, refocus = true, overlayTop = true) {
+function settings(borderless, alwaysOnTop = true) {
   return {
     tasks: { enabled: ["login_lobby"] },
     app: {
@@ -37,21 +37,10 @@ function settings(borderless, alwaysOnTop = true, focusOnStart = true, refocus =
     game_window: {
       executable_path: "", resolution: "1600x900", position: "top_right", borderless_layout: borderless,
       always_on_top: alwaysOnTop,
-      focus_game_on_start: focusOnStart,
-      refocus_game_when_running: refocus,
-      refocus_grace_sec: 1.0,
-      refocus_cooldown_sec: 3.0,
-      refocus_max_per_min: 10,
-      refocus_respect_user_switch: true,
       process_names: ["dwrg.exe", "IdentityV.exe"], title_contains: ["第五人格", "Identity V"],
       class_names: [],
     },
     capture: { backend: "wgc", idle_fps: 3, active_fps: 10 },
-    hotkeys: {
-      start: "Ctrl+Alt+J", stop: "Ctrl+Alt+K", overlay_toggle: "Ctrl+Alt+O",
-      overlay_toggle_enabled: true,
-    },
-    overlay: { mode: "sidebar", always_on_top: overlayTop, reassert_sec: 1.0, interactive: false },
     vision: { template_threshold: 0.85, state_confirmation_count: 2 },
     automation: {
       login_platform: "android", login_timeout_seconds: 300, screenshot_after_click_ms: 500,
@@ -63,8 +52,8 @@ function settings(borderless, alwaysOnTop = true, focusOnStart = true, refocus =
   };
 }
 
-const render = (language, borderless, alwaysOnTop, focusOnStart, refocus, overlayTop) => renderToStaticMarkup(createElement(SettingsPage, {
-  language, settings: settings(borderless, alwaysOnTop, focusOnStart, refocus, overlayTop), setSettings: () => {}, support: null, onNotice: () => {},
+const render = (language, borderless, alwaysOnTop) => renderToStaticMarkup(createElement(SettingsPage, {
+  language, settings: settings(borderless, alwaysOnTop), setSettings: () => {}, support: null, onNotice: () => {},
 }));
 
 function switchRow(markup, label) {
@@ -79,10 +68,10 @@ test("borderless layout switch renders with its saved value and hint", () => {
   const off = switchRow(render("zh-CN", false), "无边框布局");
   assert.match(off, /role="switch"/);
   assert.match(off, /默认保留游戏原窗口样式/);
-  assert.ok(!off.includes("checked"), "default keeps the native game window style");
+  assert.match(off, /role="switch"[^>]*aria-checked="false"/, "default keeps the native game window style");
 
   const on = switchRow(render("zh-CN", true), "无边框布局");
-  assert.match(on, /role="switch"[^>]*checked=""/);
+  assert.match(on, /role="switch"[^>]*aria-checked="true"/);
 });
 
 test("borderless layout text is translated in English", () => {
@@ -101,12 +90,12 @@ test("engine settings payload carries borderless_layout through game_window", ()
 
 test("always-on-top switch renders with its saved value and warning", () => {
   const on = switchRow(render("zh-CN", false, true), "游戏窗口置顶");
-  assert.match(on, /role="switch"[^>]*checked=""/);
+  assert.match(on, /role="switch"[^>]*aria-checked="true"/);
   assert.match(on, /关闭后不再强制置顶/);
 
   const off = switchRow(render("zh-CN", false, false), "游戏窗口置顶");
   assert.match(off, /role="switch"/);
-  assert.ok(!off.includes("checked"), "the opt-out stays unchecked");
+  assert.match(off, /role="switch"[^>]*aria-checked="false"/, "the opt-out stays unchecked");
 });
 
 test("always-on-top label and payload are translated and carried to the engine", () => {
@@ -114,83 +103,6 @@ test("always-on-top label and payload are translated and carried to the engine",
   assert.match(row, /no longer forced on top/);
   assert.equal(engineSettingsPayload(settings(false, true)).game_window.always_on_top, true);
   assert.equal(engineSettingsPayload(settings(false, false)).game_window.always_on_top, false);
-});
-
-test("focus-game-on-start switch, translation and payload", () => {
-  const on = switchRow(render("zh-CN", false, true, true), "启动任务前聚焦游戏窗口");
-  assert.match(on, /role="switch"[^>]*checked=""/);
-  assert.match(on, /避免引擎因 Windows 前台锁无法发送输入/);
-
-  const off = switchRow(render("zh-CN", false, true, false), "启动任务前聚焦游戏窗口");
-  assert.match(off, /role="switch"/);
-  assert.ok(!off.includes("checked"), "the opt-out stays unchecked");
-
-  const english = switchRow(render("en-US", false, true, true), "Focus the game before starting a task");
-  assert.match(english, /foreground lock cannot block engine input/);
-
-  assert.equal(
-    engineSettingsPayload(settings(false, true, true)).game_window.focus_game_on_start,
-    true,
-  );
-  assert.equal(
-    engineSettingsPayload(settings(false, true, false)).game_window.focus_game_on_start,
-    false,
-  );
-});
-
-test("refocus-game switch renders, translates and stays in the saved payload", () => {
-  const on = switchRow(render("zh-CN", false, true, true, true), "运行中失焦自动拉回");
-  assert.match(on, /role="switch"[^>]*checked=""/);
-  assert.match(on, /暂停自动拉回 60 秒/);
-
-  const off = switchRow(render("zh-CN", false, true, true, false), "运行中失焦自动拉回");
-  assert.match(off, /role="switch"/);
-  assert.ok(!off.includes("checked"), "the opt-out stays unchecked");
-
-  const english = switchRow(
-    render("en-US", false, true, true, true),
-    "Pull the game back when focus is lost",
-  );
-  assert.match(english, /pauses for 60 seconds/);
-
-  assert.equal(
-    engineSettingsPayload(settings(false, true, true, true)).game_window.refocus_game_when_running,
-    true,
-  );
-  assert.equal(
-    engineSettingsPayload(settings(false, true, true, false)).game_window.refocus_game_when_running,
-    false,
-  );
-});
-
-test("overlay always-on-top switch is separate from the game window switch", () => {
-  const on = switchRow(render("zh-CN", false, true, true, true, true), "日志遮罩始终置顶");
-  assert.match(on, /role="switch"[^>]*checked=""/);
-  assert.match(on, /只作用于日志遮罩，不改变游戏窗口的层级/);
-  assert.ok(!on.includes("游戏窗口置顶"), "the row must not reuse the game-window wording");
-
-  const off = switchRow(render("zh-CN", false, true, true, true, false), "日志遮罩始终置顶");
-  assert.match(off, /role="switch"/);
-  assert.ok(!off.includes("checked"), "the overlay opt-out stays unchecked");
-
-  const english = switchRow(
-    render("en-US", false, true, true, true, true),
-    "Keep the log overlay on top",
-  );
-  assert.match(english, /never the game window&#x27;s z-order/);
-
-  const payloadOn = engineSettingsPayload(settings(false, true, true, true, true));
-  const payloadOff = engineSettingsPayload(settings(false, true, true, true, false));
-  assert.equal(payloadOn.overlay.always_on_top, true);
-  assert.equal(payloadOff.overlay.always_on_top, false);
-  assert.equal(payloadOn.game_window.always_on_top, true);
-});
-
-test("overlay click-through switch defaults off and is explicit", () => {
-  const row = switchRow(render("zh-CN", false), "允许鼠标操作日志遮罩");
-  assert.match(row, /role="switch"/);
-  assert.ok(!row.includes("checked"), "click-through must stay the default");
-  assert.match(row, /默认点击穿透且不抢焦点/);
 });
 
 test("overlay state line explains every runtime reason", () => {

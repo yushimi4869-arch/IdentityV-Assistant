@@ -24,3 +24,4 @@ class AutomationContext:
     state_history: StateHistory
     emit: Emitter
     memory_guard: MemoryGuard = field(default_factory=MemoryGuard)
+

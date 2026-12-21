@@ -4,7 +4,7 @@
 用法：
     python tools/verify_frontier_fix.py logs/_p0_live3_frames logs/_p0_live2_frames
 
-判据（主人的第 1 步验收）：
+判据（用户的第 1 步验收）：
   · 旧语义（frontier=0）下"不可达"的路点数 → 新语义（frontier=14）下应**大幅下降**；
   · 同时**不许**把所有点都放行为可走（否则等于"黑区全可走"= 走出地图）；
   · 吸附距离的分布不许恶化（吸附太远说明判据在瞎救）。

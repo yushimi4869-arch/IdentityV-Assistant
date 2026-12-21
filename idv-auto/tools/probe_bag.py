@@ -10,7 +10,7 @@
   · 但点完 **7 秒没等到「是否花费」弹窗** → 代码按 `推测没有需要维修的物品` 收尾。
 两种可能必须用证据分开：
   (a) 按钮**真的在**、但点击没生效（坐标 / 交互 / 时序问题）；
-  (b) 按钮**根本不在**（OCR 误检），主人其实已经全部修好。
+  (b) 按钮**根本不在**（OCR 误检），用户其实已经全部修好。
 而 `lobby_repair.py` **失败时不存帧** → 事后无从复盘。本工具就是补这个洞：
 **把帧存下来、把整屏 OCR 打出来**，让"按钮到底在不在"变成一件可查的事。
 
@@ -18,7 +18,7 @@
 用法
 ════════════════════════════════════════════════════════════════════
     $PY tools/probe_bag.py                # 点「背包」→ 抓帧存档 + OCR → 点返回（共 2 次点击）
-    $PY tools/probe_bag.py --no-touch     # ★0 点击：只抓当前画面（主人自己把背包开着时用）
+    $PY tools/probe_bag.py --no-touch     # ★0 点击：只抓当前画面（用户自己把背包开着时用）
     $PY tools/probe_bag.py --out-dir pngshots/bag_probe
 
 默认存档到 `logs/bag_probe/<UTC 时间戳>_{lobby,bag}.png`（`logs/` 不入样本库）。
@@ -88,7 +88,7 @@ def dump(items, tag):
 def main():
     ap = argparse.ArgumentParser(description="看清背包界面（抓帧存档 + 整屏 OCR）")
     ap.add_argument("--no-touch", action="store_true",
-                    help="★0 点击：只抓当前画面（主人自己把背包开着时用）")
+                    help="★0 点击：只抓当前画面（用户自己把背包开着时用）")
     ap.add_argument("--out-dir", default=os.path.join("logs", "bag_probe"))
     ap.add_argument("--inst", type=int, default=None, help="MuMu 实例号（默认 config.EMU_INSTANCE）")
     ap.add_argument("--settle", type=float, default=1.6, help="点完「背包」等界面弹出再抓帧的秒数")
@@ -130,7 +130,7 @@ def main():
         return 2
 
     if args.no_touch:
-        print("\n(0 点击模式：到此为止。要看背包请主人自己点开「背包」后再跑一次 --no-touch)")
+        print("\n(0 点击模式：到此为止。要看背包请用户自己点开「背包」后再跑一次 --no-touch)")
         cap.close()
         return 0
 
@@ -167,7 +167,7 @@ def main():
     inp.tap(bx, by)
     time.sleep(args.settle * 0.6)
     hit2 = dump(scan(cap.grab()), "点返回之后")
-    print("\n回到大厅：%s" % ("✔" if hit2["lobby"] else "✘ 需主人手动收尾"))
+    print("\n回到大厅：%s" % ("✔" if hit2["lobby"] else "✘ 需用户手动收尾"))
     cap.close()
     return 0 if hit2["lobby"] else 1
 

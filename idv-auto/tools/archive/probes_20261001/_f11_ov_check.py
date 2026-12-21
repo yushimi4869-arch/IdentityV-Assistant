@@ -60,12 +60,12 @@ if len(ov) >= 2:
                   % (ov[i]["f"][-8:], ov[j]["f"][-8:], 2.0 * inter / max(1, A.sum() + B.sum()),
                      A.sum(), B.sum()))
 
-# 与主人指引图比
+# 与用户指引图比
 GUIDE = os.path.join(ROOT, "logs", "route_guide", "route_waypoints.png")
 gi = load(r"C:\Users\user\Documents\MuMu共享文件夹\Screenshots\随机箱子位置&路线指引样本\路线指引原图&随机箱子样本1.png")
 g = gi[P[1]:P[3], P[0]:P[2]].astype(np.float32).mean(2)
 gs = g > 62
-print("\n主人指引图(样本1) struct px =", int(gs.sum()))
+print("\n用户指引图(样本1) struct px =", int(gs.sum()))
 for r in ov[:8]:
     A, B = r["struct"], gs
     inter = (A & B).sum()

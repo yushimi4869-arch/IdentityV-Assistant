@@ -40,15 +40,137 @@ fn valid_game(path: &Path) -> bool {
             .is_some_and(|name| name.eq_ignore_ascii_case("dwrg.exe"))
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GameWindowOptions {
+    pub(crate) borderless_layout: bool,
+    pub(crate) always_on_top: bool,
+    pub(crate) position: String,
+}
+
+#[allow(dead_code)]
+pub(crate) fn effective_window_geometry(
+    in_child_session: bool,
+    resolution: &str,
+    options: &GameWindowOptions,
+) -> (i32, i32, bool, String) {
+    if in_child_session {
+        return (1920, 1080, true, "top_left".to_string());
+    }
+    let (width, height) = parse_resolution(resolution).unwrap_or((1920, 1080));
+    (width, height, options.borderless_layout, options.position.clone())
+}
+
+pub(crate) fn parse_resolution(value: &str) -> Option<(i32, i32)> {
+    let (width, height) = value.trim().split_once(['x', 'X'])?;
+    let width: i32 = width.trim().parse().ok()?;
+    let height: i32 = height.trim().parse().ok()?;
+    (640..=3840).contains(&width)
+        .then_some(())
+        .filter(|_| (360..=2160).contains(&height))?;
+    Some((width, height))
+}
+
+/// 游戏启动后按其窗口句柄强制落到目标客户区尺寸。
+///
+/// 第五人格会记住上次分辨率，单靠启动参数并不稳定；这里在窗口出现后
+/// 连续校正几次，保证分身会话里的游戏就是 1920×1080（或调用方指定值）。
 #[cfg(windows)]
-fn launch_direct(path: &Path, proxy_port: u16) -> Result<(), String> {
+fn settle_game_window(pid: u32, width: i32, height: i32) {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+        SetWindowLongPtrW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOZORDER, SWP_SHOWWINDOW, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+        WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    };
+
+    unsafe extern "system" fn pick_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = &mut *(lparam.0 as *mut (u32, i64, HWND));
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != state.0 {
+            return BOOL(1);
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return BOOL(1);
+        }
+        let area = (rect.right - rect.left) as i64 * (rect.bottom - rect.top) as i64;
+        if area > state.1 {
+            state.1 = area;
+            state.2 = hwnd;
+        }
+        BOOL(1)
+    }
+
+    let mut target = HWND::default();
+    for _ in 0..40 {
+        let mut state = (pid, 0i64, HWND::default());
+        let _ = unsafe {
+            EnumWindows(
+                Some(pick_window),
+                LPARAM((&mut state as *mut (u32, i64, HWND)) as isize),
+            )
+        };
+        if !state.2.0.is_null() && state.1 > 400 * 300 {
+            target = state.2;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    if target.0.is_null() {
+        return;
+    }
+    for delay in [900u64, 2200, 4200] {
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        unsafe {
+            let style = GetWindowLongPtrW(target, GWL_STYLE) as u32;
+            let borderless = (style
+                & !(WS_CAPTION.0
+                    | WS_THICKFRAME.0
+                    | WS_MINIMIZEBOX.0
+                    | WS_MAXIMIZEBOX.0
+                    | WS_SYSMENU.0))
+                | WS_POPUP.0
+                | WS_VISIBLE.0;
+            SetWindowLongPtrW(target, GWL_STYLE, borderless as isize);
+            let _ = SetWindowPos(
+                target,
+                None,
+                0,
+                0,
+                width,
+                height,
+                SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn launch_direct(path: &Path, proxy_port: u16, resolution: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     if !valid_game(path) || proxy_port == 0 {
         return Err("游戏程序或登录代理端口无效".into());
     }
+    let (width, height) = parse_resolution(resolution).unwrap_or((1920, 1080));
     let proxy = format!("http://127.0.0.1:{proxy_port}");
-    std::process::Command::new(path)
+    let child = std::process::Command::new(path)
         .args(["--start_from_launcher=1", "--is_multi_start"])
+        .args([
+            "-screen-width",
+            &width.to_string(),
+            "-screen-height",
+            &height.to_string(),
+            "-screen-fullscreen",
+            "0",
+            "-popupwindow",
+        ])
         .current_dir(path.parent().ok_or("游戏目录无效")?)
         .env("HTTP_PROXY", &proxy)
         .env("HTTPS_PROXY", &proxy)
@@ -60,6 +182,8 @@ fn launch_direct(path: &Path, proxy_port: u16) -> Result<(), String> {
         .creation_flags(0x00000008 | 0x00000200)
         .spawn()
         .map_err(|error| format!("启动第五人格失败：{error}"))?;
+    let pid = child.id();
+    std::thread::spawn(move || settle_game_window(pid, width, height));
     Ok(())
 }
 
@@ -114,7 +238,7 @@ mod tests {
             String::from_utf8_lossy(&compile.stderr)
         );
         let before = std::env::var_os("HTTP_PROXY");
-        launch_direct(&game, 54321).unwrap();
+        launch_direct(&game, 54321, "1920x1080").unwrap();
         let evidence = directory.path().join("launch-evidence.txt");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !evidence.is_file() && std::time::Instant::now() < deadline {
@@ -130,12 +254,36 @@ mod tests {
                 "http://127.0.0.1:54321",
                 "http://127.0.0.1:54321",
                 "--start_from_launcher=1",
-                "--is_multi_start"
+                "--is_multi_start",
+                "-screen-width",
+                "1920",
+                "-screen-height",
+                "1080",
+                "-screen-fullscreen",
+                "0",
+                "-popupwindow"
             ]
         );
         assert!(
             std::env::var_os("HTTP_PROXY") == before,
             "parent proxy environment changed"
+        );
+    }
+
+    #[test]
+    fn child_session_game_forces_borderless_1920x1080() {
+        let options = GameWindowOptions {
+            borderless_layout: false,
+            always_on_top: false,
+            position: "top_right".into(),
+        };
+        assert_eq!(
+            effective_window_geometry(true, "1600x900", &options),
+            (1920, 1080, true, "top_left".to_string())
+        );
+        assert_eq!(
+            effective_window_geometry(false, "1600x900", &options),
+            (1600, 900, false, "top_right".to_string())
         );
     }
 
@@ -161,3 +309,4 @@ mod tests {
         .is_err());
     }
 }
+

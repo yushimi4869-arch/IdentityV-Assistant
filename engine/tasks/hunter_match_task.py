@@ -10,6 +10,7 @@ from core.enums import TaskFinishReason
 from input.windows_sendinput import ForegroundLostError, WindowsSendInput
 from tasks.base import TaskControl, await_with_workers, cancel_tasks
 from tasks.blackjack_task import BlackjackTask, _Stopped, _WindowLost, _WindowRecoveryTimeout
+from tasks.mode_entry import ensure_mode_entry
 from vision.blackjack_detector import BlackjackDetector
 from vision.home_detector import detect_home_book
 from vision.hunter_detector import HunterDetector
@@ -60,6 +61,8 @@ class HunterMatchTask(BlackjackTask):
         self.ocr = RapidOcrEngine()
         self._ocr_warning_logged = False
         self._surrender_clock: SurrenderClock | None = None
+        self._clock_probe_at = 0.0
+        self._clock_probe_value = False
 
     def _infinite(self, ctx: AutomationContext) -> bool:
         setting = "hunter_rank_infinite_loop" if self.ranked else "hunter_match_infinite_loop"
@@ -70,6 +73,12 @@ class HunterMatchTask(BlackjackTask):
         try:
             await self._capture(ctx, control)
             ctx.input.backend = WindowsSendInput((await self._input_window(ctx, control)).hwnd)
+            entry = await ensure_mode_entry(
+                ctx, control, "hunter_rank" if self.ranked else "hunter_match"
+            )
+            if entry.status == "closed":
+                await self._log(ctx, "warning", f"排位当前未开放，任务结束：{entry.detail}")
+                return TaskFinishReason.COMPLETED
             while True:
                 try:
                     await self._cycle(ctx, control)
@@ -142,7 +151,14 @@ class HunterMatchTask(BlackjackTask):
         priorities += ["home", "playing", "loading"]
         for name in priorities:
             if await self._confirmed(ctx, control, image, name):
+                if name == "loading" and await self._clock_playing(ctx, control, image):
+                    # In-match frame: the bottom-left role icon can be hidden by
+                    # an overlay while the loading template keeps matching the
+                    # scene, so the HUD clock wins over the icon here.
+                    return "playing"
                 return name
+        if await self._clock_playing(ctx, control, image):
+            return "playing"
         return None
 
     async def _cycle(self, ctx: AutomationContext, control: TaskControl) -> None:
@@ -226,7 +242,10 @@ class HunterMatchTask(BlackjackTask):
         await self._input_window(ctx, control)
         if self._resume_recheck:
             image = await self._capture(ctx, control)
-            if not await self._confirmed(ctx, control, image, "playing"):
+            if not (
+                await self._confirmed(ctx, control, image, "playing")
+                or await self._clock_playing(ctx, control, image)
+            ):
                 return False
             self._resume_recheck = False
         return True
@@ -261,6 +280,27 @@ class HunterMatchTask(BlackjackTask):
                     del timers[name]
                 else:
                     timers[name] = self._now(control) + self.rng.uniform(*ACTION_INTERVALS[name])
+
+    async def _clock_playing(self, ctx: AutomationContext, control: TaskControl, image) -> bool:
+        """D006: infer an in-match frame from the top-left HUD clock.
+
+        The icon template at (0,930,140,1080) is the primary signal, but the
+        live-log overlay or a dark map can hide it; the countdown ``mm:ss`` in
+        the HUD is always drawn once the match starts.
+        """
+        automation = getattr(getattr(ctx, "config", None), "automation", None)
+        if not bool(getattr(automation, "hunter_in_match_clock_enabled", True)):
+            return False
+        interval = float(getattr(automation, "hunter_in_match_clock_interval_sec", 1.5) or 1.5)
+        now = self._now(control)
+        if now < self._clock_probe_at:
+            return self._clock_probe_value
+        self._clock_probe_at = now + interval
+        try:
+            self._clock_probe_value = self._displayed_seconds(image) is not None
+        except RuntimeError:
+            self._clock_probe_value = False
+        return self._clock_probe_value
 
     def _displayed_seconds(self, image) -> int | None:
         import cv2
@@ -298,7 +338,9 @@ class HunterMatchTask(BlackjackTask):
                 if await self._confirmed(ctx, control, image, "loading"):
                     return
                 if not surrendering:
-                    if await self._confirmed(ctx, control, image, "playing"):
+                    if await self._confirmed(ctx, control, image, "playing") or await self._clock_playing(
+                        ctx, control, image
+                    ):
                         missing_playing = 0
                     else:
                         missing_playing += 1

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""打怪自动化（2026-10-21 主人拍板：「怪不会自己走，遇到怪直接打」）。
+"""打怪自动化（2026-10-21 用户拍板：「怪不会自己走，遇到怪直接打」）。
 
 从 `tools/assist.py::AssistedRunner` 提取的最小打怪核心——该项目**最初完成的
 打怪自动化**就在那边（F4 独立辅助工具，未接状态机）。本模块把
@@ -13,13 +13,13 @@
    同 `config.MOTION` 与 assist 的"字面一致"先例。
 
 流程（一回合阻塞 ~2-6s，调用方下一拍重评 threats）：
-  ① 武器未切 → 按槽位键切武器（主人拍板：武器 1 号位，**保持武器形态不切回**）；
+  ① 武器未切 → 按槽位键切武器（用户拍板：武器 1 号位，**保持武器形态不切回**）；
   ② `aim_at_threat` 闭环：读视场锥 → 拖拽转向 → 重读（最多 AIM_MAX_STEPS 段，
      含"拖拽被游戏吞"检查——assist 2026-09-30 实锤的同锚点去重问题）；
   ③ aligned/追身 lost ⇒ 技能 R（r ≤ SKILL_R 贴近闸）+ 出刀（tap ATTACK_PT）；
   ④ unreliable/timeout/stuck ⇒ **不出刀**（背对怪空砍毫无意义），下一拍再试。
 
-保底（主人指定）：六件套买「被遗忘的信仰」（武器，槽 1）+「谎言之眼」（夜视仪，
+保底（用户指定）：六件套买「被遗忘的信仰」（武器，槽 1）+「谎言之眼」（夜视仪，
 Alt 独立键）——见 `core/loadout.py::WANT` 与 `config.LOADOUT`。
 """
 import math
@@ -413,7 +413,7 @@ def fight_threat(ctx, act, threats, *, log=None, weapon_slot=None,
         ctx._fight_approach_steps = 0
     except Exception:                                     # noqa: BLE001
         pass
-    # ① 切武器（保持形态：ctx 级标记防重复——主人口径"打完保持武器即可"）
+    # ① 切武器（保持形态：ctx 级标记防重复——用户口径"打完保持武器即可"）
     if not getattr(ctx, "_fight_weapon_armed", False):
         if not weapon_confident:
             # ★ 2026-12-05 idv_b13_stability（D006 可回退）：槽位来自 unknown 猜测

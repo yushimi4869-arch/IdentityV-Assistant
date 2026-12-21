@@ -44,10 +44,78 @@ def test_default_config_pins_journal_defaults() -> None:
     path = Path(__file__).resolve().parents[2] / "config" / "default.json"
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     assert data["journal"] == {
-        "sec": 540, "loop": 1, "difficulty": "S0", "stage": "limited", "live_snap": False,
+        "sec": 0, "loop": 1, "difficulty": "S0",
+        "map": "doom_daughter", "map_difficulty": "novice", "role": "messenger",
+        "run_key": "shift", "loadout_items": ["被遗忘的信仰", "谎言之眼"],
+        "stage": "limited", "live_snap": False,
         "foreground_wait_sec": 20.0, "foreground_wait_poll_sec": 0.5,
+        "chapter_sell_enabled": False, "chapter_sell_interval": "every_n",
+        "chapter_sell_every_n": 5, "chapter_sell_qualities": ["unique"],
+        "chapter_sell_confirm_dialog_probe_enabled": False,
+        "chapter_sell_move_empty_guard_enabled": True,
+        "disconnect_guard_enabled": True,
+        "disconnect_check_interval_sec": 20.0,
+        "disconnect_max_reconnects": 3,
+        "journal_checkin": True,
+        "journal_rewards": False,
     }
     assert JournalSettings.from_config(parse_config(data)) == JournalSettings()
+
+
+def test_journal_defaults_are_budget_free_and_locked_to_the_unlocked_combo() -> None:
+    journal = parse_config({}).journal
+    assert journal.sec == 0.0
+    assert journal.map == "doom_daughter"
+    assert journal.map_difficulty == "novice"
+    assert journal.role == "messenger"
+    assert journal.run_key == "shift"
+    assert journal.loadout_items == ["被遗忘的信仰", "谎言之眼"]
+
+    locked = parse_config({"journal": {
+        "map": "phosphorescence", "map_difficulty": "nightmare",
+        "role": "hero", "loadout_items": [], "run_key": "mouse_left",
+    }}).journal
+    assert locked.map == "doom_daughter"
+    assert locked.map_difficulty == "novice"
+    assert locked.role == "messenger"
+    assert locked.run_key == "shift"
+    assert locked.loadout_items == ["被遗忘的信仰", "谎言之眼"]
+
+
+def test_journal_sec_zero_means_unlimited_and_positive_values_still_clamp() -> None:
+    assert parse_config({"journal": {"sec": 0}}).journal.sec == 0.0
+    assert parse_config({"journal": {"sec": -4}}).journal.sec == 0.0
+    assert parse_config({"journal": {"sec": True}}).journal.sec == 0.0
+    assert parse_config({"journal": {"sec": "oops"}}).journal.sec == 0.0
+    assert parse_config({"journal": {"sec": 0.2}}).journal.sec == 0.5
+    assert parse_config({"journal": {"sec": 90}}).journal.sec == 90.0
+    assert parse_config({"journal": {"sec": 5000}}).journal.sec == 3600.0
+
+
+def test_journal_loop_is_uncapped_and_zero_means_unlimited() -> None:
+    assert parse_config({"journal": {"loop": 0}}).journal.loop == 0
+    assert parse_config({"journal": {"loop": -5}}).journal.loop == 0
+    assert parse_config({"journal": {"loop": 200}}).journal.loop == 200
+    assert parse_config({"journal": {"loop": True}}).journal.loop == 1
+    assert parse_config({"journal": {"loop": "many"}}).journal.loop == 1
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("right", "mouse_right"), ("right_click", "mouse_right"), ("RMB", "mouse_right"),
+    ("mouse_right", "mouse_right"), ("middle", "mouse_middle"),
+    ("middle_click", "mouse_middle"), ("mmb", "mouse_middle"),
+    ("mouse_middle", "mouse_middle"), ("x1", "mouse_x1"), ("mouse4", "mouse_x1"),
+    ("xbutton1", "mouse_x1"), ("mouse_x1", "mouse_x1"), ("x2", "mouse_x2"),
+    ("mouse5", "mouse_x2"), ("xbutton2", "mouse_x2"), ("mouse_x2", "mouse_x2"),
+    ("lshift", "shift"), ("rshift", "shift"), ("caps_lock", "capslock"),
+    ("CAPSLOCK", "capslock"), ("control", "ctrl"), ("lctrl", "ctrl"),
+    ("rctrl", "ctrl"), ("lalt", "alt"), ("ralt", "alt"), ("F1", "f1"),
+    ("c", "c"), ("mouse_left", "shift"), ("nonsense", "shift"), ("", "shift"),
+    (None, "shift"),
+])
+def test_journal_run_key_aliases(raw, expected) -> None:
+    assert parse_config({"journal": {"run_key": raw}}).journal.run_key == expected
+
 
 
 def test_foreground_start_and_wait_defaults_are_explicit() -> None:
@@ -135,3 +203,4 @@ def test_overlay_defaults_to_sidebar_and_parses_all_modes() -> None:
     assert parse_config({"overlay": {"mode": "off"}}).overlay.mode == "off"
     with pytest.raises(ValueError, match="overlay.mode"):
         parse_config({"overlay": {"mode": "window"}})
+

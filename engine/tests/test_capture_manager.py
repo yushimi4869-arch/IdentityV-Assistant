@@ -93,7 +93,25 @@ def test_auto_backend_falls_back_to_mss_after_dxcam_capture_error(monkeypatch: p
 
     assert frame.source == "mss"
     assert manager.backend_name == "mss"
-    assert manager.last_error == "dxcam: device unavailable"
+    assert manager.last_error is None
+
+
+def test_corner_overlay_explicit_backend_falls_back_after_wgc_capture_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = CaptureManager(CaptureConfig(backend="mss"), overlay_mode="corner")
+    failed = ClosingCapture()
+    manager.backend = failed
+    manager.backend_name = "wgc"
+    monkeypatch.setattr(manager, "_create_backend", lambda name: WorkingCapture())
+
+    frame = manager.capture(Rect(10, 20, 30, 40))
+
+    assert frame.source == "mss"
+    assert manager.backend_name == "mss"
+    assert manager.backend is not failed
+    assert failed.closed == 1
+    assert manager.last_error is None
 
 
 def test_capture_rejects_empty_region() -> None:
@@ -112,7 +130,7 @@ def test_auto_backend_falls_back_for_backend_specific_exceptions(monkeypatch: py
 
     assert frame.source == "mss"
     assert manager.backend_name == "mss"
-    assert manager.last_error == "dxcam: region is outside the selected output"
+    assert manager.last_error is None
 
 
 def test_backend_starts_uninitialized() -> None:
@@ -161,3 +179,5 @@ def test_corner_overlay_warns_once_when_wgc_falls_back_to_desktop_capture(
     warnings = [record for record in caplog.records if "Corner overlay mode" in record.message]
     assert len(warnings) == 1
     assert "may include the overlay" in warnings[0].message
+
+

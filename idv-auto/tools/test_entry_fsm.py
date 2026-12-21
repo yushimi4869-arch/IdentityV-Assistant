@@ -9,10 +9,19 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+import cv2
+import numpy as np
 import config
+from core import hud as hud_mod
 from core.entry_node import EntryNode
 from core.state import StateMachine
 from tasks.states import EntryNodeState, EnterGate, Explore, LobbyWait, Loot, Prepare
+
+# 旧 FSM 用例沿用「单帧 prep=False 即放行」口径（D006: n=1）；
+# 三连闸专项用例在本地 patch `entry_prep_confirm_n=3` 覆盖。
+# 先捕获生产 schema 默认值，供下方回归钉子断言（防被改回 1）。
+_PROD_PREP_CONFIRM_N = int(dict(config.STOP_GATE).get("entry_prep_confirm_n", 1))
+config.STOP_GATE = dict(config.STOP_GATE, entry_prep_confirm_n=1)
 
 
 def context(**kwargs):
@@ -98,7 +107,7 @@ class EntryFsmTests(unittest.TestCase):
         #    现在：切武器**必须**发（且只能是配置槽位），且仍不许有任何移动/转向。
         #    ★ 2026-11-24：用户真机纠正 PC 是**点一次鼠标右键**进入奔跑态；
         #      仍是一局一次，且不再发 shift（IPC 无右键时才回退 shift）。
-        #    ★ 2026-10-21：槽位从 config 取（主人拍板武器放 1 号位），不再硬编码 "4"。
+        #    ★ 2026-10-21：槽位从 config 取（用户拍板武器放 1 号位），不再硬编码 "4"。
         _slot = str(config.WEAPON_ON_ENTRY["slot"])
         _taps = [c.args[0] for c in ctx.inp.key_tap.call_args_list]
         self.assertEqual(_taps[0], _slot)
@@ -506,7 +515,7 @@ class EntryFsmTests(unittest.TestCase):
         ⚠️ 断言的是"**顺序**"而不是"有没有发"—— 只测后者的话，
            把调用点挪回中后段（事故现场）依然会绿。
         ⚠️ 2026-10-21：槽位不再硬编码 "4"，一律从 `config.WEAPON_ON_ENTRY["slot"]`
-           取（主人拍板武器放 1 号位）。
+           取（用户拍板武器放 1 号位）。
         """
         _slot = str(config.WEAPON_ON_ENTRY["slot"])
         # ① EnterGate：门开着、门不在视野 ⇒ 第一拍就会 `turn_deg`（转向扫视）
@@ -607,7 +616,7 @@ class EntryFsmTests(unittest.TestCase):
 
 
 class MidTakeoverEntryRequestTests(unittest.TestCase):
-    """★ 2026-10-03（主人："角色在室外晃悠好几圈"）：**中途接管也要进楼**。
+    """★ 2026-10-03（用户："角色在室外晃悠好几圈"）：**中途接管也要进楼**。
 
     真因：`entry_node_requested` **只在 `LobbyWait._release()`（门开放行）置位**
     ⇒ **中途接管的局根本不经过它** ⇒ EntryNode 永不触发 ⇒ 角色一直在室外盲扫
@@ -767,6 +776,122 @@ class FixB8ArmRunCloseMapFirstTests(unittest.TestCase):
         self.assertEqual(self.calls, ["right_click"])
 
 
+class B33RunKeyUnifiedTests(unittest.TestCase):
+    """b33：统一可配置奔跑切换键（key/method 解析 + `_arm_run` 四类键 + D006）。
+
+    真机四路「切奔跑态」共用 `core/motion.py::trigger_run_toggle`：
+    键盘 shift/capslock/c 走 `key_tap`；右键走 `right_click(960,540,hold_ms=70)`；
+    中键/侧键走 `mouse_click(button, 960, 540, hold_ms=70)`。
+    """
+
+    @staticmethod
+    def _patch_cfg(**kw):
+        return patch.object(config, "RUN_ON_ENTRY",
+                            dict(config.RUN_ON_ENTRY, **kw))
+
+    def _arm(self, ctx, **cfg):
+        # 关掉 fix_b8 的地图闸，避免本类依赖 core.nav；图标闸对 object 帧自然跳过。
+        with self._patch_cfg(run_arm_close_map_first_enabled=False, **cfg):
+            Explore()._arm_run(ctx)
+
+    def test_config_defaults(self):
+        self.assertIs(config.RUN_ON_ENTRY["run_key_unified_enabled"], True)
+        self.assertIsNone(config.RUN_ON_ENTRY["key"])
+        self.assertEqual(config.RUN_ON_ENTRY["method"], "right_click")
+
+    def test_resolve_run_toggle_binding(self):
+        from core.motion import resolve_run_toggle_binding as f
+        # 旧默认：None/{} → 右键；method 照旧。
+        self.assertEqual(f(None), ("mouse", "right"))
+        self.assertEqual(f({}), ("mouse", "right"))
+        self.assertEqual(f({"method": "right_click"}), ("mouse", "right"))
+        self.assertEqual(f({"method": "shift"}), ("key", "shift"))
+        # key 优先于 method；空白回退 method/默认；大小写与首尾空格归一。
+        self.assertEqual(f({"key": "shift", "method": "right_click"}),
+                         ("key", "shift"))
+        self.assertEqual(f({"key": "", "method": "shift"}), ("key", "shift"))
+        self.assertEqual(f({"key": "  "}), ("key", "shift"))
+        self.assertEqual(f({"key": "  SHIFT "}), ("key", "shift"))
+        self.assertEqual(f({"key": "capslock"}), ("key", "capslock"))
+        self.assertEqual(f({"key": "c"}), ("key", "c"))
+        # 修饰键左右归一。
+        for token in ("lshift", "rshift"):
+            self.assertEqual(f({"key": token}), ("key", "shift"), token)
+        for token in ("lctrl", "rctrl", "control"):
+            self.assertEqual(f({"key": token}), ("key", "ctrl"), token)
+        for token in ("lalt", "ralt"):
+            self.assertEqual(f({"key": token}), ("key", "alt"), token)
+        # 鼠标四键全别名。
+        for token in ("right_click", "right", "mouse_right", "rmb"):
+            self.assertEqual(f({"key": token}), ("mouse", "right"), token)
+        for token in ("middle_click", "middle", "mouse_middle", "mmb"):
+            self.assertEqual(f({"key": token}), ("mouse", "middle"), token)
+        for token in ("mouse_x1", "x1", "mouse4", "xbutton1"):
+            self.assertEqual(f({"key": token}), ("mouse", "x1"), token)
+        for token in ("mouse_x2", "x2", "mouse5", "xbutton2"):
+            self.assertEqual(f({"key": token}), ("mouse", "x2"), token)
+        # 空白令牌 → fallback_key（空 fallback 再回 shift）。
+        self.assertEqual(f({"key": "  "}, fallback_key="f5"), ("key", "f5"))
+        self.assertEqual(f({"key": "  "}, fallback_key=None), ("key", "shift"))
+
+    def test_arm_run_shift_key_taps_and_arms(self):
+        ctx = context(run_armed=False)
+        ctx.inp.key_tap = Mock()
+        self._arm(ctx, key="shift")
+        ctx.inp.key_tap.assert_called_once_with("shift")
+        ctx.inp.right_click.assert_not_called()
+        ctx.inp.mouse_click.assert_not_called()
+        self.assertTrue(ctx.run_armed)
+
+    def test_arm_run_mouse_middle_uses_mouse_click(self):
+        ctx = context(run_armed=False)
+        ctx.inp.mouse_click = Mock()
+        self._arm(ctx, key="mouse_middle")
+        ctx.inp.mouse_click.assert_called_once()
+        self.assertEqual(ctx.inp.mouse_click.call_args.args[:3],
+                         ("middle", 960, 540))
+        self.assertEqual(ctx.inp.mouse_click.call_args.kwargs.get("hold_ms"), 70)
+        ctx.inp.right_click.assert_not_called()
+        self.assertTrue(ctx.run_armed)
+
+    def test_arm_run_mouse_x1_uses_mouse_click(self):
+        ctx = context(run_armed=False)
+        ctx.inp.mouse_click = Mock()
+        self._arm(ctx, key="mouse_x1")
+        self.assertEqual(ctx.inp.mouse_click.call_args.args[:3],
+                         ("x1", 960, 540))
+        self.assertEqual(ctx.inp.mouse_click.call_args.kwargs.get("hold_ms"), 70)
+        ctx.inp.right_click.assert_not_called()
+        self.assertTrue(ctx.run_armed)
+
+    def test_arm_run_mouse_right_uses_right_click_with_xy(self):
+        ctx = context(run_armed=False)
+        self._arm(ctx, key="mouse_right")
+        ctx.inp.right_click.assert_called_once()
+        self.assertEqual(ctx.inp.right_click.call_args.args[:2], (960, 540))
+        self.assertEqual(ctx.inp.right_click.call_args.kwargs.get("hold_ms"), 70)
+        ctx.inp.key_tap.assert_not_called()
+        self.assertTrue(ctx.run_armed)
+
+    def test_arm_run_without_right_click_falls_back_to_shift(self):
+        """MuMu/IPC 输入层无右键 → available=False → 旧回退 key_tap("shift")。"""
+        ctx = context(run_armed=False)
+        ctx.inp = SimpleNamespace(key_tap=Mock())
+        self._arm(ctx)
+        ctx.inp.key_tap.assert_called_once_with("shift")
+        # 旧回退路径本来就不置 run_armed（act 返回值未参与判定），保持一致。
+        self.assertFalse(getattr(ctx, "run_armed", False))
+
+    def test_d006_off_ignores_key_and_uses_legacy_method(self):
+        ctx = context(run_armed=False)
+        ctx.inp.key_tap = Mock()
+        self._arm(ctx, key="shift", run_key_unified_enabled=False)
+        ctx.inp.right_click.assert_called_once()
+        self.assertEqual(ctx.inp.right_click.call_args.args[:2], (960, 540))
+        ctx.inp.key_tap.assert_not_called()
+        self.assertTrue(ctx.run_armed)
+
+
 class _EntryCtx:
     """EntryNode 走位段的最小桩（不连接模拟器，只走离线闭环）。"""
 
@@ -852,9 +977,17 @@ class _FlakyLandmarks:
 
 def _entry_node(ctx, **cfg_changes):
     from core.entry_node import EntryNode
-    cfg = dict(config.ENTRY_NODE, enabled=True, calib_enabled=False,
+    # ⚠️ 本文件的桩是**地标锚**语义（`_LandmarksStub` + `ctx.offset`）⇒ 一律钉
+    #   legacy（`map_relative_nav_enabled=False`）；相对模式由 `test_entry_node.py`
+    #   的 `MapRelativeNavTests` 覆盖（D006：关掉开关必须逐字节回退）。
+    cfg = dict(config.ENTRY_NODE, map_relative_nav_enabled=False,
+               enabled=True, calib_enabled=False,
                step_sec=0, min_step_sec=0, gate_max_step_sec=0, settle_sec=0,
-               waypoint_set="stable")
+               waypoint_set="stable",
+               # ★ b45：本文件的桩路线是 5 点 (837,560)…(1498,562)，**不是**生产路线，
+               #   拿生产树区 (1150,545) 去套它没有意义 ⇒ 一律钉关，树区跳段由
+               #   `test_entry_node.py::TreeDetourB45Tests` 单独覆盖（D006 可回退）。
+               tree_zone_skip_enabled=False)
     cfg.update(cfg_changes)
     return EntryNode(cfg, map_reader=_MapReaderStub(ctx),
                      landmark_reader=_LandmarksStub(ctx),
@@ -1600,6 +1733,10 @@ class B24EnterGateAndOutdoorReentryTests(unittest.TestCase):
             align_auto_calib=False, align_gain=1.0, align_max_step_deg=30.0,
             align_deadband_guard_enabled=True, seek_settle_sec=0.0,
             look_max_steps=11, look_step_deg=35.0,
+            # ★ b46：旧语义回归**必须**关掉新开关（D006），b46 行为由
+            #   `B46DeterministicGateTests` 单独覆盖。
+            align_walk_off_enabled=False, align_worsen_guard_enabled=False,
+            prep_diag_enabled=False,
             walk_sec=99.0, walk_servo=True, walk_servo_every=0.0,
             walk_gain=1.0, walk_servo_mode="px", walk_rebreak_off_px=260.0,
             lost_need=2, lost_hold_sec=0.0,
@@ -1812,6 +1949,83 @@ class B24EnterGateAndOutdoorReentryTests(unittest.TestCase):
             gate._rd = _Portal(found=False)
             self.assertEqual(gate.update(ctx), "Explore")
         sleep.assert_not_called()
+
+    # ---------------- b38：穿门单向锁（2026-12-11 过夜 21 局） ----------------
+    def test_b38_sign_flip_locks_forward_no_reverse_turn(self):
+        """反侧跳变 +31→-245：锁单向前进，绝不再发反向 turn_deg。"""
+        cfg = self._gate_cfg(
+            walk_commit_enabled=True, walk_commit_hold_sec=0.9,
+            walk_commit_min_forward_sec=0.45, walk_commit_flip_px=120.0,
+            walk_commit_min_frames=1, verify_player=True,
+            handoff_double_confirm=False)
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch("core.nav.confirm_player", return_value=True) as confirm:
+            ctx = self._gate_ctx()
+            gate = self._new_gate(cfg, ctx)
+            gate._phase = gate.WALK
+            gate._walk_t0 = self.clock - 1.0
+            gate._walk_seen_frames = 1
+            gate._walk_prev_off = 31.0
+            gate._walk_prev_area = 130000
+            gate._rd = _Portal(x=gate._cx - 245, area=17000)
+            self.assertIsNone(gate.update(ctx))
+            self.assertTrue(gate._walk_commit, "反侧跳变必须锁穿门")
+            ctx.motion.turn_deg.assert_not_called()
+            self.assertTrue(ctx.motion.move.called, "锁门后仍要保持 W")
+            self.clock += 1.0
+            self.assertEqual(gate.update(ctx), "Explore")
+        confirm.assert_called_once()
+        ctx.motion.turn_deg.assert_not_called()
+
+    def test_b38_area_drop_locks_forward_no_reverse_turn(self):
+        """门面积 130k→50k（同侧 +20px）：面积骤降也锁前进，不追残影。"""
+        cfg = self._gate_cfg(
+            walk_commit_enabled=True, walk_commit_hold_sec=0.9,
+            walk_commit_min_forward_sec=0.45, walk_commit_area_drop_ratio=0.5,
+            walk_commit_min_area=20000.0, walk_commit_min_frames=1,
+            verify_player=False)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx = self._gate_ctx()
+            gate = self._new_gate(cfg, ctx)
+            gate._phase = gate.WALK
+            gate._walk_t0 = self.clock - 1.0
+            gate._walk_seen_frames = 1
+            gate._walk_prev_off = 20.0
+            gate._walk_prev_area = 130000
+            gate._rd = _Portal(x=gate._cx + 20, area=50000)
+            self.assertIsNone(gate.update(ctx))
+        self.assertTrue(gate._walk_commit, "面积骤降必须锁穿门")
+        ctx.motion.turn_deg.assert_not_called()
+        self.assertTrue(ctx.motion.move.called)
+
+    def test_b38_switch_off_restores_reverse_servo(self):
+        """D006：`walk_commit_enabled=False` ⇒ 旧行为，-245px 仍发反向修正。"""
+        cfg = self._gate_cfg(
+            walk_commit_enabled=False, verify_player=False, walk_servo_every=0.0)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx = self._gate_ctx()
+            gate = self._new_gate(cfg, ctx)
+            gate._phase = gate.WALK
+            gate._walk_t0 = self.clock - 1.0
+            gate._walk_seen_frames = 1
+            gate._walk_prev_off = 31.0
+            gate._walk_prev_area = 130000
+            gate._rd = _Portal(x=gate._cx - 245, area=17000)
+            self.assertIsNone(gate.update(ctx))
+        self.assertFalse(gate._walk_commit)
+        self.assertLess(ctx.motion.turn_deg.call_args[0][0], 0.0,
+                        "旧行为必须复现反向追门")
+
+    def test_b38_config_defaults(self):
+        """b38 生产默认值（防“加了键但没接线”）。"""
+        eg = config.ENTER_GATE
+        self.assertTrue(eg["walk_commit_enabled"])
+        self.assertEqual(eg["walk_commit_min_frames"], 1)
+        self.assertAlmostEqual(eg["walk_commit_hold_sec"], 0.9)
+        self.assertAlmostEqual(eg["walk_commit_flip_px"], 120.0)
+        self.assertAlmostEqual(eg["walk_commit_area_drop_ratio"], 0.5)
+        self.assertEqual(eg["align_dead_px"], 20)
+        self.assertAlmostEqual(eg["align_max_step_deg"], 15.0)
 
     # ---------------- P0-3：室外自动重拉 EntryNode ----------------
     @staticmethod
@@ -2055,6 +2269,9 @@ class B26EnterGatePrepRecoveryTests(unittest.TestCase):
             align_max_step_deg=30.0, align_deadband_guard_enabled=True,
             align_calib_filter_clipped_enabled=True,
             seek_settle_sec=0.0, look_max_steps=11, look_step_deg=35.0,
+            # ★ b46：旧语义回归**必须**关掉新开关（D006）。
+            align_walk_off_enabled=False, align_worsen_guard_enabled=False,
+            prep_diag_enabled=False,
             walk_sec=99.0, walk_servo=True, walk_servo_every=0.0,
             walk_gain=1.0, walk_servo_mode="px", walk_rebreak_off_px=260.0,
             lost_need=2, lost_hold_sec=0.0,
@@ -2139,7 +2356,7 @@ class B26EnterGatePrepRecoveryTests(unittest.TestCase):
         cases = {
             "prev_right_clipped": ((1100, 200, 600, 400), (856, 200, 300, 400),
                                    120000, 118000),
-            "cur_left_clipped": ((900, 200, 300, 400), (300, 200, 70, 400),
+            "cur_left_clipped": ((900, 200, 300, 400), (0, 200, 70, 400),
                                  120000, 118000),
             "area_jump": ((900, 200, 300, 400), (856, 200, 300, 400),
                           190000, 60000),
@@ -2533,6 +2750,9 @@ class B32EnterGatePingPongTests(unittest.TestCase):
             align_calib_filter_clipped_enabled=True,
             align_settle_before_lost_enabled=True,
             align_lost_grace_ticks=2,
+            # ★ b46：旧语义回归**必须**关掉新开关（D006）。
+            align_walk_off_enabled=False, align_worsen_guard_enabled=False,
+            prep_diag_enabled=False,
             seek_follow_last_turn_dir_enabled=True,
             seek_settle_sec=0.0, look_max_steps=11, look_step_deg=35.0,
             walk_sec=99.0, walk_servo=True, walk_servo_every=0.0,
@@ -2758,6 +2978,966 @@ class B32EnterGatePingPongTests(unittest.TestCase):
             self.assertEqual(gate3._seek_dir, 1.0)
             self.assertEqual(gate3._last_align_deg, 0.0)
             self.assertEqual(gate3._align_lost_streak, 0)
+
+
+def _joined_logs(ctx):
+    """把 Mock 日志拼成一段文本（断言用；忽略非字符串/空参数）。"""
+    return "\n".join(str(c.args[0]) for c in ctx.log.call_args_list if c.args)
+
+
+class B37PortalUnionTests(unittest.TestCase):
+    """★ 2026-12-07 b37 P0-1：`PortalReader` 分裂块并集中心（全离线合成帧）。
+
+    事故（`journal_20261207_221931.log` 第 4 局）：角色走近门时身体把蓝带切成左右
+    两块，旧逻辑只取最大连通域 ⇒ 最大块在两块之间切换、center x 跳 ±400px
+    （WALK 门偏 +41 → -457），误触 `walk_rebreak_off_px=260`。
+    """
+
+    @staticmethod
+    def _frame(rects):
+        img = np.zeros((1080, 1920, 3), np.uint8)
+        for (x, y, w, h) in rects:
+            cv2.rectangle(img, (x, y), (x + w - 1, y + h - 1), (255, 0, 0), -1)
+        return img
+
+    def test_two_split_blocks_union_center_and_area(self):
+        img = self._frame([(500, 400, 80, 51), (780, 400, 80, 51)])   # 间隙 200px
+        out = hud_mod.PortalReader(cfg={}).read(img)
+        self.assertTrue(out["found"], "两块合起来 ≥ min_area")
+        self.assertAlmostEqual(out["center"][0], 680, delta=1,
+                               msg="并集框 500~860 ⇒ 中心 680（不是某一块的中心）")
+        self.assertGreaterEqual(out["area"], 7600, "两块的面积必须相加（≈7900）")
+
+    def test_single_block_matches_legacy_largest(self):
+        img = self._frame([(500, 400, 80, 51)])
+        on = hud_mod.PortalReader(cfg={}).read(img)
+        off = hud_mod.PortalReader(cfg={"union_center_enabled": False}).read(img)
+        self.assertEqual(on, off, "只有 1 块参与时必须与旧「最大连通域」逐字段一致")
+
+    def test_switch_off_uses_largest_block(self):
+        # 左块 100x51 比右块 80x51 大；并集关闭时必须取左块（旧行为）。
+        img = self._frame([(500, 400, 100, 51), (800, 400, 80, 51)])
+        off = hud_mod.PortalReader(cfg={"union_center_enabled": False}).read(img)
+        only_left = hud_mod.PortalReader(
+            cfg={"union_center_enabled": False}).read(self._frame([(500, 400, 100, 51)]))
+        # `n` 是 ROI 内命中像素总数（两块都在画面里），旧逻辑同样如此 ⇒ 只比判据字段。
+        self.assertEqual({k: v for k, v in off.items() if k != "n"},
+                         {k: v for k, v in only_left.items() if k != "n"},
+                         "union_center_enabled=False ⇒ 只取最大连通域")
+
+
+class B37PpdJumpGuardTests(unittest.TestCase):
+    """★ b37 P0-2：`_update_ppd` 的跳变样本闸（D006 可回退）。"""
+
+    @staticmethod
+    def _cfg(**over):
+        cfg = dict(config.ENTER_GATE)
+        cfg.update(dict(
+            enabled=True, align_mode="px", align_auto_calib=True,
+            align_calib_filter_clipped_enabled=False,
+            align_calib_reject_jump_enabled=True,
+            align_calib_jump_ratio=2.0,
+        ))
+        cfg.update(over)
+        return cfg
+
+    def _gate(self, cfg):
+        ctx = context(gate_pending=True)
+        gate = EnterGate()
+        with patch.object(config, "ENTER_GATE", cfg):
+            gate.enter(ctx)
+        gate._rd = Mock()
+        gate._rd.roi = None
+        return ctx, gate
+
+    def _feed(self, gate, ctx, cfg, prev_off, deg, off):
+        gate._ppd_prev_off = float(prev_off)
+        gate._ppd_prev_deg = float(deg)
+        gate._update_ppd(ctx, cfg, int(off), r={"box": None, "area": None,
+                                                "center": (gate._cx, 540)})
+        return gate._ppd_est
+
+    def test_cross_zero_sample_is_rejected(self):
+        cfg = self._cfg()
+        ctx, gate = self._gate(cfg)
+        est = self._feed(gate, ctx, cfg, prev_off=160, deg=5, off=-61)
+        self.assertIsNone(est, "跨准心（+160 → -61）是检测跳变，绝不许毒化 px/°")
+
+    def test_same_sign_sane_sample_still_updates(self):
+        # 符号自洽：-5° 转向让 off 从 -160 增到 -120（Δ=+40，8.0 px/°）。
+        # ⚠️ 规格里的 deg=+5 会被既有「d_off 与 pg 反号」闸先拒，故用 -5 保持语义。
+        cfg = self._cfg()
+        ctx, gate = self._gate(cfg)
+        est = self._feed(gate, ctx, cfg, prev_off=-160, deg=-5, off=-120)
+        self.assertAlmostEqual(float(est), 8.0, places=6)
+
+    def test_switch_off_keeps_legacy_sample(self):
+        cfg = self._cfg(align_calib_reject_jump_enabled=False)
+        ctx, gate = self._gate(cfg)
+        est = self._feed(gate, ctx, cfg, prev_off=160, deg=5, off=-61)
+        self.assertAlmostEqual(float(est), 44.2, places=6,
+                               msg="D006 关闭 ⇒ 旧行为（44.2 px/° 照单全收）")
+
+
+class B37ZeroChangeGuardTests(unittest.TestCase):
+    """★ b37 P0-3：转向零变化守卫（settle 首末读数零变化 ⇒ 增益/回 SEEK）。"""
+
+    def setUp(self):
+        self.clock = 100.0
+        self._clock_patch = patch("tasks.states.time.time",
+                                  side_effect=lambda: self.clock)
+        self._clock_patch.start()
+        self.addCleanup(self._clock_patch.stop)
+        self._sleep_patch = patch("tasks.states.time.sleep")
+        self._sleep_patch.start()
+        self.addCleanup(self._sleep_patch.stop)
+
+    @staticmethod
+    def _cfg(**over):
+        cfg = dict(config.ENTER_GATE)
+        cfg.update(dict(
+            enabled=True, align_dead_px=30, align_max_ticks=40,
+            align_settle_sec=0.20, align_settle_tol=4.0, align_settle_poll=0.01,
+            align_mode="px", px_per_deg=35.0, align_auto_calib=False,
+            align_gain=1.0, align_max_step_deg=30.0,
+            align_deadband_guard_enabled=True,
+            align_settle_before_lost_enabled=True,
+            align_lost_grace_ticks=2,
+            seek_follow_last_turn_dir_enabled=True,
+            look_max_steps=11, look_step_deg=35.0,
+            walk_sec=99.0, walk_servo=False, lost_need=2,
+            verify_player=False, max_sec=999.0, max_sec_abs=0.0,
+            verify_min_rounds=0,
+            align_zero_change_guard_enabled=True,
+            align_zero_change_gain=1.6,
+            align_zero_change_max_ticks=3,
+            align_calib_filter_clipped_enabled=False,
+            align_calib_reject_jump_enabled=True,
+            # ★ b46：旧语义回归**必须**关掉新开关（D006）。
+            align_walk_off_enabled=False, align_worsen_guard_enabled=False,
+            prep_diag_enabled=False,
+        ))
+        cfg.update(over)
+        return cfg
+
+    def _gate(self, cfg):
+        ctx = context(gate_pending=True)
+        ctx.motion.dead_zone_px = 8
+        ctx.motion.deg_per_px = 0.2336
+        ctx.perceive.return_value = SimpleNamespace(
+            prep={"prep": False}, ui_mode={"mode": "prepare"})
+        gate = EnterGate()
+        with patch.object(config, "ENTER_GATE", cfg):
+            gate.enter(ctx)
+        gate._phase = gate.ALIGN
+        gate._rd = _Portal(x=gate._cx + 400)
+        return ctx, gate
+
+    @staticmethod
+    def _sent(ctx):
+        return ctx.motion.turn_deg.call_args[0][0]
+
+    def test_zero_change_increments_gain_then_returns_seek(self):
+        cfg = self._cfg()
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg)
+            # 第 1 拍：ALIGN 读门并真正发出第一条转向（代码自己置 `_just_turned`）。
+            gate.update(ctx)
+            self.assertEqual(gate._turn_no_effect_ticks, 0, "还没等过窗口，不许计数")
+            first = self._sent(ctx)
+            self.assertAlmostEqual(first, 400 / 35.0, places=2)
+            self.assertEqual(ctx.motion.turn_deg.call_count, 1)
+
+            # 第 2 拍：settle 首末都是 400（转向没生效）⇒ 计 1，下一拍增益 1.6。
+            gate.update(ctx)
+            self.assertEqual(gate._turn_no_effect_ticks, 1)
+            second = self._sent(ctx)
+            self.assertAlmostEqual(second, 400 / 35.0 * 1.6, places=2)
+            self.assertLessEqual(abs(second), 30.0, "增益后仍受 align_max_step_deg 封顶")
+            self.assertIn("转向疑似未生效", _joined_logs(ctx))
+
+            # 第 3 拍：计 2，增益 1.6^2。
+            gate.update(ctx)
+            self.assertEqual(gate._turn_no_effect_ticks, 2)
+            third = self._sent(ctx)
+            self.assertAlmostEqual(third, 400 / 35.0 * (1.6 ** 2), places=2)
+            self.assertLessEqual(abs(third), 30.0)
+
+            # 第 4 拍：连续 3 拍仍零变化 ⇒ 回 SEEK（不再发第 4 条转向）。
+            out = gate.update(ctx)
+        self.assertIsNone(out, "回 SEEK 不得直接交还 Explore")
+        self.assertEqual(gate._phase, gate.SEEK)
+        self.assertEqual(ctx.motion.turn_deg.call_count, 3,
+                         "失效拍绝不能再发转向")
+        self.assertIn("转向通道疑似失效", _joined_logs(ctx))
+
+    def test_effective_turn_is_not_counted_as_zero(self):
+        """成功转向（门真的移动）⇒ 即便 settle 窗口首末都稳定，也绝不计零变化。"""
+        cfg = self._cfg()
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg)
+            gate._rd = _Portal(readings=[
+                {"found": True, "area": 9000, "center": (gate._cx + 400, 540)},  # tick1 顶读
+                {"found": True, "area": 9000, "center": (gate._cx + 400, 540)},  # tick1 复读
+                {"found": True, "area": 9000, "center": (gate._cx + 100, 540)},  # tick2 顶读（转后）
+                {"found": True, "area": 9000, "center": (gate._cx + 100, 540)},  # settle 首
+                {"found": True, "area": 9000, "center": (gate._cx + 100, 540)},  # settle 末
+                {"found": True, "area": 9000, "center": (gate._cx + 100, 540)},
+            ])
+            gate.update(ctx)                     # 发第一条转向
+            gate.update(ctx)                     # 门从 +400 移到 +100 ⇒ 转向有效
+        self.assertEqual(gate._turn_no_effect_ticks, 0)
+        self.assertNotIn("转向疑似未生效", _joined_logs(ctx))
+        self.assertAlmostEqual(self._sent(ctx), 100 / 35.0 * 1.0, places=2,
+                               msg="有效转向后下一拍仍按真实偏差算，不许加权")
+
+    def test_switch_off_disables_guard(self):
+        cfg = self._cfg(align_zero_change_guard_enabled=False)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg)
+            for _ in range(4):
+                gate.update(ctx)
+        self.assertEqual(gate._turn_no_effect_ticks, 0, "D006 关闭 ⇒ 不计数")
+        self.assertAlmostEqual(self._sent(ctx), 400 / 35.0, places=3,
+                               msg="D006 关闭 ⇒ 转角不加权")
+        self.assertNotIn("转向疑似未生效", _joined_logs(ctx))
+        self.assertEqual(ctx.motion.turn_deg.call_count, 4)
+
+
+class B37EnterGateTimeoutTests(unittest.TestCase):
+    """★ b37 P0-4：轮次 + 墙钟双闸。"""
+
+    def setUp(self):
+        self.clock = 100.0
+        self._clock_patch = patch("tasks.states.time.time",
+                                  side_effect=lambda: self.clock)
+        self._clock_patch.start()
+        self.addCleanup(self._clock_patch.stop)
+
+    @staticmethod
+    def _cfg(**over):
+        cfg = dict(config.ENTER_GATE)
+        cfg.update(dict(
+            enabled=True, align_dead_px=30, align_settle_sec=0.0,
+            align_max_ticks=40, look_max_steps=11, look_step_deg=35.0,
+            # ★ b46：旧语义回归**必须**关掉新开关（D006）。
+            align_walk_off_enabled=False, align_worsen_guard_enabled=False,
+            prep_diag_enabled=False,
+            walk_sec=99.0, walk_servo=False, verify_player=False,
+            max_sec=28.0, max_sec_abs=75.0, verify_min_rounds=2,
+        ))
+        cfg.update(over)
+        return cfg
+
+    def _gate(self, cfg):
+        ctx = context(gate_pending=True)
+        ctx.motion.dead_zone_px = 8
+        ctx.motion.deg_per_px = 0.2336
+        ctx.perceive.return_value = SimpleNamespace(
+            prep={"prep": False}, ui_mode={"mode": "prepare"})
+        gate = EnterGate()
+        with patch.object(config, "ENTER_GATE", cfg):
+            gate.enter(ctx)
+        gate._phase = gate.ALIGN
+        gate._rd = _Portal(x=gate._cx)
+        return ctx, gate
+
+    def test_wall_clock_full_but_rounds_short_keeps_going(self):
+        cfg = self._cfg()
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg)
+            gate._seek_rounds = 0
+            gate._t0 = self.clock - 30.0
+            out = gate.update(ctx)
+        self.assertIsNone(out, "轮次不足 ⇒ 不许交还 Explore")
+        self.assertEqual(gate._phase, gate.WALK)
+        self.assertIn("墙钟已满 30s 但仅完成 0 轮 → 继续完成第 1 轮",
+                      _joined_logs(ctx))
+
+    def test_wall_clock_full_and_rounds_met_hands_back(self):
+        cfg = self._cfg()
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg)
+            gate._seek_rounds = 2
+            gate._t0 = self.clock - 30.0
+            out = gate.update(ctx)
+        self.assertEqual(out, "Explore")
+        self.assertIn("兜底超时 30s", _joined_logs(ctx))
+
+    def test_absolute_wall_clock_hands_back_unconditionally(self):
+        cfg = self._cfg()
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg)
+            gate._seek_rounds = 0
+            gate._t0 = self.clock - 80.0
+            out = gate.update(ctx)
+        self.assertEqual(out, "Explore", "max_sec_abs=75 到点必须无条件交还")
+        self.assertIn("兜底超时 80s", _joined_logs(ctx))
+
+    def test_verify_min_rounds_zero_keeps_pure_wall_clock(self):
+        cfg = self._cfg(verify_min_rounds=0)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg)
+            gate._seek_rounds = 0
+            gate._t0 = self.clock - 30.0
+            out = gate.update(ctx)
+        self.assertEqual(out, "Explore", "D006：verify_min_rounds=0 ⇒ 旧纯墙钟")
+
+
+class B37ExplorePrepBlockTests(unittest.TestCase):
+    """★ b37 P0-5：未确认出准备房间时禁「开局直走 W」/切 FollowLine。"""
+
+    def setUp(self):
+        self.clock = 100.0
+        self.mono = 500.0
+        self._clock_patch = patch("tasks.states.time.time",
+                                  side_effect=lambda: self.clock)
+        self._clock_patch.start()
+        self.addCleanup(self._clock_patch.stop)
+        self._mono_patch = patch("tasks.states.time.monotonic",
+                                 side_effect=lambda: self.mono)
+        self._mono_patch.start()
+        self.addCleanup(self._mono_patch.stop)
+
+    @staticmethod
+    def _percept(prep=False):
+        return SimpleNamespace(
+            door=dict(present=False, kind="", active=False, icon_bright=0.0,
+                      ring_bright=0.0, kind_score=0.0),
+            guides=[], threats=[], prep={"prep": prep},
+            settings_page={"found": False}, hp={"found": False},
+            backpack_value=None, eye={"found": False}, arrow={"found": False},
+            nav_button={"found": False}, radar_present=False,
+            ui_mode={"mode": "in_raid"})
+
+    def _ctx(self, **kw):
+        from core.interact import InteractPolicy
+        pol = InteractPolicy(log=None)
+        pol.poll_pickup = lambda *a, **k: False
+        ctx = SimpleNamespace(
+            log=Mock(), inp=Mock(), motion=Mock(), quota=None, strict=False,
+            record_intent=Mock(), frame=object(), grab=Mock(return_value=object()),
+            cap=SimpleNamespace(quarantined=False),
+            entry_node_done=False, entry_node_ever_run=True,
+            entry_node_requested=False, entry_node_pending=False,
+            entry_node_controller=Mock(), entry_just_finished=False,
+            _explore_gate_f_at=0.0,
+            _explore_indoor_probe_at=self.clock,
+            _explore_indoor_probes=0,
+            _entry_failed_at=0.0, _entry_outdoor_reentry_count=0,
+            _nav_player_seen_at=0.0, _last_nav_player_at=0.0,
+            _explore_nav_player_probes=0,
+            _explore_prep_reentry_count=0, _explore_prep_reentry_at=0.0,
+            _explore_prep_reentry_pending=False,
+            _prep_room_seen_at=0.0,
+            interact_policy=pol, backpack_peak=None, gate_pending=False,
+            evacuating=False, evac_clicked_t=0.0,
+            initial_walk_done=False, initial_walk_t0=None,
+            stall=None, q_loot_badge=None, perceive=Mock(),
+            badge=lambda: {"found": False},
+            guide_ok=lambda: False, push_locked=lambda: False)
+        ctx.perceive.return_value = self._percept()
+        for key, value in kw.items():
+            setattr(ctx, key, value)
+        return ctx
+
+    @staticmethod
+    def _fresh(ctx):
+        ctx._prep_room_seen_at = 499.0       # monotonic=500 ⇒ 1s 前见过准备房间
+        return ctx
+
+    def test_initial_walk_blocked_and_reenters_entergate(self):
+        ctx = self._fresh(self._ctx())
+        state = Explore()
+        out = state.update(ctx)
+        self.assertEqual(out, "EnterGate", "同拍重返 EnterGate")
+        ctx.motion.move.assert_not_called()
+        ctx.motion.stop.assert_called_once()
+        self.assertTrue(ctx.gate_pending)
+        self.assertEqual(ctx._explore_prep_reentry_count, 1)
+        self.assertFalse(ctx._explore_prep_reentry_pending,
+                         "同拍已直接让位 ⇒ 不许留 pending 给下一次 Explore")
+        self.assertIsNone(ctx.initial_walk_t0, "禁直走期间不许起表")
+        self.assertFalse(ctx.initial_walk_done)
+        self.assertIn("准备房间禁直走", _joined_logs(ctx))
+
+    def test_followline_switch_blocked(self):
+        ctx = self._fresh(self._ctx(guide_ok=lambda: True, push_locked=lambda: False))
+        state = Explore()
+        out = state.update(ctx)
+        self.assertEqual(out, "EnterGate")
+        ctx.motion.move.assert_not_called()
+
+    def test_quota_exhausted_holds_without_walking(self):
+        ctx = self._fresh(self._ctx(_explore_prep_reentry_count=2))
+        state = Explore()
+        out = state.update(ctx)
+        self.assertIsNone(out, "配额耗尽 ⇒ 原地待命")
+        ctx.motion.move.assert_not_called()
+        self.assertIn("配额已尽 → 原地待命（不发 W）", _joined_logs(ctx))
+
+    def test_switch_off_keeps_legacy_initial_walk(self):
+        ctx = self._fresh(self._ctx())
+        state = Explore()
+        with patch.object(config, "EXPLORE",
+                          dict(config.EXPLORE,
+                               explore_block_walk_in_prep_enabled=False)):
+            out = state.update(ctx)
+        self.assertIsNone(out)
+        ctx.motion.move.assert_called_once()
+        self.assertEqual(ctx.initial_walk_t0, self.clock)
+
+    def test_no_fingerprint_keeps_walk_and_followline(self):
+        # ① player 存在的只读探图绝不记准备房间指纹
+        ctx = self._ctx(_explore_indoor_probe_at=self.clock - 16.0)
+        state = Explore()
+        state._recover_readers = {
+            "map_reader": _StaticReader(dict(found=True, player={"x": 1},
+                                             view="myloc")),
+            "panel_reader": _StaticReader(dict(found=False)),
+            "landmarks": _StaticReader(dict(found=False)),
+        }
+        with patch("core.nav.open_map", return_value=True), \
+                patch("core.nav.close_map", return_value=True):
+            state._try_recover_indoor_entry(ctx, self.clock)
+        self.assertEqual(ctx._prep_room_seen_at, 0.0,
+                         "player 存在 ⇒ 不是准备房间指纹")
+
+        # ② 没有指纹 ⇒ 直走照旧；有指引线 ⇒ FollowLine 照旧
+        ctx2 = self._ctx()
+        state2 = Explore()
+        out = state2.update(ctx2)
+        self.assertIsNone(out)
+        ctx2.motion.move.assert_called_once()
+        ctx3 = self._ctx(guide_ok=lambda: True, push_locked=lambda: False)
+        state3 = Explore()
+        out3 = state3.update(ctx3)
+        self.assertEqual(out3, "FollowLine")
+
+    def test_b37_config_defaults(self):
+        eg = config.ENTER_GATE
+        self.assertIs(eg["union_center_enabled"], True)
+        self.assertEqual(int(eg["union_min_area"]), 600)
+        self.assertEqual(int(eg["union_gap_px"]), 320)
+        self.assertAlmostEqual(float(eg["union_v_overlap"]), 0.5, places=6)
+        self.assertEqual(int(eg["union_max_parts"]), 6)
+        self.assertIs(eg["align_calib_reject_jump_enabled"], True)
+        self.assertAlmostEqual(float(eg["align_calib_jump_ratio"]), 2.0, places=6)
+        self.assertIs(eg["align_zero_change_guard_enabled"], True)
+        self.assertAlmostEqual(float(eg["align_zero_change_gain"]), 1.6, places=6)
+        self.assertEqual(int(eg["align_zero_change_max_ticks"]), 3)
+        self.assertEqual(int(eg["verify_min_rounds"]), 2)
+        self.assertAlmostEqual(float(eg["max_sec_abs"]), 75.0, places=6)
+        self.assertAlmostEqual(float(eg["max_sec"]), 28.0, places=6)
+        self.assertIs(config.EXPLORE["explore_block_walk_in_prep_enabled"], True)
+        self.assertAlmostEqual(float(config.EXPLORE["explore_block_walk_ttl_sec"]),
+                               20.0, places=6)
+
+
+class StopGateTests(unittest.TestCase):
+    """2026-12-11 停止终闸（D006 可回退）：任务 stop 后状态机层不再转向。
+
+    背景：桌面分身子会话里，主侧停任务后子会话 engine 仍在发相对鼠标转向，
+    准备房视角高速自转；EnterGate 的 SEEK 扫视 / ALIGN 对准停止后也必须立刻停住。
+    第一道防线在 engine 输入层（另一子代理）；本批是状态机层第二道防线。
+    """
+
+    def test_production_default_prep_confirm_n_is_three(self):
+        """回归钉子：生产 schema 默认三连确认 n=3（防被改回 1）。"""
+        self.assertEqual(_PROD_PREP_CONFIRM_N, 3)
+
+    @staticmethod
+    def _gate_ctx(**kw):
+        ctx = context(gate_pending=True, **kw)
+        ctx.perceive.return_value = SimpleNamespace(
+            prep={"prep": False}, ui_mode={"mode": "prepare"})
+        return ctx
+
+    def test_act_rejects_and_fires_no_motion_when_stopped(self):
+        """① 停止信号 True：`act()` 拒绝动作，不调用任何 motion 原语。"""
+        ctx = context(task_stop_requested=Mock(return_value=True))
+        state = Prepare()
+        ok = state.act(ctx, "停止闸测试动作", True, ctx.motion.turn_deg, 10.0)
+        self.assertFalse(ok)
+        ctx.motion.turn_deg.assert_not_called()
+        # 停止前先释放：stop + release_all 都被调用
+        ctx.motion.stop.assert_called_once()
+        ctx.inp.release_all.assert_called_once()
+        self.assertTrue(any("已停止，拒绝动作" in str(c)
+                           for c in ctx.log.call_args_list))
+
+    def test_entergate_stopped_fires_zero_turn_deg(self):
+        """② EnterGate 已停止：零 `turn_deg`，走既有交还分支回 Explore。"""
+        cfg = {"enabled": True, "align_dead_px": 20, "align_settle_sec": 0.0,
+               "align_max_ticks": 40, "px_per_deg": 35.0, "max_sec": 28.0}
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx = self._gate_ctx(task_stop_requested=Mock(return_value=True))
+            gate = EnterGate()
+            gate.enter(ctx)
+            gate._rd = Mock()
+            gate._rd.read.return_value = {"found": True, "area": 9000,
+                                          "center": (gate._cx - 200, 540)}
+            result = gate.update(ctx)
+        self.assertEqual(result, "Explore")
+        ctx.motion.turn_deg.assert_not_called()
+        ctx.motion.move.assert_not_called()
+        ctx.inp.key_tap.assert_not_called()
+
+    def test_stop_releases_before_any_turn(self):
+        """③ 释放顺序：motion.stop → release_all，均在任何转向之前。"""
+        order = []
+        ctx = context(task_stop_requested=Mock(return_value=True))
+        ctx.motion.stop.side_effect = lambda: order.append("motion.stop")
+        ctx.inp.release_all.side_effect = lambda: order.append("release_all")
+        ctx.motion.turn_deg.side_effect = lambda d: order.append("turn_deg")
+        state = Prepare()
+        state.act(ctx, "释放顺序测试", True, ctx.motion.turn_deg, 10.0)
+        self.assertEqual(order, ["motion.stop", "release_all"])
+        ctx.motion.turn_deg.assert_not_called()
+
+    def test_d006_disabled_restores_legacy_behaviour(self):
+        """④ D006 关闭：停止信号为 True 也照常发出动作（旧行为逐字节等价）。"""
+        with patch.object(config, "STOP_GATE",
+                          {"enabled": False, "entry_gate_stop_guard_enabled": False}):
+            ctx = context(task_stop_requested=Mock(return_value=True))
+            state = Prepare()
+            ok = state.act(ctx, "回退测试动作", True, ctx.motion.turn_deg, 10.0)
+        self.assertTrue(ok)
+        ctx.motion.turn_deg.assert_called_once()
+
+    def test_entergate_guard_off_still_turns_when_signal_true(self):
+        """④b D006 全关：EnterGate 停止信号 True 仍按旧路径发转向。"""
+        cfg = {"enabled": True, "align_dead_px": 20, "align_settle_sec": 0.0,
+               "align_max_ticks": 40, "px_per_deg": 35.0, "max_sec": 28.0}
+        with patch.object(config, "STOP_GATE",
+                          {"enabled": False, "entry_gate_stop_guard_enabled": False,
+                           "entry_prep_confirm_n": 1}), \
+                patch.object(config, "ENTER_GATE", cfg):
+            ctx = self._gate_ctx(task_stop_requested=Mock(return_value=True))
+            gate = EnterGate()
+            gate.enter(ctx)
+            gate._rd = Mock()
+            gate._rd.read.return_value = {"found": True, "area": 9000,
+                                          "center": (gate._cx - 200, 540)}
+            gate.update(ctx)          # SEEK → ALIGN
+            gate.update(ctx)          # ALIGN：应照常发转向
+        self.assertTrue(ctx.motion.turn_deg.called)
+
+    def test_missing_stop_signal_treated_as_not_stopped(self):
+        """缺省无 `task_stop_requested` 属性 → 按未停止处理（IDV-auto 单跑不变）。"""
+        ctx = context()
+        state = Prepare()
+        ok = state.act(ctx, "缺省信号动作", True, ctx.motion.turn_deg, 5.0)
+        self.assertTrue(ok)
+        ctx.motion.turn_deg.assert_called_once()
+
+    # ---------------- C. 准备房三连采样闸 ----------------
+    @staticmethod
+    def _prep_gate_cfg():
+        return {"enabled": True, "align_dead_px": 20, "align_settle_sec": 0.0,
+                "align_max_ticks": 40, "px_per_deg": 35.0, "max_sec": 28.0}
+
+    def _arm_prep_gate(self, prep=True):
+        cfg = self._prep_gate_cfg()
+        ctx = self._gate_ctx()
+        ctx.perceive.return_value = SimpleNamespace(
+            prep={"prep": prep}, ui_mode={"mode": "prepare"})
+        gate = EnterGate()
+        gate.enter(ctx)
+        gate.PREP_EVERY = 0.0          # 每拍都采样（测试节奏，不依赖真实秒表）
+        gate._rd = Mock()
+        gate._rd.read.return_value = {"found": True, "area": 9000,
+                                      "center": (gate._cx - 200, 540)}
+        return ctx, gate
+
+    def test_prep_single_false_does_not_release(self):
+        """① 单帧 prep=False → 不放行、不转向。"""
+        with patch.object(config, "ENTER_GATE", self._prep_gate_cfg()), \
+                patch.object(config, "STOP_GATE", {"entry_prep_confirm_n": 3}):
+            ctx, gate = self._arm_prep_gate(prep=False)
+            gate.update(ctx)
+        self.assertEqual(gate._prep_false_streak, 1)
+        ctx.motion.turn_deg.assert_not_called()
+
+    def test_prep_three_consecutive_false_releases(self):
+        """② 连续 3 帧 False → 放行，后续 ALIGN 照常发转向。"""
+        with patch.object(config, "ENTER_GATE", self._prep_gate_cfg()), \
+                patch.object(config, "STOP_GATE", {"entry_prep_confirm_n": 3}):
+            ctx, gate = self._arm_prep_gate(prep=False)
+            gate.update(ctx)
+            gate.update(ctx)
+            gate.update(ctx)            # 三连达成 ⇒ 放行（SEEK→ALIGN）
+            gate.update(ctx)            # ALIGN：发转向
+        self.assertGreaterEqual(gate._prep_false_streak, 3)
+        self.assertTrue(ctx.motion.turn_deg.called)
+
+    def test_prep_true_clears_streak_and_keeps_turning_off(self):
+        """③ 第 2 帧 prep=True → 计数清零，不再转向。"""
+        seq = [False, True, False]
+        with patch.object(config, "ENTER_GATE", self._prep_gate_cfg()), \
+                patch.object(config, "STOP_GATE", {"entry_prep_confirm_n": 3}):
+            ctx, gate = self._arm_prep_gate(prep=seq[0])
+            for hold in seq:
+                ctx.perceive.return_value = SimpleNamespace(
+                    prep={"prep": hold}, ui_mode={"mode": "prepare"})
+                gate.update(ctx)
+        self.assertEqual(gate._prep_false_streak, 1)
+        ctx.motion.turn_deg.assert_not_called()
+
+    def test_stop_blocks_even_after_three_consecutive_false(self):
+        """④ 已 stop 时即使三连 False 也不放行、零转向。"""
+        with patch.object(config, "ENTER_GATE", self._prep_gate_cfg()), \
+                patch.object(config, "STOP_GATE", {"entry_prep_confirm_n": 3}):
+            ctx, gate = self._arm_prep_gate(prep=False)
+            ctx.task_stop_requested = Mock(return_value=True)
+            for _ in range(3):
+                out = gate.update(ctx)
+        self.assertEqual(out, "Explore")
+        ctx.motion.turn_deg.assert_not_called()
+
+    # ---------------- 相对鼠标开关 ----------------
+    def test_relative_mouse_toggles_around_turn_window(self):
+        """转向窗口进前 on、finally off；日志带 reason。"""
+        rel = Mock(return_value=True)
+        with patch.object(config, "ENTER_GATE", self._prep_gate_cfg()), \
+                patch.object(config, "STOP_GATE", {"entry_prep_confirm_n": 1}):
+            ctx = self._gate_ctx(relative_mouse=rel)
+            gate = EnterGate()
+            gate.enter(ctx)
+            gate.PREP_EVERY = 0.0
+            gate._rd = Mock()
+            gate._rd.read.return_value = {"found": True, "area": 9000,
+                                          "center": (gate._cx - 200, 540)}
+            gate.update(ctx)            # SEEK → ALIGN
+            gate.update(ctx)            # ALIGN 转向
+        self.assertTrue(rel.called)
+        self.assertTrue(rel.call_args_list[0].args[0])
+        self.assertFalse(rel.call_args_list[-1].args[0])
+        self.assertTrue(any("relative_mouse on reason=enter_align" in str(c)
+                           for c in ctx.log.call_args_list))
+
+    def test_missing_relative_mouse_does_not_crash(self):
+        """无 `relative_mouse` 属性（vendored 旧版）→ 旧行为照常，不崩。"""
+        with patch.object(config, "ENTER_GATE", self._prep_gate_cfg()), \
+                patch.object(config, "STOP_GATE", {"entry_prep_confirm_n": 1}):
+            ctx, gate = self._arm_prep_gate(prep=False)
+            gate.update(ctx)
+            gate.update(ctx)
+        ctx.motion.turn_deg.assert_called()
+
+
+class B46DeterministicGateTests(unittest.TestCase):
+    """★ 2026-12-20 b46：准备房「对准大门」确定性改造（真机 `journal_20261220_165321.log`
+    17:22:29 第 3 局）。
+
+    现场链：SEEK 首读门在 x=950（准心 960，**本来就正对**）→ ALIGN 复读 −100px
+    → 发 −6° → −366px → 发 −15° → −524px → 门转出视野 → 11 步扫空 → 交还 Explore
+    → EntryNode 读不到玩家标记 → FollowLine「跟blue线转向」死循环
+    ⇒ **用户肉眼看到的「角色卡在准备房、视角一直在缓慢转」**。
+
+    三把 D006 闸：`align_walk_off_enabled` / `align_worsen_guard_enabled` /
+    `prep_diag_enabled`。全部离线桩，不连模拟器、不发真实输入。
+    """
+
+    def setUp(self):
+        self.clock = 100.0
+        self._clock_patch = patch("tasks.states.time.time",
+                                  side_effect=lambda: self.clock)
+        self._clock_patch.start()
+        self.addCleanup(self._clock_patch.stop)
+
+    @staticmethod
+    def _cfg(**over):
+        cfg = dict(config.ENTER_GATE)
+        cfg.update(dict(
+            enabled=True, align_dead_px=30, align_max_ticks=40,
+            align_settle_sec=0.0, align_mode="px", px_per_deg=35.0,
+            align_auto_calib=False, align_gain=1.0, align_max_step_deg=30.0,
+            align_deadband_guard_enabled=True,
+            align_calib_filter_clipped_enabled=False,
+            align_calib_reject_jump_enabled=False,
+            align_zero_change_guard_enabled=False,
+            seek_settle_sec=0.0, look_max_steps=11, look_step_deg=35.0,
+            walk_sec=99.0, walk_servo=False, lost_need=2,
+            verify_player=False, max_sec=999.0, max_sec_abs=0.0,
+            verify_min_rounds=0,
+            # b46 生产默认（本类要验的就是它们）
+            align_walk_off_enabled=True, align_walk_off_px=150.0,
+            align_worsen_guard_enabled=True, align_worsen_px=120.0,
+            prep_diag_enabled=False,
+        ))
+        cfg.update(over)
+        return cfg
+
+    def _gate(self, cfg, portal_x_offset=-100):
+        ctx = context(gate_pending=True)
+        ctx.motion.dead_zone_px = 8
+        ctx.motion.deg_per_px = 0.2336
+        ctx.perceive.return_value = SimpleNamespace(
+            prep={"prep": False}, ui_mode={"mode": "prepare"})
+        gate = EnterGate()
+        with patch.object(config, "ENTER_GATE", cfg):
+            gate.enter(ctx)
+        gate._phase = gate.ALIGN
+        gate._rd = _Portal(x=gate._cx + portal_x_offset)
+        return ctx, gate
+
+    # ---------------- P0-1 确定性放行 ----------------
+    def test_gate_within_wide_tolerance_walks_without_turning(self):
+        """门偏 −100px（≤150）⇒ **一步都不转**，直接进 WALK。"""
+        cfg = self._cfg()
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg, portal_x_offset=-100)
+            gate.update(ctx)
+        self.assertEqual(gate._phase, gate.WALK, "宽容差内必须直接走")
+        ctx.motion.turn_deg.assert_not_called()
+
+    def test_gate_outside_wide_tolerance_still_turns(self):
+        """门偏 −300px（>150）⇒ 仍按旧逻辑发转向（宽容差不是万能钥匙）。"""
+        cfg = self._cfg()
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg, portal_x_offset=-300)
+            gate.update(ctx)
+        ctx.motion.turn_deg.assert_called()
+        self.assertNotEqual(gate._phase, gate.WALK)
+
+    def test_walk_off_switch_off_keeps_legacy_turn(self):
+        """`align_walk_off_enabled=False` ⇒ 逐字节旧行为（−100px 照旧发转向）。"""
+        cfg = self._cfg(align_walk_off_enabled=False)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg, portal_x_offset=-100)
+            gate.update(ctx)
+        ctx.motion.turn_deg.assert_called()
+
+    def test_walk_off_zero_px_keeps_legacy_turn(self):
+        """`align_walk_off_px=0` ⇒ 宽容差关闭（0 不该被当成「一切放行」）。"""
+        cfg = self._cfg(align_walk_off_px=0.0)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg, portal_x_offset=-100)
+            gate.update(ctx)
+        ctx.motion.turn_deg.assert_called()
+
+    # ---------------- P0-2 越转越远守卫 ----------------
+    def test_worsen_guard_stops_turning_and_walks(self):
+        """发令后 |off| 反而涨 300px（>120）⇒ 立刻停转、直接走。"""
+        cfg = self._cfg()
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg, portal_x_offset=-300)
+            gate.update(ctx)                      # 第 1 拍：发出转向
+            ctx.motion.turn_deg.assert_called()
+            gate._rd = _Portal(x=gate._cx - 600)  # 门反而更偏（真机 −100→−366→−524）
+            ctx.motion.turn_deg.reset_mock()
+            gate.update(ctx)                      # 第 2 拍：守卫必须拦下
+        self.assertEqual(gate._phase, gate.WALK, "越转越远必须停转走")
+        ctx.motion.turn_deg.assert_not_called()
+
+    def test_worsen_guard_off_keeps_legacy_turn(self):
+        cfg = self._cfg(align_worsen_guard_enabled=False)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg, portal_x_offset=-300)
+            gate.update(ctx)
+            gate._rd = _Portal(x=gate._cx - 600)
+            ctx.motion.turn_deg.reset_mock()
+            gate.update(ctx)
+        ctx.motion.turn_deg.assert_called()
+
+    def test_worsen_guard_tolerates_small_change(self):
+        """偏差只涨 50px（≤120）⇒ 不算「越转越远」，照旧继续对准。"""
+        cfg = self._cfg()
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg, portal_x_offset=-300)
+            gate.update(ctx)
+            gate._rd = _Portal(x=gate._cx - 350)
+            ctx.motion.turn_deg.reset_mock()
+            gate.update(ctx)
+        ctx.motion.turn_deg.assert_called()
+
+    # ---------------- P0-3 诊断 + 生产值 + 接线钉子 ----------------
+    def test_production_defaults_are_on(self):
+        eg = config.ENTER_GATE
+        self.assertTrue(bool(eg.get("align_walk_off_enabled")))
+        self.assertGreater(float(eg.get("align_walk_off_px", 0)), 0.0)
+        self.assertTrue(bool(eg.get("align_worsen_guard_enabled")))
+        self.assertGreater(float(eg.get("align_worsen_px", 0)), 0.0)
+        self.assertTrue(bool(eg.get("prep_diag_enabled")))
+
+    def test_diag_switch_off_writes_nothing(self):
+        """`prep_diag_enabled=False` ⇒ 一张都不写、也不抛异常。"""
+        cfg = self._cfg(prep_diag_enabled=False)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg, portal_x_offset=-100)
+            gate.update(ctx)
+        self.assertFalse(getattr(gate, "_prep_diag_n", 0))
+
+    def test_diag_writes_frame_and_meta(self):
+        """开着 ⇒ 真写出一帧 JPG + 一个 JSON（写盘失败静默，绝不抛）。"""
+        import json
+        import os
+        import tempfile
+        cfg = self._cfg(prep_diag_enabled=True)
+        tmp = tempfile.mkdtemp(prefix="b46_diag_")
+        cfg["prep_diag_dir"] = tmp
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg, portal_x_offset=-100)
+            ctx.frame = np.zeros((1080, 1920, 3), np.uint8)
+            gate.update(ctx)
+        files = sorted(os.listdir(tmp))
+        self.assertTrue(any(f.endswith(".jpg") for f in files), files)
+        self.assertTrue(any(f.endswith(".json") for f in files), files)
+        meta = json.load(open(os.path.join(
+            tmp, [f for f in files if f.endswith(".json")][0]), encoding="utf-8"))
+        self.assertIn("center", meta)
+        self.assertIn("area", meta)
+
+    def test_wiring_nails(self):
+        """源码级钉子：三个新开关必须**真的**被接线（防「配置加了没接线」）。"""
+        src = inspect.getsource(EnterGate.update)
+        self.assertIn("self._prep_diag(ctx, c, r)", src)
+        self.assertIn("self._enter_walk_b46(ctx, c, now)", src)
+        self.assertIn("align_walk_off_enabled", src)
+        self.assertIn("align_worsen_guard_enabled", src)
+        self.assertIn("_b46_prev_off = float(off)", src)
+
+
+class B50PrepGateReadJumpTests(unittest.TestCase):
+    """★ 2026-12-20 b50：准备房「同拍读数跳变 → 再等一次重读」+ 转向实测遥测。
+
+    b49 真机 `journal_20261220_220822.log` 22:09:57~59 + prep_diag 实录：
+      拍首读 x=1117（off +157）→ `_settle_align` 复读 x=724（off −236，0.45s 跳 393px）
+      → 旧代码拿复读直接发 −15°（命令建在「镜头还在动」的读数上）→ b46 越转越远守卫
+      判失效 → 停转直接走 → WALK 0.45s 又 rebreak → 死循环直到 11 步扫视全空。
+    b50 把「复读与拍首差 > `align_read_jump_px`」变成「sleep + grab + 重读」，
+    并给每条转向命令补一行「转向实测」遥测。全部离线桩，不发真实输入。
+    """
+
+    def setUp(self):
+        self.clock = 100.0
+        self._clock_patch = patch("tasks.states.time.time",
+                                  side_effect=lambda: self.clock)
+        self._clock_patch.start()
+        self.addCleanup(self._clock_patch.stop)
+
+    @staticmethod
+    def _cfg(**over):
+        cfg = dict(config.ENTER_GATE)
+        cfg.update(dict(
+            enabled=True, align_dead_px=30, align_max_ticks=40,
+            align_settle_sec=0.0, align_mode="px", px_per_deg=35.0,
+            align_auto_calib=False, align_gain=1.0, align_max_step_deg=30.0,
+            align_deadband_guard_enabled=True,
+            align_calib_filter_clipped_enabled=False,
+            align_calib_reject_jump_enabled=False,
+            align_zero_change_guard_enabled=False,
+            seek_settle_sec=0.0, look_max_steps=11, look_step_deg=35.0,
+            walk_sec=99.0, walk_servo=False, lost_need=2,
+            verify_player=False, max_sec=999.0, max_sec_abs=0.0,
+            verify_min_rounds=0,
+            align_walk_off_enabled=True, align_walk_off_px=150.0,
+            align_worsen_guard_enabled=True, align_worsen_px=120.0,
+            prep_diag_enabled=False,
+            # b50 生产默认（本类要验的就是它们）
+            align_read_jump_reread_enabled=True,
+            align_read_jump_px=160.0,
+            align_read_jump_tries=2,
+            align_read_jump_wait_sec=0.05,   # 测试里别真睡 0.25s
+            align_turn_telemetry_enabled=True,
+        ))
+        cfg.update(over)
+        return cfg
+
+    @staticmethod
+    def _rd(x, area=42000):
+        return dict(found=True, center=(x, 540), area=area,
+                    box=(max(0, x - 200), 150, 400, 240), n=area)
+
+    def _gate(self, cfg, portal):
+        ctx = context(gate_pending=True)
+        ctx.motion.dead_zone_px = 8
+        ctx.motion.deg_per_px = 0.2336
+        ctx.perceive.return_value = SimpleNamespace(
+            prep={"prep": False}, ui_mode={"mode": "prepare"})
+        gate = EnterGate()
+        with patch.object(config, "ENTER_GATE", cfg):
+            gate.enter(ctx)
+        gate._phase = gate.ALIGN
+        gate._rd = portal
+        return ctx, gate
+
+    def test_read_jump_triggers_reread_and_uses_fresh_reading(self):
+        """拍首 1117 / 复读 724（跳 393px > 160）⇒ 重读拿到 950 ⇒ 按 −10px 决策进 WALK。"""
+        cfg = self._cfg()
+        portal = _Portal(readings=[self._rd(1117), self._rd(724)], x=950)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg, portal)
+            gate.update(ctx)
+        logs = _joined_logs(ctx)
+        self.assertIn("同拍读数跳变", logs)
+        self.assertIn("重读后偏差 -10px", logs)
+        self.assertEqual(gate._phase, gate.WALK, "必须按重读后的 −10px 决策（死区内→走）")
+        ctx.motion.turn_deg.assert_not_called()
+
+    def test_read_jump_switch_off_keeps_mechanical_turn(self):
+        """`align_read_jump_reread_enabled=False` ⇒ 旧行为：拿复读 −236px 直接发转向。"""
+        cfg = self._cfg(align_read_jump_reread_enabled=False)
+        portal = _Portal(readings=[self._rd(1117), self._rd(724)], x=950)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg, portal)
+            gate.update(ctx)
+        logs = _joined_logs(ctx)
+        self.assertNotIn("同拍读数跳变", logs)
+        ctx.motion.turn_deg.assert_called()
+        self.assertNotEqual(gate._phase, gate.WALK)
+
+    def test_small_reading_delta_does_not_reread(self):
+        """两读相差 ≤160px ⇒ 不触发重读（正常路径零开销）。"""
+        cfg = self._cfg()
+        portal = _Portal(readings=[self._rd(1000), self._rd(960)], x=960)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg, portal)
+            gate.update(ctx)
+        logs = _joined_logs(ctx)
+        self.assertNotIn("同拍读数跳变", logs)
+        ctx.motion.turn_deg.assert_not_called()
+
+    def test_turn_telemetry_logs_actual_shift_once(self):
+        """每条转向命令只打一行「转向实测：命令 −13° · off −472 → −561（Δ−89px，预期 +472px）」。"""
+        cfg = self._cfg()
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg, _Portal(x=960 - 472))
+            gate.update(ctx)                       # 第 1 拍：off −472 → 发转（−13.5°），尚无上一条命令
+            self.assertNotIn("转向实测", _joined_logs(ctx),
+                             "第 1 拍没有上一条命令的对照，不该打遥测")
+            self.assertIsNotNone(gate._b46_prev_deg)
+            gate._rd = _Portal(x=960 - 561)
+            gate.update(ctx)                       # 第 2 拍：off −561 → 对照上一条命令，打 1 行
+            logs = _joined_logs(ctx)
+        self.assertEqual(logs.count("转向实测"), 1, "一条命令只打一行")
+        self.assertIn("转向实测：命令 -13° · off -472 → -561（Δ-89px，预期 +472px）", logs)
+
+    def test_telemetry_switch_off_prints_nothing(self):
+        cfg = self._cfg(align_turn_telemetry_enabled=False)
+        with patch.object(config, "ENTER_GATE", cfg):
+            ctx, gate = self._gate(cfg, _Portal(x=960 - 472))
+            gate.update(ctx)
+            gate._rd = _Portal(x=960 - 561)
+            gate.update(ctx)
+        self.assertNotIn("转向实测", _joined_logs(ctx))
+
+    def test_b50_production_defaults_and_roi(self):
+        eg = config.ENTER_GATE
+        self.assertTrue(bool(eg.get("align_read_jump_reread_enabled")))
+        self.assertGreater(float(eg.get("align_read_jump_px", 0)), 0.0)
+        self.assertTrue(bool(eg.get("align_turn_telemetry_enabled")))
+        from core import hud
+        self.assertEqual(int(hud.PORTAL_ROI[0]), 0,
+                         "b50：PortalReader 左边界必须含屏幕左缘（门贴左缘曾被裁成 0 检出）")
+
+    def test_wiring_nails(self):
+        src = inspect.getsource(EnterGate.update)
+        self.assertIn("align_read_jump_reread_enabled", src)
+        self.assertIn("align_turn_telemetry_enabled", src)
+        self.assertIn("同拍读数跳变", src)
+        self.assertIn("转向实测", src)
 
 
 if __name__ == "__main__":

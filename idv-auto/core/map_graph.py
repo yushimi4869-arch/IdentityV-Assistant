@@ -238,6 +238,8 @@ class MapGraph:
         rects += list(params.get("deadend_block_rects", ()) or ())
         # ★ 2026-12-03 批次1A（D006 回退：config 侧整键置 ()）：隐藏房墙体静态不可走带。
         rects += list(params.get("hidden_room_wall_rects", ()) or ())
+        # ★ 2026-12-16 b39（D006 回退：config 侧整键置 ()）：撤离西侧死房玻璃隔墙。
+        rects += list(params.get("west_room_wall_rects", ()) or ())
         # ★ 2026-12-04 fix_140751（D006 回退：整键 ()）：出口红毯静态清除带。
         #   默认 `GLOBAL_ROUTE` 不设 `static_clear_rects` 键 ⇒ 默认 `MapGraph.load()`
         #   与历史离线钉子逐字节不变；只有生产控制器显式传 cfg 才生效。

@@ -153,7 +153,7 @@ class ReturnToLobbyTests(unittest.TestCase):
 
 
 class LoadoutGateTests(unittest.TestCase):
-    """★ `config.LOADOUT["enabled"]` 总闸（主人 2026-09-30：「测室外就别买道具了」）。
+    """★ `config.LOADOUT["enabled"]` 总闸（用户 2026-09-30：「测室外就别买道具了」）。
 
     为什么值得钉：这个开关决定"每局要不要真花墨迹买六件套"，而**输一局道具全掉**
     ⇒ 开关一旦失效（或反过来恒不买），要么白亏墨迹、要么室内段没道具可用。
@@ -223,12 +223,12 @@ class LoadoutGateTests(unittest.TestCase):
         self.assertEqual(len(called), 1, "开着却没买")
 
     def test_default_is_disabled_for_outdoor_tests(self):
-        """★★ 2026-10-21 主人拍板：**默认改开**——已进入室内产出段
+        """★★ 2026-10-21 用户拍板：**默认改开**——已进入室内产出段
         （start_at=31 绿4 路线 + 夜视仪需要道具），原"室外段别买"的前提已过。
-        输一局道具全掉 ⇒ 每局必须补（主人 2026-09-30 第一条 ground truth）。
+        输一局道具全掉 ⇒ 每局必须补（用户 2026-09-30 第一条 ground truth）。
         旧钉子语义反转保留（防后人不知道这条历史），断言随拍板更新。"""
         self.assertTrue(config.LOADOUT["enabled"],
-                        "主人 2026-10-21 拍板：室内产出段默认买道具（输一局全掉）")
+                        "用户 2026-10-21 拍板：室内产出段默认买道具（输一局全掉）")
 
     def test_cutting_loadout_does_not_block_empty_bag_dialog(self):
         """关掉补道具**不许**连带卡住"背包为空"弹窗 —— 否则会卡在大厅。

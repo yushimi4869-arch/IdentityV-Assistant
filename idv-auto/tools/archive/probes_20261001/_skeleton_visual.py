@@ -24,7 +24,7 @@ X1, Y1, X2, Y2 = hud.MAP_PANEL
 mr = hud.MapReader()
 
 FRAMES = [
-    ("A", "★主人指引图", os.path.join(OUT, "guide_original.png")),
+    ("A", "★用户指引图", os.path.join(OUT, "guide_original.png")),
     ("B", "0927_evac1", "pngshots/evac1/s02_011907.png"),
     ("C", "0928_1125", "pngshots/map_f9/map_overview.png"),
     ("D", "0928_1741", "pngshots/_misc_0928b/s11_174101__MuMu-20260928-174100-947.png"),

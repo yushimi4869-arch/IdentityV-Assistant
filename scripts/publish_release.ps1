@@ -97,3 +97,4 @@ if (-not $draft.isDraft -or $draft.targetCommitish -ne $releaseCommit -or $draft
 }
 Write-Output $result
 Write-Host "Draft ready for the user's review and manual publication. No release was published."
+

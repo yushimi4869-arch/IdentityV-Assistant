@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>UI 比对预览 · 桌面分身 / 设置页（2026-12-08 修正版）</title>
+<link rel="stylesheet" href="preview-bundle.css">
+<style>
+  /* 仅预览页自身的标注样式，不参与 app 布局 */
+  .pv-head { max-width: 1320px; padding: 24px 32px 0; margin: 0 auto; }
+  .pv-head h1 { font-size: 22px; }
+  .pv-head p { margin-top: 6px; font-size: 13px; color: var(--muted-strong); }
+  .pv-tag { display: inline-block; margin: 0 0 8px; padding: 3px 10px; background: var(--accent); color: var(--accent-ink); border-radius: var(--r-tag); font-size: 12px; font-weight: 700; letter-spacing: .06em; }
+  .pv-sep { max-width: 1320px; margin: 32px auto 0; padding: 0 32px; }
+  .pv-sep hr { border: 0; border-top: 1px dashed var(--border-strong); }
+  .pv-sep h2 { margin: 20px 0 4px; font-size: 18px; }
+  .pv-sep p { font-size: 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+
+<div class="pv-head">
+  <span class="pv-tag">比对预览 · 未打包</span>
+  <h1>桌面分身页 + 设置页（同一份 CSS，比对字号 / 框层 / 投影 / 间距）</h1>
+  <p>本页直接引用打包后的 <code>preview-bundle.css</code>，类名与结构与 <code>ChildSessionPage.tsx</code> / <code>App.tsx</code> 一致。字体文件走绝对路径，预览里会回退到系统字体，不影响字号与层级判断。</p>
+</div>
+
+<!-- ══════════════ A. 桌面分身页 ══════════════ -->
+<div class="pv-sep"><hr><h2>A. 桌面分身页</h2><p>三段小标题与说明已移到框外、落在纸面（面板整块拍平），字号 --fs-panel（17px）与设置页「软件更新 / 常规」同级；只有子菜单（设置组 / 体检列表）是米白卡；全页无部件投影。</p></div>
+
+<div class="page-content">
+  <section class="child-session-page">
+
+    <section class="panel child-session-hero">
+      <div class="child-session-hero-head">
+        <div class="child-session-hero-copy">
+          <h2>IVA 专用远程桌面分身</h2>
+          <p>在独立的 Windows 子会话里跑一份助手，不占用你当前桌面的焦点，游戏与挂机互不打断。</p>
+          <div class="child-session-meta">
+            <span class="child-session-chip">独立子会话</span>
+            <span class="child-session-chip">后台不断流</span>
+            <span class="child-session-chip">预览窗可静音</span>
+          </div>
+        </div>
+        <div class="child-session-actions">
+          <span class="child-session-status-badge"><span class="dot"></span>未运行</span>
+          <button class="primary">启动分身</button>
+          <button>打开预览窗</button>
+          <button class="danger">停止分身</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>分身启动与衔接选项</h2>
+      <p>设置会自动保存；无论是从此处启动，还是双击「第五人格助手（桌面分身）」桌面快捷方式，都会自动沿用这里的开关。</p>
+      <div class="setting-group">
+        <div class="setting-row">
+          <svg class="setting-icon" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 11h4M8 9v4m7-1h.01M18 10h.01m-.69-5H6.68a4 4 0 0 0-3.978 3.59l-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258q-.01-.075-.017-.151A4 4 0 0 0 17.32 5"/></svg>
+          <div class="setting-copy">
+            <span class="setting-title">建连后自动启动第五人格</span>
+            <span class="setting-description">分身内拉起 IVA 后自动调用游戏启动器启动第五人格（需先在「游戏启动」页配置游戏程序与官方登录组件）</span>
+          </div>
+          <div class="setting-control setting-toggle">
+            <label class="switch"><input type="checkbox" role="switch" checked><span></span></label>
+          </div>
+        </div>
+        <div class="setting-row">
+          <svg class="setting-icon" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"/></svg>
+          <div class="setting-copy">
+            <span class="setting-title">游戏就绪后自动开始加页手记</span>
+            <span class="setting-description">分身内检测到第五人格窗口后自动启动自动化服务并执行「加页手记自动通关」（等待期间可随时一键取消）</span>
+          </div>
+          <div class="setting-control setting-toggle">
+            <label class="switch"><input type="checkbox" role="switch"><span></span></label>
+          </div>
+        </div>
+        <div class="setting-row">
+          <svg class="setting-icon" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8m-4-4v4"/></g></svg>
+          <div class="setting-copy">
+            <span class="setting-title">分身预览窗默认静音</span>
+            <span class="setting-description">开启分身时自动静音预览窗音频，挂机不打扰前台；随时可在预览窗工具栏或上方按钮一键切换声音</span>
+          </div>
+          <div class="setting-control setting-toggle">
+            <label class="switch"><input type="checkbox" role="switch" checked><span></span></label>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="child-session-hero-head">
+        <div class="child-session-hero-copy">
+          <h2>系统环境体检</h2>
+          <p>检查 Windows 子会话、远程桌面服务与后台不断流注册表项。首次使用前若存在「可补齐」项，点一次即可自动配置。</p>
+        </div>
+        <div class="child-session-actions">
+          <button class="primary">一键补齐环境</button>
+          <button>重新体检</button>
+        </div>
+      </div>
+      <div class="child-env-list">
+        <div class="child-env-item">
+          <span class="child-env-dot ok" aria-hidden="true"></span>
+          <div class="child-env-copy"><strong>Windows 子会话（Child Session）</strong><span>当前系统支持创建独立桌面会话</span></div>
+          <span class="child-env-tag ok">已就绪</span>
+        </div>
+        <div class="child-env-item">
+          <span class="child-env-dot warn" aria-hidden="true"></span>
+          <div class="child-env-copy"><strong>远程桌面服务（TermService）</strong><span>服务未设为自动启动，可一键补齐</span></div>
+          <span class="child-env-tag warn">可一键补齐</span>
+        </div>
+        <div class="child-env-item">
+          <span class="child-env-dot ok" aria-hidden="true"></span>
+          <div class="child-env-copy"><strong>最小化后持续渲染</strong><span>注册表项已写入，分身不会因最小化停帧</span></div>
+          <span class="child-env-tag ok">已就绪</span>
+        </div>
+      </div>
+    </section>
+
+  </section>
+</div>
+
+<!-- ══════════════ B. 设置页（对照基准） ══════════════ -->
+<div class="pv-sep"><hr><h2>B. 设置页（对照基准）</h2><p>分组标题「软件更新 / 常规」= 17px；行标题 14px；行间 1px 细线；无部件投影。A 区三段标题应与此处完全同级。</p></div>
+
+<div class="page-content">
+  <section class="settings-form">
+
+    <section class="panel">
+      <h2>软件更新</h2>
+      <p>助手只在你允许时检查更新，不会自动安装。</p>
+      <div class="setting-group">
+        <div class="setting-row">
+          <svg class="setting-icon" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></g></svg>
+          <div class="setting-copy">
+            <span class="setting-title">自动检测更新</span>
+            <span class="setting-description">启动助手时检查新版本，发现更新后显示提示；不会自动安装。</span>
+          </div>
+          <div class="setting-control setting-toggle">
+            <label class="switch"><input type="checkbox" role="switch" checked><span></span></label>
+          </div>
+        </div>
+        <div class="setting-row">
+          <svg class="setting-icon" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="M3 12a9 9 0 0 1 9-9a9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5m5 4a9 9 0 0 1-9 9a9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></g></svg>
+          <div class="setting-copy">
+            <span class="setting-title">接收预发布版本</span>
+            <span class="setting-description">提前体验新功能，可能存在尚未修复的问题。</span>
+          </div>
+          <div class="setting-control setting-toggle">
+            <label class="switch"><input type="checkbox" role="switch"><span></span></label>
+          </div>
+        </div>
+        <div class="setting-row">
+          <svg class="setting-icon" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="M12 13v8l-4-4m4 4l4-4"/><path d="M4.393 15.269A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.436 8.284"/></g></svg>
+          <div class="setting-copy">
+            <span class="setting-title">更新源</span>
+            <span class="setting-description">默认使用 GitHub 直连；连接不畅时可切换代理源。</span>
+          </div>
+          <div class="setting-control">
+            <select><option>GitHub 直连（默认）</option><option>代理源</option></select>
+          </div>
+        </div>
+        <div class="setting-row">
+          <svg class="setting-icon" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="M3.85 8.62a4 4 0 0 1 4.78-4.77a4 4 0 0 1 6.74 0a4 4 0 0 1 4.78 4.78a4 4 0 0 1 0 6.74a4 4 0 0 1-4.77 4.78a4 4 0 0 1-6.75 0a4 4 0 0 1-4.78-4.77a4 4 0 0 1 0-6.76"/><path d="m16 9l-5.5 5.5L8 12"/></g></svg>
+          <div class="setting-copy">
+            <span class="setting-title">手动检查</span>
+            <span class="setting-description">检查所选通道的新版本，并查看更新内容。</span>
+          </div>
+          <div class="setting-control">
+            <button>检查更新</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>常规</h2>
+      <p>切换语言后，界面文本会立即更新。</p>
+      <div class="setting-group">
+        <div class="setting-row">
+          <svg class="setting-icon" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="M12 22a1 1 0 0 1 0-20a10 9 0 0 1 10 9a5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l.3.4a1.75 1.75 0 0 1-1.4 2.8z"/><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/></g></svg>
+          <div class="setting-copy">
+            <span class="setting-title">界面主题</span>
+            <span class="setting-description">设置助手界面的外观</span>
+          </div>
+          <div class="setting-control">
+            <select><option>浅色</option><option>深色</option><option>跟随系统</option></select>
+          </div>
+        </div>
+        <div class="setting-row">
+          <svg class="setting-icon" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m5 8l6 6m-7 0l6-6l2-3M2 5h12M7 2h1m14 20l-5-10l-5 10m2-4h6"/></svg>
+          <div class="setting-copy">
+            <span class="setting-title">界面语言</span>
+            <span class="setting-description">设置程序界面使用的语言</span>
+          </div>
+          <div class="setting-control">
+            <select><option>简体中文</option><option>English</option></select>
+          </div>
+        </div>
+        <div class="setting-row">
+          <svg class="setting-icon" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 2v10m6.4-5.4a9 9 0 1 1-12.77.04"/></svg>
+          <div class="setting-copy">
+            <span class="setting-title">开机启动助手</span>
+            <span class="setting-description">登录 Windows 后自动启动助手</span>
+          </div>
+          <div class="setting-control setting-toggle">
+            <label class="switch"><input type="checkbox" role="switch"><span></span></label>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </section>
+</div>
+
+</body>
+</html>

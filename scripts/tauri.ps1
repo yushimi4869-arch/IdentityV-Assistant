@@ -55,3 +55,4 @@ try {
 finally {
     $env:TAURI_SIGNING_PRIVATE_KEY = $previousKey
 }
+

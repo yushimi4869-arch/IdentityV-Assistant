@@ -110,8 +110,8 @@ class InteractPolicy:
         # 「连按无效就收手」的抑制时长 —— 见 give_up()。这是**新增**行为，assist 那份没有
         # （它用的是"连 5 次无变化 → 永久停用开箱"，对本状态机太狠）。
         self.give_up_sec = float(give_up_sec)
-        # ★★★ 2026-10-03（主人："进室内后就别出门了"）：**大门只在撤离时开** ★★★
-        #   观察：脚本把角色从大门又跑出室外（前面的路全白走）。主人澄清大门 =
+        # ★★★ 2026-10-03（用户："进室内后就别出门了"）：**大门只在撤离时开** ★★★
+        #   观察：脚本把角色从大门又跑出室外（前面的路全白走）。用户澄清大门 =
         #   **进出各开一次**、室内门要手动开 ⇒ 门本身不是"重复空转"，但**非撤离时
         #   不该开大门** —— 开了就出楼。地图上**有大门图标** ⇒ 可识别（`kind=="gate"`）。
         #   撤离时由 `tasks.states._policy()` 每拍同步 `ctx.evacuating` 恢复开门。
@@ -175,6 +175,9 @@ class InteractPolicy:
         if d.get("present"):
             if d.get("active"):
                 return False            # 进度环在转 → 只需等它转完，不是"要做的事"
+            if (d.get("kind") == "gate" and self.gate_only_when_evac
+                    and self.indoor and not self.evacuating):
+                return False            # 已进楼未撤离的大门禁止打开，避免进 Loot 后连待 320 拍
             if d.get("kind") not in hud.DOOR_PRESSABLE:
                 return False            # 已开 / 字形未知 → 一律不动
             return bool(self._door_armed)   # 已按过、提示还没消失 → 不去打扰
@@ -268,7 +271,7 @@ class InteractPolicy:
             if d.get("active"):
                 # 环在转 = **大门/等待房间门**正在走进度 → 绝不重复按（会把进度打断/重来）
                 return no_action("door", f"门({zh})交互进度环在转(环{rb:.2f}) → 等着，不重复按 F")
-            # ★★★ 2026-10-03（主人："进室内后就别出门了"）：**进楼后才禁止开大门** ★★★
+            # ★★★ 2026-10-03（用户："进室内后就别出门了"）：**进楼后才禁止开大门** ★★★
             #   ⚠️⚠️ 语义别搞错（我第一版就错了，被钉子 `test_progress_complete_is_not_entered`
             #      当场抓住）：不是"非撤离不开大门" —— **进楼时也要开大门**！
             #      正确三分：进楼前（`indoor=False`）**开**（进楼）｜进楼后未撤离
@@ -395,6 +398,84 @@ class InteractPolicy:
             if self._pickup_miss >= self.pickup_forget_miss:
                 self._pickup_acts = 0
         return self._pickup_open
+
+
+class ChestRepositionPolicy:
+    """贴身无按钮：后撤/侧移有界重试的**纯策略**（不读图、不发键、不依赖 ctx）。
+
+    背景（TODO-1212）：地图已扫到紫箱，但角色贴得太近时开箱按钮消失 —— HUD 既无
+    `[F]` 徽章也无「可拾取」面板。旧 Loot 一拍即交还 Explore，等于放弃该箱。
+    重试闭环在 `tasks.states.Loot` 里：每步 = 移动一小步 → 下一拍重抓帧 → 重新判定。
+
+    步骤序列：
+      ① 后撤 S（`retreat_sec`）
+      ② 侧移：贴箱侧可推断 → 先朝该侧；推不出 → 两侧各一次（先 A 后 D）
+      ③ 另一侧
+    最多 `max_steps` 步；超限 `exhausted=True`，由 Loot 记 `chest_no_prompt` 转下一目标。
+
+    ⚠️ 本类**不发任何输入**：动作必须经 `tasks.states._Base.act()` 闸门。
+    """
+
+    def __init__(self, max_steps=3, retreat_sec=0.35, side_sec=0.2,
+                 side_hint=None, log=None):
+        self.max_steps = max(0, int(max_steps))
+        self.retreat_sec = float(retreat_sec)
+        self.side_sec = float(side_sec)
+        self.log = log
+        self.attempts = 0          # 已执行的移动步数
+        self.success = False       # 重检已见到提示（由调用方置位）
+        self.exhausted = False     # 步数用尽仍无提示
+        self._side_queue = self._build_side_keys(side_hint)
+
+    @staticmethod
+    def _build_side_keys(side_hint):
+        if side_hint == "left":
+            return ["a", "d"]
+        if side_hint == "right":
+            return ["d", "a"]
+        return ["a", "d"]
+
+    @staticmethod
+    def side_hint_from_badge(badge):
+        """徽章中心相对屏宽推断贴箱侧；读不到返回 None（两侧各一次）。
+
+        屏宽基准 1920，中心 960：徽章偏左 ⇒ 箱子在左（先 A），偏右 ⇒ 先 D。
+        """
+        if not isinstance(badge, dict):
+            return None
+        c = badge.get("center")
+        if not c or len(c) < 2:
+            return None
+        try:
+            x = float(c[0])
+        except (TypeError, ValueError):
+            return None
+        return "left" if x < 960.0 else "right"
+
+    def plan(self):
+        """返回下一步移动计划 `{"kind", "key", "sec"}`；无步可做返回 None。"""
+        if self.success or self.exhausted:
+            return None
+        if self.attempts >= self.max_steps:
+            self.exhausted = True
+            return None
+        if self.attempts == 0:
+            return {"kind": "retreat", "key": "s", "sec": self.retreat_sec}
+        if not self._side_queue:
+            return None
+        return {"kind": "side", "key": self._side_queue.pop(0), "sec": self.side_sec}
+
+    def advance(self):
+        """一步已执行（移动 + 重抓帧重检）→ 计步。返回是否仍有步可走。"""
+        self.attempts += 1
+        if self.attempts >= self.max_steps:
+            self.exhausted = True
+            return False
+        return True
+
+    def mark_found(self):
+        """重检见到提示（徽章/面板/门）→ 重试结束，交既有开箱/拾取链。"""
+        self.success = True
 
 
 class BadgeSampler(threading.Thread):

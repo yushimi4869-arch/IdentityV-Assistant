@@ -14,6 +14,18 @@ import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import {
+  currentAccount,
+  defaultExecutable as defaultAccountExecutable,
+  isQuotaExhausted,
+  listAccounts,
+  loadState,
+  markExhausted,
+  markOk,
+  pickNextAccount,
+  statePath,
+  switchAccount,
+} from './doubao_accounts.mjs'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -49,6 +61,9 @@ function printHelp() {
       '  --prompt-file <path>      从 UTF-8 文件读取提示词',
       '  --readonly                注入只读约束前缀',
       '  --tag <name>              落盘记录标签（默认 run）',
+      '  --account <uid>           先切换到指定登录账号再执行（会改写 account 指针）',
+      '  --no-auto-switch          额度耗尽时不自动切换账号（默认自动换号重试）',
+      '  --accounts                只列出账号池状态并退出，不执行任务',
       '  -h, --help                显示帮助',
     ].join('\n'),
   )
@@ -66,6 +81,9 @@ function parseArgs(argv) {
     promptFile: '',
     readonly: false,
     tag: 'run',
+    account: '',
+    autoSwitch: true,
+    accounts: false,
     help: false,
   }
   for (let i = 0; i < argv.length; i += 1) {
@@ -103,6 +121,12 @@ function parseArgs(argv) {
       opts.promptFile = nextValue()
     } else if (arg === '--tag') {
       opts.tag = nextValue()
+    } else if (arg === '--account') {
+      opts.account = nextValue()
+    } else if (arg === '--no-auto-switch') {
+      opts.autoSwitch = false
+    } else if (arg === '--accounts') {
+      opts.accounts = true
     } else {
       throw new Error(`未知参数：${arg}`)
     }
@@ -259,6 +283,29 @@ async function main() {
     return
   }
 
+  const cliExecutable = opts.executable || defaultCliExecutable()
+
+  if (opts.accounts) {
+    const state = loadState(opts.cwd)
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          current: currentAccount(),
+          state_path: statePath(opts.cwd),
+          accounts: listAccounts().map((a) => ({
+            ...a,
+            quota_exhausted_at: state.accounts?.[a.uid]?.quota_exhausted_at ?? null,
+            last_ok_at: state.accounts?.[a.uid]?.last_ok_at ?? null,
+          })),
+        },
+        null,
+        2,
+      ),
+    )
+    return
+  }
+
   let basePrompt = opts.prompt
   if (opts.promptFile) {
     const filePath = path.resolve(opts.promptFile)
@@ -279,28 +326,87 @@ async function main() {
 
   const startedAt = Date.now()
   const logs = []
+  const accountAttempts = []
   let result = null
   let errorInfo = null
+  let quotaExhausted = false
+  let usedAccount = currentAccount()
 
-  try {
-    result = await instance.run({
-      prompt: finalPrompt,
-      model: opts.model,
-      effort: opts.effort,
-      onLog: (line) => {
-        logs.push(line)
-      },
+  if (opts.account) {
+    const sw = switchAccount(opts.account, { executable: cliExecutable, verify: true })
+    accountAttempts.push({
+      uid: opts.account,
+      action: 'explicit',
+      ok: sw.ok,
+      reason: sw.reason,
+      verify: sw.verify?.text ?? '',
     })
-  } catch (err) {
-    errorInfo = {
-      name: err?.name || 'Error',
-      code: err?.code || null,
-      message: err?.message || String(err),
+    if (!sw.ok) {
+      throw new Error(`切换到账号 ${opts.account} 失败（${sw.reason}）：${sw.verify?.text ?? ''}`)
     }
+    usedAccount = opts.account
+  }
+
+  const activePool = listAccounts().filter((a) => a.state === 'active').length
+  const maxTries = opts.autoSwitch ? Math.max(1, activePool) : 1
+  const tried = new Set([usedAccount])
+
+  for (let attempt = 0; attempt < maxTries; attempt += 1) {
+    try {
+      result = await instance.run({
+        prompt: finalPrompt,
+        model: opts.model,
+        effort: opts.effort,
+        onLog: (line) => {
+          logs.push(line)
+        },
+      })
+      errorInfo = null
+    } catch (err) {
+      errorInfo = {
+        name: err?.name || 'Error',
+        code: err?.code || null,
+        message: err?.message || String(err),
+      }
+      result = null
+    }
+
+    quotaExhausted =
+      isQuotaExhausted(result?.text ?? '') || isQuotaExhausted(errorInfo?.message ?? '')
+    if (!quotaExhausted) break
+
+    markExhausted(opts.cwd, usedAccount, result?.text ?? errorInfo?.message ?? '')
+    logs.push(`[account] 账号 ${usedAccount} 额度耗尽（第 ${attempt + 1} 次尝试）`)
+    if (!opts.autoSwitch) break
+
+    const next = pickNextAccount({ exclude: [...tried], workspace: opts.cwd, requireActive: true })
+    if (!next) {
+      logs.push('[account] 账号池已无可用备用账号（其余账号 generation=revoked，需先 doubao login）')
+      break
+    }
+    const sw = switchAccount(next.uid, { executable: cliExecutable, verify: true })
+    accountAttempts.push({
+      uid: next.uid,
+      action: 'auto-switch',
+      ok: sw.ok,
+      reason: sw.reason,
+      verify: sw.verify?.text ?? '',
+    })
+    tried.add(next.uid)
+    if (!sw.ok) {
+      logs.push(`[account] 切换到备用账号 ${next.uid} 失败（${sw.reason}），尝试下一个`)
+      continue
+    }
+    usedAccount = next.uid
+    logs.push(`[account] 已切换到备用账号 ${next.uid}，重试任务`)
+  }
+
+  if (result && !errorInfo && !result.isError && !quotaExhausted) {
+    markOk(opts.cwd, usedAccount)
   }
 
   const elapsedMs = Date.now() - startedAt
-  const ok = !errorInfo && Boolean(result) && !result.isError
+  const ok = !errorInfo && Boolean(result) && !result.isError && !quotaExhausted
   const recordPayload = {
     schema: 1,
     timestamp: new Date().toISOString(),
@@ -315,6 +421,10 @@ async function main() {
     elapsed_ms: elapsedMs,
     session_id: result?.sessionId ?? '',
     is_error: result?.isError ?? true,
+    account: usedAccount,
+    account_attempts: accountAttempts,
+    quota_exhausted: quotaExhausted,
+    auto_switch: opts.autoSwitch,
     prompt: finalPrompt,
     text: result?.text ?? '',
     error: errorInfo,
@@ -335,6 +445,9 @@ async function main() {
     elapsed_ms: elapsedMs,
     session_id: recordPayload.session_id,
     is_error: recordPayload.is_error,
+    account: usedAccount,
+    quota_exhausted: quotaExhausted,
+    account_attempts: accountAttempts,
     record_path: recordPath,
     text: recordPayload.text,
     error: errorInfo,

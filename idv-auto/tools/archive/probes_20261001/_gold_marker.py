@@ -6,7 +6,7 @@
   Q2 若有 —— 它和我手上 `MapReader.player`（MAP_PLAYER_BAND hue14-34 橙棕）是不是两种颜色？
   Q3 「我的位置」视图里的玩家标记长什么样？和全览里的是不是同一个东西？
 
-为什么必须先问：主人画的路线指引图 = 一张「全览」地图截图 + 手绘红线。
+为什么必须先问：用户画的路线指引图 = 一张「全览」地图截图 + 手绘红线。
 若全览上有玩家标记 ⇒ 可以「读我在全览图的哪里 → 对照红线 → 得到下一个航点」，
 这条路比相机跟随视图做定位简单一个数量级。
 
@@ -103,7 +103,7 @@ for d in dirs:
     print(f"    {os.path.relpath(d, ROOT)}  ({n} 帧)")
 
 print("\n" + "=" * 72)
-print("A. 主人指引图原图（全览）")
+print("A. 用户指引图原图（全览）")
 report("guide", imread_u(os.path.join(OUT, "guide_original.png")))
 
 print("\n" + "=" * 72)

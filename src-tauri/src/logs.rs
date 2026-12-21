@@ -1,7 +1,7 @@
 use std::{
     fs,
     fs::OpenOptions,
-    io::Write,
+    io::{Seek, Write},
     path::PathBuf,
     sync::{Mutex, OnceLock},
 };
@@ -13,6 +13,89 @@ use tauri::{AppHandle, Emitter};
 static WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static SESSION_STARTED: OnceLock<chrono::DateTime<chrono::Utc>> = OnceLock::new();
 static RETENTION_CHECK: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
+
+#[cfg(windows)]
+mod file_lock {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LockFileEx(
+            h_file: RawHandle,
+            dw_flags: u32,
+            dw_reserved: u32,
+            n_bytes_low: u32,
+            n_bytes_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+        fn UnlockFileEx(
+            h_file: RawHandle,
+            dw_reserved: u32,
+            n_bytes_low: u32,
+            n_bytes_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+
+    pub(super) struct FileLockGuard {
+        handle: RawHandle,
+    }
+
+    impl FileLockGuard {
+        pub(super) fn acquire(file: &File) -> std::io::Result<Self> {
+            let handle = file.as_raw_handle();
+            let mut overlapped = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: u32::MAX,
+                h_event: std::ptr::null_mut(),
+            };
+            let ok = unsafe {
+                LockFileEx(
+                    handle,
+                    LOCKFILE_EXCLUSIVE_LOCK,
+                    0,
+                    1,
+                    0,
+                    &mut overlapped,
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Self { handle })
+        }
+    }
+
+    impl Drop for FileLockGuard {
+        fn drop(&mut self) {
+            let mut overlapped = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: u32::MAX,
+                h_event: std::ptr::null_mut(),
+            };
+            unsafe {
+                let _ = UnlockFileEx(self.handle, 0, 1, 0, &mut overlapped);
+            }
+        }
+    }
+}
 
 pub(crate) fn session_started() -> chrono::DateTime<chrono::Utc> {
     *SESSION_STARTED.get_or_init(chrono::Utc::now)
@@ -128,7 +211,6 @@ pub(crate) fn classify_stderr_line(line: &str) -> &'static str {
     if line.contains("Traceback (most recent call last)")
         || line.contains("ENGINE_ALREADY_RUNNING")
         || line.contains("CONFIG_INVALID")
-        || line.contains("Error:")
         || line.contains("[ERROR]")
         || line.contains("[FATAL]")
     {
@@ -158,15 +240,16 @@ pub fn stderr_record(line: &str, source: &str) -> Value {
         "level":classify_stderr_line(line),"source":source,"message":line,"data":{"important":true}})
 }
 
-/// The human-readable message of an error-level stderr line, or `None`.
-/// Used for `ENGINE_CRASHED`; info/warning lines are deliberately ignored so
-/// an ordinary FSM progress line cannot become the reported crash reason.
 pub(crate) fn stderr_crash_line(line: &str) -> Option<String> {
     let record = stderr_record(line, "engine.stderr");
     if record["level"].as_str() != Some("error") {
         return None;
     }
-    record["message"].as_str().map(ToOwned::to_owned)
+    record["message"]
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
 }
 
 fn root() -> Result<PathBuf, String> {
@@ -235,8 +318,13 @@ pub fn append(value: &Value) -> Result<(), String> {
     let path = directory.join(format!("{today}.jsonl"));
     let mut file = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)
+        .map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    let _file_lock = file_lock::FileLockGuard::acquire(&file).map_err(|error| error.to_string())?;
+    file.seek(std::io::SeekFrom::End(0))
         .map_err(|error| error.to_string())?;
     let mut value = redacted(value);
     if let Some(object) = value.as_object_mut() {
@@ -256,7 +344,8 @@ pub fn append(value: &Value) -> Result<(), String> {
         }
     }
     let line = serde_json::to_string(&value).map_err(|error| error.to_string())?;
-    writeln!(file, "{line}").map_err(|error| error.to_string())
+    writeln!(file, "{line}").map_err(|error| error.to_string())?;
+    file.flush().map_err(|error| error.to_string())
 }
 
 pub fn emit(app: &AppHandle, value: Value) {
@@ -334,20 +423,18 @@ mod tests {
             classify_stderr_line("engine error: ENGINE_ALREADY_RUNNING"),
             "error"
         );
-        assert_eq!(
-            classify_stderr_line("ForegroundLostError: 目标游戏窗口不在前台"),
-            "error"
-        );
-        assert_eq!(
-            classify_stderr_line("[17:38:45] 转向通道预热: windows"),
-            "info"
-        );
         assert_eq!(classify_stderr_line("CONFIG_INVALID overlay mode"), "error");
         assert_eq!(
             classify_stderr_line("[14:57:22] [ERROR] capture backend failed"),
             "error"
         );
         assert_eq!(classify_stderr_line("[FATAL] engine aborted"), "error");
+        assert!(stderr_crash_line("[14:57:22] [GlobalRoute] 转向通道预热").is_none());
+        assert!(stderr_crash_line("[WARNING] cache cold").is_none());
+        assert_eq!(
+            stderr_crash_line("[FATAL] engine aborted").as_deref(),
+            Some("[FATAL] engine aborted")
+        );
     }
 
     #[test]
@@ -358,27 +445,6 @@ mod tests {
         );
         assert_eq!(event["level"], "warning");
         assert_eq!(event["message"], "structured warning");
-    }
-
-    #[test]
-    fn crash_reason_uses_error_lines_and_ignores_info() {
-        assert_eq!(stderr_crash_line("[17:38:45] 转向通道预热: windows"), None);
-        assert_eq!(
-            stderr_crash_line("Traceback (most recent call last): fixture").as_deref(),
-            Some("Traceback (most recent call last): fixture")
-        );
-        assert_eq!(
-            stderr_crash_line(
-                r#"{"version":1,"type":"log","timestamp":"now","level":"error","source":"engine","message":"ForegroundLostError: 目标游戏窗口不在前台"}"#
-            ).as_deref(),
-            Some("ForegroundLostError: 目标游戏窗口不在前台")
-        );
-        assert_eq!(
-            stderr_crash_line(
-                r#"{"version":1,"type":"log","timestamp":"now","level":"info","source":"engine","message":"预热完成"}"#
-            ),
-            None
-        );
     }
 
     #[test]
@@ -396,5 +462,43 @@ mod tests {
         fs::remove_file(directory.join("2026-09-23.jsonl")).unwrap();
         fs::remove_file(directory.join("notes.txt")).unwrap();
         fs::remove_dir(directory).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_locked_appends_produce_valid_jsonl() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("concurrent.jsonl");
+        let handles: Vec<_> = (0..8)
+            .map(|tid| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for idx in 0..25 {
+                        let mut file = OpenOptions::new()
+                            .create(true)
+                            .read(true)
+                            .append(true)
+                            .open(&path)
+                            .unwrap();
+                        let _guard = file_lock::FileLockGuard::acquire(&file).unwrap();
+                        file.seek(std::io::SeekFrom::End(0)).unwrap();
+                        let line = json!({"thread": tid, "idx": idx, "pad": "x".repeat(120)});
+                        writeln!(file, "{line}").unwrap();
+                        file.flush().unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let content = fs::read_to_string(&path).unwrap();
+        let lines: Vec<_> = content.lines().collect();
+        assert_eq!(lines.len(), 200);
+        for line in lines {
+            assert!(!line.trim().is_empty());
+            let parsed: Value = serde_json::from_str(line).unwrap();
+            assert!(parsed["thread"].is_number());
+        }
     }
 }

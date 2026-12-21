@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""临时探针 G：**地图布局逐局是否固定** —— 主人路线能否硬编码的分水岭。
+"""临时探针 G：**地图布局逐局是否固定** —— 用户路线能否硬编码的分水岭。
 
-主人的话：「箱子位置每局随机刷新」（= 暖棕房间会变）。
-但**墙/走廊骨架**有没有变？若骨架固定 ⇒ 主人手绘的红线可直接当地图坐标路线用，
+用户的话：「箱子位置每局随机刷新」（= 暖棕房间会变）。
+但**墙/走廊骨架**有没有变？若骨架固定 ⇒ 用户手绘的红线可直接当地图坐标路线用，
 箱子靠地图标记动态找（这正是 `MAP_BIGCHEST` 该干的活）。
 
 方法：把每张「开图帧」判成 全览 / 我的位置，再把**不同局的同一视图帧**做
@@ -111,7 +111,7 @@ for name, rows in picked.items():
         ov_reps[name] = max(ov, key=lambda r: r["wa"])
 guide = cv2.imread(os.path.join(OUT, "guide_original.png"))
 _, g_warm, g_corr, g_wa, _ = view_of(guide)
-ov_reps["★主人指引图"] = dict(f="(指引图)", kind="全览", warm=g_warm, corr=g_corr, wa=g_wa)
+ov_reps["★用户指引图"] = dict(f="(指引图)", kind="全览", warm=g_warm, corr=g_corr, wa=g_wa)
 
 names = list(ov_reps)
 print("%-16s %-8s | %s" % ("", "暖棕px", " ".join("%-16s" % n for n in names)))

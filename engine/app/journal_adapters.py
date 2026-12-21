@@ -271,13 +271,24 @@ class InputAdapter:
     def right_up(self) -> None:
         self.controller.mouse_up("right")
 
-    def right_click(self, x: float | None = None, y: float | None = None,
-                    hold_ms: float = 70) -> None:
-        self.right_down(x, y)
+    def mouse_click(self, button: str = "right", x: float | None = None,
+                    y: float | None = None, hold_ms: float = 70) -> bool:
+        """Click any supported mouse button; keeps the right-click path identical."""
+        self._check_stop()
+        if button not in ("left", "right", "middle", "x1", "x2"):
+            raise ValueError(f"unsupported mouse button: {button}")
+        if x is not None and y is not None:
+            self._backend().move_mouse(self._to_screen(x, y))
+        self.controller.mouse_down(button)
         try:
             self._sleep(max(0.0, float(hold_ms)) / 1000.0)
         finally:
-            self.right_up()
+            self.controller.mouse_up(button)
+        return True
+
+    def right_click(self, x: float | None = None, y: float | None = None,
+                    hold_ms: float = 70) -> None:
+        self.mouse_click("right", x, y, hold_ms)
 
     @property
     def touch_pending(self) -> bool:

@@ -88,6 +88,70 @@ def resume_waypoint_index(player_xy, waypoints, start=0, fallback=0, enabled=Tru
     return fb
 
 
+def seg_circle_clear(p, q, center, radius):
+    """线段 `p→q` 是否**不**穿过圆（障碍区）。纯函数，便于回归。
+
+    ★ 2026-12-20（b45）：雪天圣诞树把喷泉点堵死后，需要判断「从当前位置直接
+      走向门外点」这条直线会不会穿过树区 —— 穿不过去才需要绕行三角形。
+
+    读不到坐标 / 参数非法 / 非有限值 ⇒ **返回 False（保守：不跳段）**，
+    绝不因为读数脏了就放行一条穿树的直线。
+    """
+    try:
+        px, py = float(p[0]), float(p[1])
+        qx, qy = float(q[0]), float(q[1])
+        cx, cy = float(center[0]), float(center[1])
+        r = float(radius)
+    except (TypeError, IndexError, ValueError):
+        return False
+    for v in (px, py, qx, qy, cx, cy, r):
+        if not math.isfinite(v):
+            return False
+    if r <= 0.0:
+        return True
+    dx, dy = qx - px, qy - py
+    den = dx * dx + dy * dy
+    if den < 1e-9:
+        return math.hypot(px - cx, py - cy) > r
+    t = ((cx - px) * dx + (cy - py) * dy) / den
+    t = min(1.0, max(0.0, t))
+    nx, ny = px + t * dx, py + t * dy
+    return math.hypot(nx - cx, ny - cy) > r
+
+
+def tree_skip_to_gate(player_xy, waypoints, cur, center, radius,
+                      enabled=True, min_x=None):
+    """「玩家→最后一个航点（门外点）」连线不穿树区 ⇒ 返回最后一个航点序号。
+
+    ★ 2026-12-20（b45）：修 15:56:45 那种「节点重入 → 目标跳回起点 → 倒着走回树里」。
+
+    纯函数，便于回归。`enabled=False` / 读不到坐标 / 只有一个航点 / 已在最后一段
+    ⇒ 原样返回 `cur`。`min_x` 给定时，玩家 base x 小于它（还在内墙西侧）一律不跳
+    —— 否则会斜穿内墙。
+    """
+    wps = list(waypoints or ())
+    if not enabled or len(wps) < 2 or center is None:
+        return int(cur)
+    last = len(wps) - 1
+    if int(cur) >= last or player_xy is None:
+        return int(cur)
+    try:
+        px = float(player_xy[0])
+    except (TypeError, IndexError, ValueError):
+        return int(cur)
+    if not math.isfinite(px):
+        return int(cur)
+    if min_x is not None:
+        try:
+            if px < float(min_x):
+                return int(cur)
+        except (TypeError, ValueError):
+            return int(cur)
+    if not seg_circle_clear(player_xy, wps[last], center, radius):
+        return int(cur)
+    return last
+
+
 def gate_face_east_deg(vec_w, min_deg=35.0):
     """`vec_w` 要转多少度才能面向**正东**（大门方向，纯函数，便于回归）。
 
@@ -174,6 +238,8 @@ class EntryNode:
             self.waypoint = max(self.waypoint, self._resume_from)
         # ★ 2026-12-05（b12b）：目标在身后转身的每节点配额（begin 复位）。
         self._backward_turns = 0
+        # ★ 2026-12-19（b41）：同点反复卡死的「转身重标定」翻盘配额（begin 复位）。
+        self._revisit_recalib_used = 0
         # ★ 2026-12-05 夜（b17）：位置可信度 / 单帧锚暂态 / 身后看门狗（begin 复位）。
         self._landmark_miss = 0     # 连续"同帧锚读不到"的拍数（达上限才失败）
         self._approx_n = 0          # 连续"位置跳变不可信"的拍数（3 拍后接受新基准）
@@ -251,6 +317,20 @@ class EntryNode:
         #   ⚠️ 一旦**关图/重开图**必须清掉：视窗平移发生在两次开图之间（本模块顶部
         #      ②④ 两节有实测），跨开图沿用旧平移量就是"猜目标"。
         self._pin = None
+        # ★ 2026-12-19（b42）：地图相对定位的基准记忆。
+        #   首局（`phase` 还是 idle）用配置的假定出门点；**重试/重入沿用上一拍可信
+        #   base** —— 角色已经走过一段了，再拿"出门点"当基准会把整套坐标拽回起点。
+        #   `_rel_offset` 每次开图都必须重来（视窗平移发生在两次开图之间）。
+        if _prev_phase in ("idle", None) or getattr(self, "_rel_base", None) is None:
+            self._rel_base = self._rel_start_base()
+        elif self._rel_enabled() and self.log:
+            # ⚠️ 已知代价（写进日志便于真机复核）：相对模式**没有绝对参考**，重入时
+            #   沿用的 base 是"上一拍可信读数"。若节点失败期间角色被别处（Explore）
+            #   带走，这套坐标会整体偏移 ⇒ 靠卡死/绕障/门提示兜底，不靠猜。
+            self.log("[首入节点] 地图相对定位：重入沿用上一拍 base(%.0f,%.0f)"
+                     "（无绝对参考；若期间角色被带走，坐标会偏）"
+                     % (float(self._rel_base[0]), float(self._rel_base[1])))
+        self._rel_offset = None
         if not hasattr(ctx, "entry_node_done"):
             ctx.entry_node_done = False
         ctx.entry_node_pending = True
@@ -284,6 +364,9 @@ class EntryNode:
         # ★ 关图 = 本次开图结束 ⇒ 已验的平移量**立即作废**（视窗平移就发生在两次
         #   开图之间，见本模块顶部 ②④；跨开图沿用旧值 = 猜目标）。
         self._pin = None
+        # ★ b42：相对定位的本次开图平移量同样**立即作废**；下次开图按「上一拍可信
+        #   base」（`_rel_base`，关图期间角色不动）重新定标。
+        self._rel_offset = None
         ctx.grab()
         check = getattr(self.map_reader, "is_open", None)
         if check is None:
@@ -362,6 +445,174 @@ class EntryNode:
         except Exception as exc:
             return self.abort(ctx, act, "首入节点异常：%s: %s" % (type(exc).__name__, exc))
 
+    # ---------------- ★ 2026-12-19（b42）：室外「以地图为参考」的相对定位 ----------------
+    def _rel_enabled(self):
+        """D006 开关：True = 室外定位只用**地图上的玩家标记**（一个地标锚都不读）。"""
+        return bool(self.cfg.get("map_relative_nav_enabled", False))
+
+    def _rel_start_base(self):
+        """首局假定的出门点 base（配置 `map_relative_start_base`，坏值退 (0,0)）。"""
+        base = self.cfg.get("map_relative_start_base") or (0.0, 0.0)
+        try:
+            return (float(base[0]), float(base[1]))
+        except (TypeError, IndexError, ValueError):
+            return (0.0, 0.0)
+
+    def _rel_commit(self, base_xy):
+        """把"这一拍**可信**的 base 位置"记成下次开图反推平移量的基准。
+
+        ⚠️ 只在读数被采纳时调用（位置跳变拍不调用）：相对模式**没有第二个锚**能把
+           一次视图抖动拽回来，基准一旦被带偏，后面整套 base 坐标都跟着偏。
+        """
+        if not self._rel_enabled() or base_xy is None:
+            return
+        try:
+            self._rel_base = (float(base_xy[0]), float(base_xy[1]))
+        except (TypeError, IndexError, ValueError):
+            pass
+
+    def _read_offset(self, frame, data):
+        """取本次开图的**视窗平移量**（`base = 屏坐标 − offset`），两种来源二选一。
+
+        · `map_relative_nav_enabled=False`（D006 回退）：原样走 `MapLandmarkReader`
+          —— 双锚一致 / pin / solo 那套证据链**一个字节都不变**。
+        · True：以**地图上的玩家标记**为唯一连续参考（雪天版地图把喷泉这些装饰换了，
+          锚整局读不到；室外航线又是一条直线，装饰本来就只是定位手段）：
+            每次开图的**首个有效读数**由 `_resolve_offset` 裁决（★ b43）：
+              ① **绝对锚**（「右墙双门形」，雪天地图上仍达标的**结构**锚）本帧可用
+                 ⇒ 直接用它当 offset —— **绝对**，不受 base 漂移影响；
+              ② 锚不可用（被玩家自己的视野扇形遮挡 / 假峰 / 读不到）⇒ 沿用 b42 的
+                 「上一拍可信 base」反推；
+              ③ base 反推值与**视图先验**（`map_view_offset`）差超过
+                 `map_view_offset_tol_px` ⇒ 判 base 已漂移，改用先验。
+            **同一次开图内 offset 恒定**（视窗平移只发生在两次开图之间，见
+            `map_landmark` 顶部实测）⇒ 之后每拍的 base 坐标都由玩家标记位移推出。
+          返回 `pinned=True` ⇒ 调用方**不会**把它写进 `_pin`（pin 是地标锚证据链的
+          概念，相对模式不用它）。
+        """
+        if not self._rel_enabled():
+            return self.landmarks.read(frame, data, pin=self._pin)
+        player = _readable_player(data)
+        if player is None:
+            return dict(found=False, offset=None, target=None, anchors=[],
+                        reason="地图上读不到玩家标记（相对定位没有参考）",
+                        pinned=True, solo=False, relative=True)
+        cx, cy = float(player["center"][0]), float(player["center"][1])
+        if getattr(self, "_rel_offset", None) is None:
+            self._rel_offset = self._resolve_offset(frame, cx, cy)
+        dx, dy = self._rel_offset
+        return dict(found=True, offset=(dx, dy), target=None, anchors=[],
+                    reason="地图相对定位（玩家标记反推视窗平移）",
+                    pinned=True, solo=False, relative=True)
+
+    # ---------------- ★ 2026-12-20（b43）：首读 offset 的绝对再对齐 ----------------
+    def _view_offset_prior(self):
+        """视图平移先验（`map_view_offset`）；未配置/坏值 ⇒ None。"""
+        prior = self.cfg.get("map_view_offset")
+        if not prior:
+            return None
+        try:
+            return (float(prior[0]), float(prior[1]))
+        except (TypeError, IndexError, ValueError):
+            return None
+
+    def _absolute_anchor_offset(self, frame, cx, cy):
+        """用**结构锚**（默认「右墙双门形」）取本帧的**绝对**视窗平移量。
+
+        返回 `(offset, note)`；不可用时 `(None, 原因)`。
+
+        ⚠️ 它**不做证据链裁决**（那是 `MapLandmarkReader.read()` 的事，相对模式也不
+           走那条链），只问「这个锚本帧在哪、响应多少、峰有多独特」，再由本模块加两道闸：
+             · 响应 ≥ 该锚阈值 **且** 峰−次峰 ≥ `map_absolute_anchor_min_margin`
+               （右墙锚历史上不给 solo 授权，就是因为峰不够独特 ⇒ 这里用下限挡假峰）；
+             · 按它反推的**玩家 base** 必须落在 `map_player_base_bounds` 内
+               （假峰会把玩家推到地图外面去 —— 这一条专门挡它）。
+        ⚠️ D006：`map_absolute_anchor_enabled=False` ⇒ 恒返回 `(None, "开关关闭")`，
+           相对模式**一个锚都不读**（b42 逐字节行为）。
+        """
+        if not bool(self.cfg.get("map_absolute_anchor_enabled", False)):
+            return None, "绝对锚开关关闭"
+        name = self.cfg.get("map_absolute_anchor_name") or None
+        try:
+            probe = self.landmarks.probe_anchor(frame, name=name)
+        except Exception as exc:      # 模板缺失 / 桩不支持 / 解码失败：一律按不可用处理
+            return None, "绝对锚探针异常：%s: %s" % (type(exc).__name__, exc)
+        if not isinstance(probe, dict) or not probe.get("found"):
+            return None, str((probe or {}).get("reason") or "绝对锚不可用")
+        label = str(probe.get("name") or name or "锚")
+        score = float(probe.get("score", 0.0) or 0.0)
+        thr = float(probe.get("threshold", 0.0) or 0.0)
+        if not math.isfinite(score) or score < thr:
+            return None, "%s 响应 %.3f < %.3f" % (label, score, thr)
+        need = float(self.cfg.get("map_absolute_anchor_min_margin", 0.0) or 0.0)
+        margin = float(probe.get("margin", 0.0) or 0.0)
+        if not math.isfinite(margin) or margin < need:
+            return None, "%s 峰−次峰 %.3f < %.3f（疑似假峰）" % (label, margin, need)
+        off = probe.get("offset")
+        try:
+            off = (float(off[0]), float(off[1]))
+        except (TypeError, IndexError, ValueError):
+            return None, "%s offset 不可用" % label
+        bounds = self.cfg.get("map_player_base_bounds")
+        if bounds:
+            try:
+                x0, y0, x1, y1 = (float(v) for v in bounds)
+                bx, by = cx - off[0], cy - off[1]
+                if not (x0 <= bx <= x1 and y0 <= by <= y1):
+                    return None, ("%s 反推玩家 base(%.0f,%.0f) 越出室外合法范围 "
+                                  "(%.0f,%.0f)-(%.0f,%.0f)（疑似假峰）"
+                                  % (label, bx, by, x0, y0, x1, y1))
+            except (TypeError, ValueError):
+                pass
+        return off, "%s 响应 %.3f（阈值 %.3f）峰−次峰 %.3f" % (label, score, thr, margin)
+
+    def _resolve_offset(self, frame, cx, cy):
+        """本次开图**首读**的 offset 裁决：绝对锚 > base 反推（与先验一致）> 视图先验。
+
+        ⚠️ D006：`map_absolute_anchor_enabled=False` 且未配 `map_view_offset`
+           （或 `map_view_offset_tol_px<=0`）⇒ **逐字节**回到 b42：offset = 首读屏坐标
+           − 基准 base，日志也是 b42 那一句。
+        """
+        base = getattr(self, "_rel_base", None) or self._rel_start_base()
+        base = (float(base[0]), float(base[1]))
+        base_off = (cx - base[0], cy - base[1])
+        prior = self._view_offset_prior()
+        tol = float(self.cfg.get("map_view_offset_tol_px", 0.0) or 0.0)
+        anchor_off, note = self._absolute_anchor_offset(frame, cx, cy)
+        if anchor_off is not None:
+            drift = max(abs(anchor_off[0] - base_off[0]), abs(anchor_off[1] - base_off[1]))
+            if self.log:
+                self.log("[首入节点] 地图相对定位：本次开图首读 (%.0f,%.0f)；**绝对锚** %s"
+                         " ⇒ 视窗平移 (%.0f,%.0f)；基准 base(%.0f,%.0f) 反推 (%.0f,%.0f)"
+                         " 差 %.0fpx%s"
+                         % (cx, cy, note, anchor_off[0], anchor_off[1],
+                            base[0], base[1], base_off[0], base_off[1], drift,
+                            "（基准已漂移，采用绝对锚）" if drift > max(tol, 1.0)
+                            else "（两者一致）"))
+            return anchor_off
+        if prior is not None and tol > 0.0:
+            drift = max(abs(base_off[0] - prior[0]), abs(base_off[1] - prior[1]))
+            if drift > tol:
+                if self.log:
+                    self.log("[首入节点] 地图相对定位：本次开图首读 (%.0f,%.0f)；绝对锚不可用（%s）；"
+                             "基准 base(%.0f,%.0f) 反推 (%.0f,%.0f) 与视图先验 (%.0f,%.0f)"
+                             " 差 %.0fpx > %.0fpx ⇒ **判基准漂移，改用视图先验**"
+                             % (cx, cy, note, base[0], base[1], base_off[0], base_off[1],
+                                prior[0], prior[1], drift, tol))
+                return prior
+        if self.log:
+            if prior is None and tol <= 0.0:
+                # ★ D006 逐字节：b42 原句（绝对锚开关关闭时 note 就是"绝对锚开关关闭"）
+                self.log("[首入节点] 地图相对定位：本次开图首读 (%.0f,%.0f) − 基准 base(%.0f,%.0f)"
+                         " ⇒ 视窗平移 (%.0f,%.0f)（不读地标锚）"
+                         % (cx, cy, base[0], base[1], base_off[0], base_off[1]))
+            else:
+                self.log("[首入节点] 地图相对定位：本次开图首读 (%.0f,%.0f) − 基准 base(%.0f,%.0f)"
+                         " ⇒ 视窗平移 (%.0f,%.0f)（不读地标锚；绝对锚不可用：%s）"
+                         % (cx, cy, base[0], base[1], base_off[0], base_off[1], note))
+        return base_off
+
+
     # ---------------- 每局方向自校准（修 run 3 真机事故）----------------
     def _calib_enabled(self):
         return bool(self.cfg.get("calib_enabled", True))
@@ -373,7 +624,7 @@ class EntryNode:
           按 W 的位移方向 = **相机前方**，而相机在开图前刚被 `EnterGate` 转过
           （该局日志净 +21°）⇒ POC 的 W 朝东偏南 9.6°、run 3 的 W 朝东偏北 34°，
           **同一个键差 43°**。固定 `KEY_AXIS` 于是让脚本"以为在向东、其实斜向东北"。
-        为什么不能"转视角让 W 对准目标"：主人 2026-09-30 明令
+        为什么不能"转视角让 W 对准目标"：用户 2026-09-30 明令
           「**打开地图时不能移动视角**」，而本段全程开着图 ⇒ 只能**挑按键组合**。
 
         三拍流程（每拍最多一段脉冲，仍走 `self.act` 过 READY/配额）：
@@ -415,7 +666,9 @@ class EntryNode:
         state["miss"] = 0
         center = (float(player["center"][0]), float(player["center"][1]))
         # 视窗平移会混进 `center` ⇒ 逐拍扣掉同一开图内的 offset（同 `_walk_tick` 的做法）
-        landmark = self.landmarks.read(frame, data, pin=self._pin)
+        # ★ b42：offset 来源由 `_read_offset` 统一给（相对模式 = 玩家标记反推；
+        #   D006 关闭 = 原样的地标锚）。
+        landmark = self._read_offset(frame, data)
         # ★ 单锚（`solo`）读数**不许建立 pin**：pin 的含义是"本次开图已由**双锚**
         #   验证过的平移量"，而 solo 只有一个锚点头 ⇒ 不能当后续沿用的依据
         #   （同 `pinned` 不自我刷新，都是同一套证据链规则）。
@@ -425,6 +678,8 @@ class EntryNode:
         if landmark.get("found"):
             off = landmark["offset"]
             center = (center[0] - float(off[0]), center[1] - float(off[1]))
+            # ★ b42：标定每拍都会真的挪位置 ⇒ 把这一拍的 base 记成下次开图的基准。
+            self._rel_commit(center)
         else:
             # 没有定位锚 ⇒ 位移里可能掺着视窗平移 ⇒ **不敢用**（宁可回退固定映射）
             return self._calib_finish(ctx, act, "标定时无可用地标锚：" +
@@ -542,6 +797,67 @@ class EntryNode:
         self.phase = "walk"
         return self._publish(ctx, "running", "方向标定收工；下一拍开始行走")
 
+    def _resolve_path(self):
+        """按 `waypoint_set` 选路线（`stable` / `slim` / **b45 `tree`**）。
+
+        ⚠️ **作用域规则（防止测试桩被全局开关带崩）**：只有 `cfg` 里**显式带
+          `waypoint_set` 键**（= 真正来自 `config.ENTRY_NODE`）才生效；
+          测试桩自建的 cfg（只传 `waypoints_base`）**不传这个键** → 一律走
+          `waypoints_base`（桩传什么用什么，行为可预期）。
+        """
+        if "waypoint_set" not in self.cfg:
+            return tuple(self.cfg.get("waypoints_base") or ())
+        _wset = str(self.cfg.get("waypoint_set") or "stable")
+        if _wset == "tree" and self.cfg.get("waypoints_tree"):
+            return tuple(self.cfg.get("waypoints_tree") or ())
+        if _wset == "slim" and self.cfg.get("waypoints_slim"):
+            return tuple(self.cfg.get("waypoints_slim") or ())
+        return tuple(self.cfg.get("waypoints_base") or ())
+
+    def _tree_skip(self, base_xy, path, log_tag=""):
+        """b45：到门外点直线不穿树区 ⇒ 跳到最后一个航点。返回**是否跳了**。
+
+        `tree_zone_skip_enabled` / `tree_zone_enabled` 任一为假 ⇒ 永不跳（逐字节旧行为）。
+        """
+        if not bool(self.cfg.get("tree_zone_skip_enabled", False)):
+            return False
+        if not bool(self.cfg.get("tree_zone_enabled", False)):
+            return False
+        if len(path) < 2 or self.waypoint >= len(path) - 1:
+            return False
+        _new = tree_skip_to_gate(
+            base_xy, path, self.waypoint,
+            self.cfg.get("tree_zone_center"),
+            self.cfg.get("tree_zone_radius", 0.0),
+            enabled=True,
+            min_x=self.cfg.get("tree_skip_min_x"))
+        if _new == self.waypoint:
+            return False
+        if self.log:
+            self.log("[首入节点] 树区跳段%s：玩家 base(%.0f,%.0f) → 门外点连线不穿树区"
+                     " ⇒ 航点 %d → %d（不再回头穿树）"
+                     % (log_tag, float(base_xy[0]), float(base_xy[1]),
+                        int(self.waypoint), int(_new)))
+        self.waypoint = int(_new)
+        self._stuck = 0
+        return True
+
+    def _zone_ok(self, base_x, enabled_key, zone_key):
+        """b45：约束的 **x 作用域** —— 只在开口那一条生效。
+
+        `enabled_key` 不存在/为假 ⇒ 一律 True（逐字节旧行为，D006）。
+        """
+        if not bool(self.cfg.get(enabled_key, False)):
+            return True
+        try:
+            lo, hi = (float(v) for v in self.cfg.get(zone_key, (0.0, 1e9)))
+        except (TypeError, ValueError):
+            return True
+        try:
+            return lo <= float(base_x) <= hi
+        except (TypeError, ValueError):
+            return True
+
     def _walk_tick(self, ctx, act):
         if time.monotonic() < self._next_read:
             return dict(self.result)
@@ -556,7 +872,7 @@ class EntryNode:
                 return self.abort(ctx, act, "连续读不到室外玩家标记，零移动")
             return self._publish(ctx, "running", "读不到玩家标记，原地重读")
         self._miss = 0
-        landmark = self.landmarks.read(frame, data, pin=self._pin)
+        landmark = self._read_offset(frame, data)
         if not landmark.get("found"):
             # ★ 2026-12-05 夜（b17）：**单帧锚失败不再立刻判死**。
             #   23:09 局在"刚转过镜头"的同一帧连吃 4 次 `同帧入口定位失败`，
@@ -581,19 +897,9 @@ class EntryNode:
         # ★ 单锚（`solo=True`）同理**不许**建立 pin：它只有一个锚点头。
         if not landmark.get("pinned") and not landmark.get("solo"):
             self._pin = tuple(landmark["offset"])
-        # ★★ 2026-10-01（主人）：检查点**两版并存**，`waypoint_set` 选版本。
-        #   ⚠️ **作用域规则（防止测试桩被全局开关带崩）**：只有 `cfg` 里**显式带
-        #     `waypoint_set` 键**（= 真正来自 `config.ENTRY_NODE`）才生效；
-        #     测试桩自建的 cfg（只传 `waypoints_base`）**不传这个键** → 一律走
-        #     `waypoints_base`（桩传什么用什么，行为可预期）。
-        if "waypoint_set" in self.cfg:
-            _wset = str(self.cfg.get("waypoint_set") or "stable")
-            if _wset == "slim" and self.cfg.get("waypoints_slim"):
-                path = tuple(self.cfg.get("waypoints_slim") or ())
-            else:
-                path = tuple(self.cfg.get("waypoints_base") or ())
-        else:
-            path = tuple(self.cfg.get("waypoints_base") or ())
+        # ★★ 2026-10-01（用户）：检查点**两版并存**，`waypoint_set` 选版本
+        #   （b45 新增 `tree` = 圣诞树直角三角形绕行；作用域规则见 `_resolve_path`）。
+        path = self._resolve_path()
         if not path or self.waypoint < 0 or self.waypoint >= len(path):
             return self.abort(ctx, act, "入口路线或当前航段无效")
         cx, cy = (float(v) for v in player["center"])
@@ -613,12 +919,16 @@ class EntryNode:
                 self.log("[首入节点] 重试续跑：上次航点 %d → 玩家 base(%.0f,%.0f) ⇒ 选航点 %d/%d"
                          % (_old_wp, cx - float(dx), cy - float(dy),
                             self.waypoint, len(path) - 1))
+        # ★ 2026-12-20（b45）：**树区跳段** —— 到门外点直线不穿树区就直接去门外点，
+        #   不再按航点表回头穿树（15:56:45「重入 → 目标跳回起点 → 倒着走回树里」）。
+        #   开关默认假 ⇒ 旧测试桩逐字节不变（D006）。
+        self._tree_skip((cx - float(dx), cy - float(dy)), path)
         bx, by = path[self.waypoint]
         tx, ty = float(bx) + dx, float(by) + dy
         ex, ey = tx - cx, ty - cy
         dist = math.hypot(ex, ey)
         detail = dict(player=(cx, cy), target=(tx, ty), offset=(dx, dy), dist=dist)
-        # ★ C（2026-10-03，主人拍板方案 C+A）：**走位过程中**的 y 软约束 ——
+        # ★ C（2026-10-03，用户拍板方案 C+A）：**走位过程中**的 y 软约束 ——
         #   出了开口安全带就把走位目标的 y 拉回安全带中心。
         #
         #   ⚠️⚠️ 为什么不是"到达点0 时检查 y"（我第一版写错的形态）：
@@ -638,7 +948,11 @@ class EntryNode:
             #   只适用于"走开口轴线 y≈508"的路径；别的 y 的航段不该被它绑架。
             #   ⚠️ 反例（2026-10-03 实测，4 条现有钉子当场变红）：单点航段 `(1238,182)`
             #      的 base y=182 不在带内，若无条件施加就把它的 ey 改写、永不判到位。
-            if y_lo <= (ty - dy) <= y_hi and not (y_lo <= base_y <= y_hi):
+            #   ★ b45：再加 **x 作用域** —— 只在**内墙开口那一条**（`gate_align_zone_x`）
+            #      生效；出了开口（树区/斜边段）再按 y≈508 拉就是**横穿圣诞树**。
+            if (y_lo <= (ty - dy) <= y_hi and not (y_lo <= base_y <= y_hi)
+                    and self._zone_ok(cx - float(dx), "gate_align_zone_enabled",
+                                      "gate_align_zone_x")):
                 want_y = 0.5 * (y_lo + y_hi)
                 ey = (want_y + dy) - cy
                 dist = math.hypot(ex, ey)
@@ -700,6 +1014,9 @@ class EntryNode:
                                      "位置跳变 %.0fpx（不可信）→ 本拍只重读" % jump, **detail)
         else:
             self._approx_n = 0
+        # ★ b42：这一拍的 base 读数**已被采纳**（跳变拍在上面就 return 了）⇒ 记成
+        #   下次开图反推视窗平移的基准（相对模式没有第二个锚能纠偏，基准必须只收可信读数）。
+        self._rel_commit(position)
         if self._moved and self._last_position is not None:
             changed = jump
             # ★ 2026-12-06（b23 · D006 可回退）：**单键短向量在线纠偏**。
@@ -842,7 +1159,7 @@ class EntryNode:
                 if self.log and int(getattr(self, "steps", 0)) % 10 == 0:
                     self.log("[首入节点] 键位量化残差 %.0f° → 单拍限幅 %.2fs（防过冲，退出连续按住）"
                              % (resid, seconds))
-        # ★★ 2026-10-02（主人："按一下停一下，效率太低"）：**行进间保持**。
+        # ★★ 2026-10-02（用户："按一下停一下，效率太低"）：**行进间保持**。
         #   旧行为 = `walker.pulse(...)`，其 `finally` **每步必松键** + `settle 0.25s`
         #   ⇒ W 占空比 ≈ 0.8/(0.8+0.25+定位) ≈ **40%** ⇒ "按一下停一下"。
         #   新行为（`continuous`，默认开）：方向没变 → **什么都不发**（W 还按着），
@@ -971,6 +1288,60 @@ class EntryNode:
                              "目标在身后 → 转镜头 %+.0f°（本拍不发 s；下拍重开图重定位）" % deg,
                              **detail)
 
+    # ---------------- 同点反复卡死：放弃前的一次翻盘（2026-12-19 b41，D006）----------------
+    def _revisit_recalib(self, ctx, act, detail):
+        """同点连卡到 abort 阈值前的一次翻盘：关图 → 转 90° → 作废标定 → 重开图重标定。
+
+        ★ 2026-12-19 b41（D006 回退：`escape_revisit_recalib_enabled=False`）。
+        12-18 夜四连败现场：标定退化（`只测到 D ⇒ W=left_of(D)`、`夹角 17° ⇒
+        W=(-1,+20)`）后角色在 `x≈1187..1206` 同点连卡 5 次，旧逻辑直接 abort，
+        整局 0 收益、每局重买 45000 墨迹。这里复刻 `_backward_turn_tick` 已验收的
+        原语（松键 → 关图 → `turn_deg` → `invalidate_vectors` → `open_map`），
+        转头 90° 换个视角重标定再试；每节点一次（`begin` 复位），仍卡死才诚实 abort。
+        """
+        from tasks.states import READY as _READY
+        errors = self.walker._release(ctx)
+        self._held_keys = set()
+        if errors and self.log:
+            self.log("[首入节点] 翻盘前松键失败：" + "; ".join(errors))
+        player = detail.get("player") or (0.0, 0.0)
+        if not self._close(ctx, act):
+            self._escape = None
+            self._escape_watch = None
+            if self.log:
+                self.log("[首入节点] ⚠️ 同点翻盘要转镜头但地图没关掉 → 放弃翻盘")
+            return self.abort(
+                ctx, act, "同一点 base(%.0f,%.0f) 连续 %d 次卡死且关图失败；停止"
+                % (float(player[0]), float(player[1]), self._revisit))
+        motion = getattr(ctx, "motion", None)
+        self._revisit_recalib_used = int(getattr(self, "_revisit_recalib_used", 0)) + 1
+        deg = 90.0 if self._revisit_recalib_used % 2 == 1 else -90.0
+        sent = False
+        try:
+            sent = act(ctx, "首入节点：同点卡死 → 转镜头 %+.0f° 换视角重标定" % deg,
+                       bool(_READY.get("motion")), motion.turn_deg, deg)
+        except Exception as exc:                    # noqa: BLE001
+            if self.log:
+                self.log("[首入节点] 翻盘转镜头异常：%s: %s"
+                         % (type(exc).__name__, exc))
+        self.walker.invalidate_vectors("entry_revisit_recalib")
+        self._calib = None
+        self._calib_note = "同点卡死翻盘：作废旧标定"
+        self._stuck = 0
+        self._moved = False
+        self._revisit = 1
+        self._escape = None
+        self._escape_watch = None
+        self.phase = "open_map"
+        self._next_read = 0.0
+        if self.log:
+            self.log("[首入节点] 同点连续卡死 → 翻盘：关图转镜头 %+.0f°（%s），"
+                     "作废标定，下拍重开图重标定（本节点第 %d 次）"
+                     % (deg, "已发" if sent else "被拦/失败",
+                        self._revisit_recalib_used))
+        return self._publish(ctx, "running",
+                             "同点卡死 → 关图转身重标定（翻盘 1 次）", **detail)
+
     def _enter_escape(self, ctx, act, keys0, toward, detail):
         """卡死 → 进入绕障相位，**逐候选试探**（每拍试一个，并复读位置验证）。
 
@@ -992,7 +1363,7 @@ class EntryNode:
         ⚠️ 判据改成「**同一地点反复卡死**」：位置落在上次绕障起点的
            `escape_revisit_px` 内 ⇒ `_revisit += 1`。它既能杀死本死循环
            （真机卡了约 20 次），又不误杀单次正常绕障（第 1 次完全不受影响）。
-           达到 `escape_revisit_max` ⇒ 候选里加「**后退**」（主人：「后退多一点
+           达到 `escape_revisit_max` ⇒ 候选里加「**后退**」（用户：「后退多一点
            再对准朝向就绕障成功了」）；达到 `escape_revisit_abort` ⇒ 诚实 abort。
         """
         from .node_nav import escape_candidates
@@ -1000,6 +1371,17 @@ class EntryNode:
         cx, cy = (float(v) for v in (detail.get("player") or (0.0, 0.0)))
         off = detail.get("offset") or (0.0, 0.0)
         spot = (cx - float(off[0]), cy - float(off[1]))
+
+        # ★ 2026-12-20（b45）：卡住时先看「玩家→门外点」连线**穿不穿树区** ——
+        #   不穿就直接跳到门外点，别原地试 6 个绕障候选（那些候选是按"朝开口中心"
+        #   评的，在树区边上全灭：15:56:20~15:56:26 实测 6/6 未奏效）。
+        #   开关默认假 ⇒ 旧测试桩逐字节不变（D006）。
+        if self._tree_skip(spot, self._resolve_path(), log_tag="（卡住时）"):
+            self._escape = None
+            self._escape_watch = None
+            self.phase = "walk"
+            return self._publish(ctx, "running",
+                                 "卡住但门外点直线可达 → 跳段直奔门外点", **detail)
 
         # ★ `_revisit` 语义：**本次是同一地点第几次卡死**（从 1 起算）。
         #   换了地点 ⇒ 归 1（而不是 0）—— 因为"这次卡死"本身就算第 1 次。
@@ -1017,6 +1399,14 @@ class EntryNode:
         # ⚠️ `escape_revisit_abort_enabled=False` ⇒ **这条兜底整个失效**（回退开关）
         if (self.cfg.get("escape_revisit_abort_enabled", True)
                 and self._revisit >= int(self.cfg.get("escape_revisit_abort", 5))):
+            # ★ 2026-12-19 b41（D006：`escape_revisit_recalib_enabled=False` 回旧 abort）：
+            #   真机 12-18 四连败：标定退化成 `只测到 D ⇒ W=left_of(D)` / `夹角 17°`
+            #   之后角色在同一点连卡 5 次，旧逻辑直接 abort ⇒ 整局 0 收益重买 45000 墨迹。
+            #   这里在放弃前给一次「关图转身 90° + 作废标定 + 重开图重标定」的翻盘机会，
+            #   每节点一次（`begin` 复位），仍卡死才诚实 abort。
+            if (self.cfg.get("escape_revisit_recalib_enabled", True)
+                    and int(getattr(self, "_revisit_recalib_used", 0)) < 1):
+                return self._revisit_recalib(ctx, act, detail)
             self._escape = None
             self._escape_watch = None
             return self.abort(
@@ -1025,7 +1415,7 @@ class EntryNode:
                 % (spot[0], spot[1], self._revisit))
 
         backing = self._revisit >= int(self.cfg.get("escape_revisit_max", 2))
-        # ★ A（2026-10-03，主人拍板方案 C+A）：**贴在开口边缘时先朝开口中心拉**。
+        # ★ A（2026-10-03，用户拍板方案 C+A）：**贴在开口边缘时先朝开口中心拉**。
         #   真因（`tools/diag_entry_stuck.py` 直量）：角色贴在内墙开口上沿的墙角，
         #   旧候选 [原方向, 侧切, 反侧切] 全都贴着墙蹭 —— 每个都"动了几 px"、
         #   却一步都没离开墙角。正解是先退到开口轴线（y≈508）再穿。
@@ -1036,7 +1426,11 @@ class EntryNode:
         if self.cfg.get("escape_pull_enabled", True):
             pull_y = float(self.cfg.get("escape_pull_y", 508.5))
             off_y = abs(spot[1] - pull_y)
-            if off_y > float(self.cfg.get("escape_pull_min_px", 25.0)):
+            # ★ b45：只在**内墙开口那一条**（`escape_pull_zone_x`）拉向开口中心；
+            #   树区在 x>1085，再按 y≈508 拉就是**把角色往圣诞树里拽**（15:56:20 实测）。
+            if (off_y > float(self.cfg.get("escape_pull_min_px", 25.0))
+                    and self._zone_ok(spot[0], "escape_pull_zone_enabled",
+                                      "escape_pull_zone_x")):
                 pull = (0.0, 1.0 if spot[1] < pull_y else -1.0)
                 if self.log:
                     self.log("[首入节点] 贴开口边缘（base y=%.0f，偏离中心 %.0fpx）"
@@ -1044,11 +1438,11 @@ class EntryNode:
                              % (spot[1], off_y, pull_y))
         cands = escape_candidates(self.walker.vec_w, self.walker.vec_d,
                                   keys0, toward, backing=backing, pull=pull)
-        # 「后退」那一拍要**退得比普通试探远**（主人：「后退**多一点**」）
+        # 「后退」那一拍要**退得比普通试探远**（用户：「后退**多一点**」）
         step = float(self.cfg.get("escape_back_step_sec", 1.2)) if backing \
             else float(self.cfg.get("escape_step_sec", 0.6))
         self._escape = dict(cands=cands, index=0, tried=0, step=step,
-                            backing=backing,
+                            backing=backing, pull=pull,
                             max_try=int(self.cfg.get("escape_max_try", 6)))
         self._escape_watch = None            # 下一拍要复查的"试前位置"
         self.phase = "escape"
@@ -1082,7 +1476,7 @@ class EntryNode:
         player = _readable_player(data)
         if player is None:
             return self.abort(ctx, act, "绕障时读不到玩家标记")
-        landmark = self.landmarks.read(frame, data, pin=self._pin)
+        landmark = self._read_offset(frame, data)
         if not landmark.get("found"):
             return self.abort(ctx, act, "绕障时同帧定位失败：" +
                               str(landmark.get("reason", "")))
@@ -1091,15 +1485,31 @@ class EntryNode:
         cx, cy = (float(v) for v in player["center"])
         dx, dy = landmark["offset"]
         position = (cx - dx, cy - dy)
+        # ★ b42：绕障每拍都在真的挪位置 ⇒ 记成下次开图的基准。
+        self._rel_commit(position)
 
         # ① 先复查**上一拍试探**有没有真的挪动
         watch = self._escape_watch
         if watch is not None:
             moved = math.hypot(position[0] - watch[0], position[1] - watch[1])
-            if moved >= float(self.cfg.get("escape_moved_px", 8.0)):
+            # ★ 2026-12-20（b43；D006：`escape_pull_progress_enabled=False` ⇒ 逐字节旧行为）：
+            #   贴开口边缘时，"奏效"必须是**朝开口中心推进**，不是"随便动了 8px"。
+            #   真机 12-20（app-20261220）：候选沿墙滑动 20~40px 每次都判奏效 → 回到走位
+            #   又撞同一处 → 同点连卡 5 次才 abort。改成按拉向量的投影量判定。
+            ok = moved >= float(self.cfg.get("escape_moved_px", 8.0))
+            prog, need = None, 0.0
+            pull = state.get("pull")
+            if pull is not None and bool(self.cfg.get("escape_pull_progress_enabled", False)):
+                need = float(self.cfg.get("escape_pull_progress_px", 15.0) or 15.0)
+                prog = ((position[0] - watch[0]) * float(pull[0])
+                        + (position[1] - watch[1]) * float(pull[1]))
+                ok = prog >= need
+            if ok:
                 if self.log:
-                    self.log("[首入节点] 绕障奏效：%s 移动 %.0fpx → 回到走位"
-                             % ("+".join(watch[2]), moved))
+                    self.log("[首入节点] 绕障奏效：%s %s → 回到走位"
+                             % ("+".join(watch[2]),
+                                ("朝开口中心推进 %.0fpx" % prog) if prog is not None
+                                else ("移动 %.0fpx" % moved)))
                 self._escape = None
                 self._escape_watch = None
                 self._moved = False          # 走位相位重新建立基线
@@ -1109,8 +1519,10 @@ class EntryNode:
                 return self._publish(ctx, "running", "绕障成功，回到走位")
             state["index"] = int(state.get("index", 0)) + 1
             if self.log:
-                self.log("[首入节点] 绕障候选 %s 未奏效（移动 %.0fpx）→ 换下一个"
-                         % ("+".join(watch[2]), moved))
+                self.log("[首入节点] 绕障候选 %s 未奏效（移动 %.0fpx%s）→ 换下一个"
+                         % ("+".join(watch[2]), moved,
+                            ("，朝开口中心只推进 %.0fpx < %.0fpx" % (prog, need))
+                            if prog is not None else ""))
 
         if int(state.get("tried", 0)) >= int(state.get("max_try", 6)):
             self._escape = None
@@ -1121,7 +1533,7 @@ class EntryNode:
         keys = cands[int(state.get("index", 0)) % len(cands)]
         state["tried"] = int(state.get("tried", 0)) + 1
         # 试步时长：默认 `escape_step_sec`；「后退」那一轮用更长的 `step`
-        #   （主人：「后退**多一点**」）—— 由 `_enter_escape` 存进 state。
+        #   （用户：「后退**多一点**」）—— 由 `_enter_escape` 存进 state。
         seconds = float(state.get("step") or self.cfg.get("escape_step_sec", 0.6))
         if not self.walker.pulse(ctx, act, keys, seconds, stop_check=self.stop_check):
             return self.abort(ctx, act, "绕障移动被权限或停止条件拦下")
@@ -1507,12 +1919,17 @@ class EntryNode:
 
         def resolve(frame, map_read):
             """base→屏坐标：`walk_to` 用 player（屏坐标）与 target 直接相减。"""
-            lm = self.landmarks.read(frame, map_read, pin=self._pin)
+            lm = self._read_offset(frame, map_read)
             if not lm.get("found"):
                 return None
             if not lm.get("pinned") and not lm.get("solo"):
                 self._pin = tuple(lm["offset"])
             dx, dy = lm["offset"]
+            _pl = _readable_player(map_read)
+            if _pl is not None:
+                # ★ b42：小步每拍都在挪位置 ⇒ 记成下次开图的基准。
+                self._rel_commit((float(_pl["center"][0]) - float(dx),
+                                  float(_pl["center"][1]) - float(dy)))
             return (target_base[0] + dx, target_base[1] + dy)
 
         walker = self.walker
@@ -1534,6 +1951,8 @@ class EntryNode:
         #   `self._close()` ⇒ 本次开图期间的 `_pin` 必须在这里立即作废，否则会带着
         #   旧视窗平移量进入下一次开图（"跨开图沿用平移量 = 猜目标"）。
         self._pin = None
+        # ★ b42：相对定位的本次开图平移量同理作废（下次开图按 `_rel_base` 重定标）。
+        self._rel_offset = None
         if self.log:
             self.log("[首入节点] 门口视觉小步 %d 结果：ok=%s steps=%s 走到 %s ｜ %s"
                      % (self._gate_visual_tries, res.get("ok"), res.get("steps"),
@@ -1580,7 +1999,7 @@ class EntryNode:
         step = float(self.cfg.get("door_approach_px", 16.0))
         # 目标 = 门外点再往**东**（+x）推一步：门在东侧墙上
         #   （依据 `measure_wall_door.py`：右墙 x=1427~1443，门在西侧墙上开门）
-        # ★★ 2026-10-02（主人真机观察"贴到门又后退前进反复"）：**目标单调向东**。
+        # ★★ 2026-10-02（用户真机观察"贴到门又后退前进反复"）：**目标单调向东**。
         #   旧行为 target = base + step×tries，而玩家上一轮可能**已走到更东**：
         #     例：round1 走到 base+24（过冲，arrive_px=4 兜不住 0.5s×~39px 的脉冲），
         #         round2 target=base+32 看似没回头，但 round1 的 **最后一步** 常常已
@@ -1594,16 +2013,21 @@ class EntryNode:
         def resolve(frame, map_read):
             """★ 必须把 **base 坐标**转成**屏坐标**：`walk_to` 拿 `player`（屏坐标）
             与 `target` 直接相减，量纲不一致就会走飞（视窗平移 ~103px 量级）。"""
-            lm = self.landmarks.read(frame, map_read, pin=self._pin)
+            lm = self._read_offset(frame, map_read)
             if not lm.get("found"):
                 return None
             if not lm.get("pinned") and not lm.get("solo"):
                 self._pin = tuple(lm["offset"])
             dx, dy = lm["offset"]
+            _pl = _readable_player(map_read)
+            if _pl is not None:
+                # ★ b42：逼近每拍都在挪位置 ⇒ 记成下次开图的基准。
+                self._rel_commit((float(_pl["center"][0]) - float(dx),
+                                  float(_pl["center"][1]) - float(dy)))
             return (base_target[0] + dx, base_target[1] + dy)
 
         walker = self.walker
-        # ★★ 2026-10-02（主人第二反馈"还在进退反复"）：**逼近段禁用后退**。
+        # ★★ 2026-10-02（用户第二反馈"还在进退反复"）：**逼近段禁用后退**。
         #   上一刀的"目标单调向东"没拦住，因为振荡不是目标回头，而是
         #   **门附近读图 y 抖动（±10px）× dead_px=9 太小** ⇒ plan 在 w/s 间横跳。
         #   逼近的语义就是"往东够到门"，**倒退没有任何意义**（退只会远离门）；
@@ -1630,7 +2054,12 @@ class EntryNode:
         #   ⇒ 本次开图期间的 `_pin` 必须立即作废，防旧平移量泄漏进下一次开图。
         #   ⚠️ 下面的"最东到达位"估计还要用这个值（先存局部再清，两者都要）。
         _pin_hist = self._pin
+        if _pin_hist is None:
+            # ★ b42：相对模式不写 `_pin`，但"本轮实际最东到达位"仍要靠**本次开图**的
+            #   平移量换算 ⇒ 用 `_rel_offset` 顶上（关图后同样必须作废）。
+            _pin_hist = getattr(self, "_rel_offset", None)
         self._pin = None
+        self._rel_offset = None
         if self.log:
             self.log("[首入节点] 逼近 %d 结果：ok=%s steps=%s 走到 %s ｜ %s"
                      % (self._approach_tries, res.get("ok"), res.get("steps"),

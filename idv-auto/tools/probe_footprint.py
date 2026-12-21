@@ -22,16 +22,16 @@
 1. **它是冗余信号。** 撤离导航已有两个可用信号，都带方位/位置：
      - `core/hud.py::RadarArrowReader`  —— 常驻 UI 箭头链（4/4 检出，带 bearing）
      - `core/hud.py::EyeMarkerReader`   —— 撤离点眼睛光标（2/2 检出，带屏幕坐标）
-2. **它本来就是坏信号。** 主人已确认：脚印**必须低头**才看得见，低头会丢前方视野。
+2. **它本来就是坏信号。** 用户已确认：脚印**必须低头**才看得见，低头会丢前方视野。
    把主信号押在一个要求"盲开"的东西上，是设计错误。
 3. **强行凑一个会害人。** 低阈值下每帧几十个误检，会污染状态机 → 比没有更糟。
 4. **样本条件不够。** 没有"确认无脚印"的负样本 ground truth（p01/p05/p08 只是
-   "主人没提到脚印"，不能证明没有）。在不可靠的负样本上抠阈值 = 白费功夫
+   "用户没提到脚印"，不能证明没有）。在不可靠的负样本上抠阈值 = 白费功夫
    （这正是 L2 卡掉一整轮的根因，见 DECISIONS D010）。
 
 ⚠️ 唯一可能让它复活的情形：**雷达箭头在超出范围时会消失**（evac1 的 s08~s11 即如此，
 证据还不够）。若确认"存在某段路既无箭头又看不到终点"，才值得回头考虑——
-那时**先找主人确认**，不要凭样本猜。
+那时**先找用户确认**，不要凭样本猜。
 
 用法（仅供复盘/量化）：
     PY="C:/Users/user/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
@@ -48,7 +48,7 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "logs", "footprobe")
 
-# 正样本：主人明确指认过有脚印的撤离帧。负样本：探索场景（**非**可靠 ground truth）。
+# 正样本：用户明确指认过有脚印的撤离帧。负样本：探索场景（**非**可靠 ground truth）。
 SAMPLES = [
     ("evac2/s05", "pngshots/evac2/s05_013043.png", True),
     ("evac2/s02", "pngshots/evac2/s02_012933.png", True),

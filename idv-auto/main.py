@@ -159,7 +159,7 @@ def cmd_run(args):
     不中止，好让一局能完整跑下去。
     """
     os.makedirs(config.LOG_DIR, exist_ok=True)
-    # ★ 嗅盒总闸的**命令行开关**（主人 2026-09-29：「把加入嗅盒功能做成**可打开关闭的开关**」）。
+    # ★ 嗅盒总闸的**命令行开关**（用户 2026-09-29：「把加入嗅盒功能做成**可打开关闭的开关**」）。
     #   `config.SNIFF["enabled"]` 默认 False（先跑"无嗅盒的稳定路线"）；
     #   想临时开一局试试：`--sniff on`。**不改代码**（也就不怕忘记改回来）。
     if getattr(args, "sniff", None) is not None:
@@ -177,7 +177,7 @@ def cmd_run(args):
     #   `--calib off` → `plan` 回退 `keys_for`，与该特性引入前**逐字节相同**（D006）。
     if getattr(args, "calib", None) is not None:
         config.ENTRY_NODE["calib_enabled"] = (args.calib == "on")
-    # ★ 开局补道具的**命令行开关**（主人 2026-09-30）：
+    # ★ 开局补道具的**命令行开关**（用户 2026-09-30）：
     #   「你测室外的话就别买道具了，要不然每次到时间都损失六个道具」
     #   ⇒ 室外段（准备房间→室外→门外）用不到任何道具，而**输一局道具全掉**，
     #     每局买六件就是**纯亏**。等测室内/产出段再开回来。
@@ -240,7 +240,7 @@ def _run_connected(args, cap, inp, sniff_on, resources):
         ctx.gate_pending = True
         ctx.log("[启动] --from EnterGate：补 gate_pending 凭据，先出准备房间")
     ctx.entry_start_waypoint = getattr(args, "entry_waypoint", 0)
-    # ★ 2026-10-03（主人："角色在室外晃悠好几圈"）：真机**允许中途接管补进楼请求**。
+    # ★ 2026-10-03（用户："角色在室外晃悠好几圈"）：真机**允许中途接管补进楼请求**。
     #   `Explore` 只在本标志为真时才补（默认不补，免得既有测试桩被抢占）——
     #   真因见 `tasks.states.request_entry_if_needed`：`entry_node_requested` 只在
     #   `LobbyWait._release()`（门开放行）置位，**中途接管的局不经过它** ⇒ 永不进楼
@@ -331,7 +331,7 @@ def _run_connected(args, cap, inp, sniff_on, resources):
     try:
         while True:
             ctx.grab()
-            # ★ 2026-11-28（主人要求）：正常模式的主循环守护前台；失焦时暂停并
+            # ★ 2026-11-28（用户要求）：正常模式的主循环守护前台；失焦时暂停并
             #   定点切回 IDV（不改进程/窗口样式）。后台通道的 ensure_foreground
             #   是 no-op，不会抢前台。
             fg_guard = getattr(inp, "ensure_foreground", None)
@@ -495,7 +495,7 @@ def main():
     p.add_argument("--sniff", choices=["on", "off"], default=None,
                    help="嗅盒（提神嗅盒）总闸：on=负重时自动开，off=完全不用。"
                         "不传 = 用 config.SNIFF['enabled']（**默认 off**）。"
-                        "★ 主人 2026-09-29：先测「无嗅盒」的稳定路线。")
+                        "★ 用户 2026-09-29：先测「无嗅盒」的稳定路线。")
     p.add_argument("--entry-node", choices=["on", "off"], default=None,
                    help="首入楼节点（地图走位→门外→门交互→独立进楼确认）总闸。"
                         "不传 = 用 config.ENTRY_NODE['enabled']。"
@@ -508,7 +508,7 @@ def main():
                         "只想退掉这一段、保留节点时用它（off = 回退固定映射）。")
     p.add_argument("--loadout", choices=["on", "off"], default=None,
                    help="开局**补道具**（买六件套）总闸。不传 = 用 config.LOADOUT['enabled']。"
-                        "★ 主人 2026-09-30：「测室外就别买道具了，每局输掉损失六个」；"
+                        "★ 用户 2026-09-30：「测室外就别买道具了，每局输掉损失六个」；"
                         "室外段用不到道具 ⇒ `--loadout off`（省墨迹，不影响切武器）。")
     p.add_argument("--global-route", choices=["on", "off"], default=None,
                    help="P4 全局路线（A* → 开图 WASD → 关图 Q 扫描 → A*撤离）。"

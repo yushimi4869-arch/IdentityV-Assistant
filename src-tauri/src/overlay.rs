@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Mutex,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use serde_json::Value;
@@ -28,7 +28,6 @@ const CORNER_BOTTOM_INSET: i32 = 244; // 232 px tall + 12 px bottom gap
 const CORNER_WIDTH: u32 = 520;
 const CORNER_HEIGHT: u32 = 232;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
-pub(crate) const DEFAULT_REASSERT_SEC: f64 = 1.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OverlayMode {
@@ -55,52 +54,6 @@ impl OverlayMode {
             Self::Corner => "corner",
         }
     }
-}
-
-/// Shell-only overlay behaviour persisted under `overlay`. The engine ignores
-/// these keys; `always_on_top` is independent from `game_window.always_on_top`
-/// (that one peers the *game* window, this one only the log overlay).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct OverlayOptions {
-    pub always_on_top: bool,
-    pub reassert_sec: f64,
-    pub interactive: bool,
-}
-
-impl Default for OverlayOptions {
-    fn default() -> Self {
-        Self {
-            always_on_top: true,
-            reassert_sec: DEFAULT_REASSERT_SEC,
-            interactive: false,
-        }
-    }
-}
-
-pub(crate) fn overlay_options(settings: &Value) -> OverlayOptions {
-    let overlay = &settings["overlay"];
-    let reassert_sec = overlay["reassert_sec"]
-        .as_f64()
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .unwrap_or(DEFAULT_REASSERT_SEC);
-    OverlayOptions {
-        always_on_top: overlay["always_on_top"].as_bool().unwrap_or(true),
-        reassert_sec,
-        interactive: overlay["interactive"].as_bool().unwrap_or(false),
-    }
-}
-
-/// Whether the topmost assertion must run now. `elapsed` is time since the
-/// previous assertion; `None` means the overlay has not been asserted yet.
-pub(crate) fn should_reassert_topmost(
-    options: OverlayOptions,
-    visible: bool,
-    elapsed: Option<Duration>,
-) -> bool {
-    if !visible || !options.always_on_top || options.reassert_sec <= 0.0 {
-        return false;
-    }
-    elapsed.is_none_or(|elapsed| elapsed.as_secs_f64() >= options.reassert_sec)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,26 +96,19 @@ struct GameWindow {
 pub struct OverlayState {
     started: AtomicBool,
     mode: Mutex<OverlayMode>,
-    options: Mutex<OverlayOptions>,
     task_active: Mutex<bool>,
     manual: Mutex<Option<bool>>,
     shown: Mutex<bool>,
     reported: Mutex<Option<(bool, OverlayReason, OverlayMode)>>,
     game: Mutex<Option<GameWindow>>,
     last_rect: Mutex<Option<Rect>>,
-    applied_mode: Mutex<Option<(OverlayMode, bool)>>,
-    last_reassert: Mutex<Option<Instant>>,
+    applied_mode: Mutex<Option<OverlayMode>>,
     window_lock: Mutex<()>,
 }
 
 pub fn initialize(app: &AppHandle, settings: &Value) -> Result<(), String> {
+    apply(app, settings);
     let state = app.state::<OverlayState>();
-    let mode = settings["overlay"]["mode"]
-        .as_str()
-        .and_then(OverlayMode::parse)
-        .unwrap_or_default();
-    *state.mode.lock().unwrap() = mode;
-    *state.options.lock().unwrap() = overlay_options(settings);
     if state.started.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
@@ -183,44 +129,6 @@ pub fn initialize(app: &AppHandle, settings: &Value) -> Result<(), String> {
     let (visible, reason) = desired_visible(&state);
     report_overlay_state(app, visible && *state.shown.lock().unwrap(), reason);
     Ok(())
-}
-
-/// Re-reads mode and overlay-only shell options after settings are saved.
-pub(crate) fn apply(app: &AppHandle, settings: &Value) {
-    let state = app.state::<OverlayState>();
-    let mode = settings["overlay"]["mode"]
-        .as_str()
-        .and_then(OverlayMode::parse)
-        .unwrap_or_default();
-    let options = overlay_options(settings);
-    let mode_changed = {
-        let mut current = state.mode.lock().unwrap();
-        let changed = *current != mode;
-        *current = mode;
-        changed
-    };
-    let options_changed = {
-        let mut current = state.options.lock().unwrap();
-        let changed = *current != options;
-        *current = options;
-        changed
-    };
-    if mode_changed {
-        *state.manual.lock().unwrap() = None;
-        *state.last_rect.lock().unwrap() = None;
-        *state.applied_mode.lock().unwrap() = None;
-    }
-    if mode_changed || options_changed {
-        *state.last_reassert.lock().unwrap() = None;
-    }
-    if mode == OverlayMode::Off {
-        hide_overlay(app, OverlayReason::ModeOff);
-    } else {
-        if desired_visible(&state).0 {
-            remember_game_window_hint(app, settings);
-        }
-        tick(app);
-    }
 }
 
 fn remember_game_window(state: &OverlayState, payload: &Value) {
@@ -361,11 +269,9 @@ pub fn overlay_set_mode(app: AppHandle, mode: String) -> Result<String, String> 
     *state.manual.lock().unwrap() = None;
     *state.last_rect.lock().unwrap() = None;
     *state.applied_mode.lock().unwrap() = None;
-    *state.last_reassert.lock().unwrap() = None;
     if parsed == OverlayMode::Off {
         hide_overlay(&app, OverlayReason::ModeOff);
     } else {
-        remember_game_window_hint(&app, &settings);
         tick(&app);
     }
     Ok(parsed.as_str().to_string())
@@ -373,88 +279,35 @@ pub fn overlay_set_mode(app: AppHandle, mode: String) -> Result<String, String> 
 
 #[tauri::command]
 pub fn overlay_toggle(app: AppHandle) -> Result<bool, String> {
-    toggle_overlay(&app)
-}
-
-fn toggle_overlay(app: &AppHandle) -> Result<bool, String> {
     let state = app.state::<OverlayState>();
     if *state.mode.lock().unwrap() == OverlayMode::Off {
         return Ok(false);
     }
     let shown = *state.shown.lock().unwrap();
-    let next = state
-        .manual
-        .lock()
-        .unwrap()
-        .map(|manual| !manual)
-        .unwrap_or(!shown);
-    *state.manual.lock().unwrap() = Some(next);
-    *state.last_reassert.lock().unwrap() = None;
-    if !next {
-        hide_overlay(app, OverlayReason::ManualOff);
+    *state.manual.lock().unwrap() = Some(!shown);
+    if shown {
+        hide_overlay(&app, OverlayReason::ManualOff);
     } else {
-        // Manual preview must also work when the engine is stopped and cannot
-        // provide `window_health`; enumerate once at the toggle.
-        if let Ok(settings) = crate::config::load() {
-            remember_game_window_hint(app, &settings);
-        }
-        tick(app);
+        tick(&app);
     }
     let visible = *state.shown.lock().unwrap();
     Ok(visible)
 }
 
-/// Cache a game-window hint without focusing it. Only used when no engine
-/// heartbeat has supplied geometry yet (manual overlay preview).
-fn remember_game_window_hint(app: &AppHandle, settings: &Value) {
-    let state = app.state::<OverlayState>();
-    if state.game.lock().unwrap().is_some() {
-        return;
-    }
-    if let Ok(Some(candidate)) = crate::window_focus::find_game_window(settings) {
-        let mut game = state.game.lock().unwrap();
-        if game.is_none() {
-            *game = Some(GameWindow {
-                hwnd: Some(candidate.hwnd),
-                fallback: None,
-                minimized: false,
-            });
-        }
-    }
-}
-
-/// Global shortcut entry point: same manual hide/show state as the Tasks-page
-/// button, but it also leaves a user-visible info log.
 pub(crate) fn toggle_from_hotkey(app: &AppHandle) -> Result<bool, String> {
-    if *app.state::<OverlayState>().mode.lock().unwrap() == OverlayMode::Off {
-        crate::logs::record(
-            app,
-            "info",
-            "overlay",
-            "閬僵妯″紡涓?off锛屽揩鎹烽敭鍒囨崲宸插拷鐣?/ Overlay mode is off; shortcut toggle ignored",
-            serde_json::json!({"shortcut": true}),
-        );
-        return Ok(false);
-    }
-    let visible = toggle_overlay(app)?;
-    crate::logs::record(
-        app,
-        "info",
-        "overlay",
-        if visible {
-            "閬僵宸叉樉绀猴紙蹇嵎閿級 / Overlay shown (shortcut)"
-        } else {
-            "閬僵宸查殣钘忥紙蹇嵎閿級 / Overlay hidden (shortcut)"
-        },
-        serde_json::json!({"shortcut": true}),
-    );
+    let visible = overlay_toggle(app.clone())?;
+    let message = if visible {
+        "遮罩已显示（快捷键） / Overlay shown (shortcut)"
+    } else {
+        "遮罩已隐藏（快捷键） / Overlay hidden (shortcut)"
+    };
+    crate::logs::record(app, "info", "overlay", message, serde_json::json!({"visible": visible}));
     Ok(visible)
 }
 
 fn tick(app: &AppHandle) {
     let state = app.state::<OverlayState>();
     let mode = *state.mode.lock().unwrap();
-    let options = *state.options.lock().unwrap();
     let (desired, reason) = desired_visible(&state);
     if mode == OverlayMode::Off || !desired {
         hide_overlay(app, reason);
@@ -477,16 +330,16 @@ fn tick(app: &AppHandle) {
         return;
     };
     let target = overlay_rect(game_rect, mode, work_area);
-    let window = match ensure_window(app) {
+    let window = match ensure_window(app, mode) {
         Ok(window) => window,
         Err(error) => {
             eprintln!("Unable to create live log overlay: {error}");
             return;
         }
     };
-    if *state.applied_mode.lock().unwrap() != Some((mode, options.interactive)) {
-        apply_window_style(&window, options.interactive);
-        *state.applied_mode.lock().unwrap() = Some((mode, options.interactive));
+    if *state.applied_mode.lock().unwrap() != Some(mode) {
+        let _ = window.set_ignore_cursor_events(mode == OverlayMode::Corner);
+        *state.applied_mode.lock().unwrap() = Some(mode);
     }
     if *state.last_rect.lock().unwrap() != Some(target) {
         let _ = window.set_position(PhysicalPosition::new(target.left, target.top));
@@ -494,11 +347,10 @@ fn tick(app: &AppHandle) {
         *state.last_rect.lock().unwrap() = Some(target);
     }
     show_no_activate(app, &window);
-    maybe_reassert_topmost(&state, &window, options);
     report_overlay_state(app, true, reason);
 }
 
-fn ensure_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+fn ensure_window(app: &AppHandle, mode: OverlayMode) -> Result<WebviewWindow, String> {
     let state = app.state::<OverlayState>();
     let _create_guard = state.window_lock.lock().unwrap();
     if let Some(window) = app.get_webview_window(LABEL) {
@@ -506,7 +358,7 @@ fn ensure_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     }
     let window =
         WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html?overlay=1".into()))
-            .title("Identity V Assistant 路 Live log")
+            .title("Identity V Assistant · Live log")
             .inner_size(SIDEBAR_WIDTH as f64, 720.0)
             .transparent(true)
             .decorations(false)
@@ -518,10 +370,9 @@ fn ensure_window(app: &AppHandle) -> Result<WebviewWindow, String> {
             .visible(false)
             .build()
             .map_err(|error| error.to_string())?;
-    let interactive = state.options.lock().unwrap().interactive;
-    apply_window_style(&window, interactive);
+    apply_no_activate(&window);
+    let _ = window.set_ignore_cursor_events(mode == OverlayMode::Corner);
     *state.last_rect.lock().unwrap() = None;
-    *state.last_reassert.lock().unwrap() = None;
     Ok(window)
 }
 
@@ -533,10 +384,58 @@ fn hide_overlay(app: &AppHandle, reason: OverlayReason) {
     report_overlay_state(app, false, reason);
 }
 
+pub(crate) fn apply(app: &AppHandle, settings: &Value) {
+    let state = app.state::<OverlayState>();
+    let mode = settings["overlay"]["mode"]
+        .as_str()
+        .and_then(OverlayMode::parse)
+        .unwrap_or_default();
+    let prev = *state.mode.lock().unwrap();
+    if prev != mode {
+        *state.mode.lock().unwrap() = mode;
+        *state.last_rect.lock().unwrap() = None;
+        *state.applied_mode.lock().unwrap() = None;
+    }
+    if mode == OverlayMode::Off {
+        hide_overlay(app, OverlayReason::ModeOff);
+    } else if *state.shown.lock().unwrap() {
+        reassert_topmost(app, settings);
+    }
+}
+
+pub(crate) fn reassert_topmost(app: &AppHandle, settings: &Value) {
+    let always_on_top = settings["overlay"]["always_on_top"].as_bool().unwrap_or(true);
+    let state = app.state::<OverlayState>();
+    if !*state.shown.lock().unwrap() {
+        return;
+    }
+    let Some(window) = app.get_webview_window(LABEL) else {
+        return;
+    };
+    let _ = window.set_always_on_top(always_on_top);
+    #[cfg(windows)]
+    if always_on_top {
+        if let Ok(raw) = window.hwnd() {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            };
+            let hwnd = windows::Win32::Foundation::HWND(raw.0 as _);
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+}
+
 fn show_no_activate(app: &AppHandle, window: &WebviewWindow) {
-    // `WS_EX_NOACTIVATE` (applied at creation) keeps this from taking the
-    // foreground; the explicit SW_SHOWNOACTIVATE below is the Windows
-    // belt-and-braces path used by the b12a overlay.
     let _ = window.show();
     #[cfg(windows)]
     if let Ok(raw) = window.hwnd() {
@@ -549,91 +448,20 @@ fn show_no_activate(app: &AppHandle, window: &WebviewWindow) {
     *app.state::<OverlayState>().shown.lock().unwrap() = true;
 }
 
-/// Default overlay windows are click-through and never activate. The explicit
-/// `overlay.interactive` switch removes `WS_EX_TRANSPARENT` so the log can be
-/// scrolled, while `WS_EX_NOACTIVATE` stays in place either way.
-fn apply_window_style(window: &WebviewWindow, interactive: bool) {
-    let _ = window.set_ignore_cursor_events(!interactive);
+fn apply_no_activate(window: &WebviewWindow) {
     #[cfg(windows)]
     if let Ok(raw) = window.hwnd() {
         use windows::Win32::UI::WindowsAndMessaging::{
             GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_EX_TRANSPARENT,
         };
         let hwnd = windows::Win32::Foundation::HWND(raw.0 as _);
         unsafe {
             let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let pinned = (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) as isize;
-            let transparent = WS_EX_TRANSPARENT.0 as isize;
-            let style = if interactive {
-                (style & !transparent) | pinned
-            } else {
-                style | pinned | transparent
-            };
-            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style);
+            let extra = (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) as isize;
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | extra);
         }
     }
 }
-
-fn maybe_reassert_topmost(
-    state: &OverlayState,
-    window: &WebviewWindow,
-    options: OverlayOptions,
-) {
-    let now = Instant::now();
-    let elapsed = state
-        .last_reassert
-        .lock()
-        .unwrap()
-        .map(|last| now.duration_since(last));
-    if !should_reassert_topmost(options, true, elapsed) {
-        return;
-    }
-    assert_topmost(window);
-    *state.last_reassert.lock().unwrap() = Some(now);
-}
-
-/// Assert `HWND_TOPMOST` without activating the overlay. Called by the geometry
-/// tick and again immediately after the refocus watchdog pulls the game back.
-pub(crate) fn reassert_topmost(app: &AppHandle) {
-    let state = app.state::<OverlayState>();
-    let options = *state.options.lock().unwrap();
-    if !options.always_on_top || !*state.shown.lock().unwrap() {
-        return;
-    }
-    let Some(window) = app.get_webview_window(LABEL) else {
-        return;
-    };
-    assert_topmost(&window);
-    *state.last_reassert.lock().unwrap() = Some(Instant::now());
-}
-
-#[cfg(windows)]
-fn assert_topmost(window: &WebviewWindow) {
-    if let Ok(raw) = window.hwnd() {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-            SWP_NOSIZE,
-        };
-        let hwnd = windows::Win32::Foundation::HWND(raw.0 as _);
-        unsafe {
-            // Only the overlay's own z-order changes; the game window is never
-            // passed to SetWindowPos.
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            );
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn assert_topmost(_window: &WebviewWindow) {}
 
 fn game_client_rect(game: &GameWindow) -> Option<Rect> {
     #[cfg(windows)]
@@ -939,64 +767,5 @@ mod tests {
         assert_eq!(OverlayMode::parse("off"), Some(OverlayMode::Off));
         assert_eq!(OverlayMode::parse("overlay"), None);
         assert_eq!(OverlayMode::default(), OverlayMode::Sidebar);
-    }
-
-    #[test]
-    fn overlay_options_default_to_topmost_with_a_one_second_reassert() {
-        assert_eq!(
-            overlay_options(&serde_json::json!({})),
-            OverlayOptions {
-                always_on_top: true,
-                reassert_sec: 1.0,
-                interactive: false,
-            }
-        );
-        let custom = overlay_options(&serde_json::json!({"overlay": {
-            "always_on_top": false,
-            "reassert_sec": 0.0,
-            "interactive": true,
-        }}));
-        assert!(!custom.always_on_top);
-        assert_eq!(custom.reassert_sec, 0.0);
-        assert!(custom.interactive);
-        let malformed = overlay_options(&serde_json::json!({"overlay": {
-            "always_on_top": "yes",
-            "reassert_sec": -3.0,
-            "interactive": 1,
-        }}));
-        assert_eq!(malformed, OverlayOptions::default());
-    }
-
-    #[test]
-    fn topmost_reassert_decision_honours_visibility_interval_and_the_disable_switch() {
-        let options = OverlayOptions::default();
-        assert!(should_reassert_topmost(options, true, None));
-        assert!(!should_reassert_topmost(options, false, None));
-        assert!(!should_reassert_topmost(
-            options,
-            true,
-            Some(Duration::from_millis(600))
-        ));
-        assert!(should_reassert_topmost(
-            options,
-            true,
-            Some(Duration::from_millis(1000))
-        ));
-        assert!(!should_reassert_topmost(
-            OverlayOptions {
-                always_on_top: false,
-                ..options
-            },
-            true,
-            Some(Duration::from_secs(5))
-        ));
-        assert!(!should_reassert_topmost(
-            OverlayOptions {
-                reassert_sec: 0.0,
-                ..options
-            },
-            true,
-            None
-        ));
     }
 }

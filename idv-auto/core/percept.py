@@ -258,7 +258,7 @@ class Perception:
     def ui_mode(self):
         """界面模式：`lobby` / `prepare` / `in_raid` / `unknown`（见 hud.UiModeReader）。
 
-        这是状态机"我在哪"的**真判据**（基于主人给的三张实拍截图），
+        这是状态机"我在哪"的**真判据**（基于用户给的三张实拍截图），
         比 `in_match()` 那种"有没有局内特征"的投票硬得多。
 
         ⚠️ **贵**：全屏 OCR（约 1.7s）→ 调用方必须节流。
@@ -281,7 +281,7 @@ class Perception:
           · `prep=True`  → 顶部读到「准备」= 还在整备房间、门关着 → **不许走**；
           · `raid=True`  → 顶部读到「探索目标」= 已经是局内 HUD（正面锚）。
 
-        ★ 主人 ground truth（2026-09-29）：「在整备房间里得等倒计时结束再穿门」。
+        ★ 用户 ground truth（2026-09-29）：「在整备房间里得等倒计时结束再穿门」。
         ⚠️ 便宜（≈30ms，窄带 OCR_PANEL）但仍应节流 ≥0.5s。
         """
         return hud.PrepCountdownReader().read(self.frame)

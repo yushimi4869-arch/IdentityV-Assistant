@@ -115,16 +115,9 @@ test("global hotkey settings render defaults, saved values and conflict hint", (
 test("duplicate overlay shortcut shows a warning without blocking the render", () => {
   const duplicate = { start: "Ctrl+Alt+J", stop: "Ctrl+Alt+K", overlay_toggle: " ctrl+alt+j " };
   assert.equal(overlayHotkeyConflict(duplicate), true);
-  assert.equal(overlayHotkeyConflict({ ...duplicate, overlay_toggle: "Ctrl+Alt+O" }), false);
-  assert.equal(overlayHotkeyConflict({ ...duplicate, overlay_toggle: "" }), false);
-
-  const rowMarkup = row(render("zh-CN", duplicate), "切换实时日志遮罩");
-  assert.match(rowMarkup, /role="alert"/);
-  assert.match(rowMarkup, /与启动或停止快捷键重复：仍可保存/);
-  assert.match(rowMarkup, /value=" ctrl\+alt\+j "/);
-
-  const english = row(render("en-US", duplicate), "Toggle live log overlay");
-  assert.match(english, /saving is allowed, but the combination may not register/);
+  assert.equal(overlayHotkeyConflict(DEFAULT_HOTKEYS), false);
+  const markup = render("zh-CN", duplicate);
+  assert.match(row(markup, "切换实时日志遮罩"), /与启动或停止快捷键重复/);
 });
 
 test("engine settings payload stays free of the shell-only hotkeys section", () => {

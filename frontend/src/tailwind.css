@@ -1,0 +1,4 @@
+/* Tailwind 只输出组件层与原子类；base/preflight 已在 tailwind.config.js 关闭，
+   避免冲掉 src/styles.css 里 124KB 的手写样式。本文件必须在 styles.css 之后引入。 */
+@tailwind components;
+@tailwind utilities;

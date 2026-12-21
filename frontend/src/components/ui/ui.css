@@ -1,0 +1,78 @@
+/* ==========================================================================
+ * L1 组件层（src/components/ui/*）
+ * 规则：
+ *   1. 只消费 L0 令牌（--surface / --border / --accent / --r-* / --s-* / --motion-*），
+ *      不出现裸十六进制色值；深浅色由 :root / :root[data-theme=light] 自动切换。
+ *   2. 控件状态一律用 data-* 属性驱动（Radix 约定：data-state / data-highlighted）。
+ *   3. 本文件在 styles.css 之后引入，用于覆盖历史元素选择器（button / input / select）；
+ *      设置页上下文的尺寸覆盖集中在文件末尾，避免与 .setting-control 的旧规则打架。
+ * 视觉语言沿用现有「印刷纸面」风格：方角（--r-* 现为 0px）、无阴影、1px 描边。
+ * ========================================================================== */
+
+/* ---------- Button ----------
+ * 基线与 styles.css 里现有 button 保持一致（surface 底 / hover 提亮 / 禁用走 muted），
+ * 只额外提供 variant / size，避免新组件在视觉上与旧按钮脱节。 */
+.ui-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;gap:var(--s-2);min-height:34px;padding:8px var(--s-4);color:var(--text);background:var(--surface);border:1px solid var(--border-strong);border-radius:var(--r-button);font-size:var(--fs-body,13px);font-weight:500;line-height:1.5;white-space:nowrap;cursor:pointer;isolation:isolate;box-shadow:none;transition:background var(--motion-fast),border-color var(--motion-fast),color var(--motion-fast)}
+.ui-btn:hover:not(:disabled){background:var(--surface-raised);border-color:var(--muted)}
+.ui-btn:active:not(:disabled){transform:none}
+.ui-btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.ui-btn:disabled{opacity:1;color:var(--muted);background:var(--surface-raised);border-color:var(--border);cursor:not-allowed}
+.ui-btn--primary{padding:9px var(--s-5);color:var(--accent-ink);background:var(--accent);border-color:var(--accent);font-weight:700;letter-spacing:.01em}
+.ui-btn--primary:hover:not(:disabled){background:var(--accent-hover);border-color:var(--accent-hover)}
+.ui-btn--primary:disabled{color:var(--muted);background:var(--surface-raised);border-color:var(--border)}
+.ui-btn--ghost{color:var(--muted-strong);background:transparent;border-color:transparent}
+.ui-btn--ghost:hover:not(:disabled){color:var(--title);background:var(--surface-raised);border-color:transparent}
+.ui-btn--danger{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 45%,var(--border))}
+.ui-btn--danger:hover:not(:disabled){background:color-mix(in srgb,var(--danger) 12%,transparent);border-color:var(--danger)}
+.ui-btn--sm{min-height:32px;padding:6px 14px;font-size:var(--fs-caption,12px)}
+.ui-btn--lg{min-height:38px;padding:9px 20px;font-size:var(--fs-subtitle,14px)}
+
+/* ---------- Input ---------- */
+.ui-input{display:block;width:100%;min-width:0;padding:9px 10px;color:var(--text);background:var(--input);border:1px solid var(--border-strong);border-radius:var(--r-control);font-size:13px;line-height:1.5;outline:none;transition:border-color .18s,box-shadow .18s}
+.ui-input::placeholder{color:var(--muted)}
+.ui-input:focus{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 12%,transparent)}
+.ui-input[aria-invalid=true]{border-color:var(--danger)}
+.ui-input:disabled{opacity:.55;cursor:not-allowed}
+
+/* ---------- Switch（Radix） ---------- */
+.ui-switch{position:relative;display:inline-flex;flex:0 0 auto;align-items:center;width:32px;height:18px;padding:0;background:transparent;border:1px solid var(--muted);border-radius:var(--r-tag);cursor:pointer;outline:none;box-shadow:none;transition:background var(--motion-fast),border-color var(--motion-fast)}
+.ui-switch[data-state=checked]{background:var(--accent);border-color:var(--accent)}
+.ui-switch:hover:not(:disabled){background:transparent;border-color:var(--muted-strong)}
+.ui-switch[data-state=checked]:hover:not(:disabled){background:var(--accent);border-color:var(--accent)}
+.ui-switch:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.ui-switch:disabled{opacity:.5;cursor:not-allowed}
+.ui-switch-thumb{display:block;width:10px;height:10px;margin-left:3px;background:var(--muted-strong);border-radius:var(--r-tag);pointer-events:none;transition:transform var(--motion-base) var(--ease-spring),background var(--motion-fast)}
+.ui-switch[data-state=checked] .ui-switch-thumb{background:var(--accent-ink);transform:translateX(14px)}
+
+/* ---------- Select（Radix） ---------- */
+.ui-select-trigger{display:inline-flex;align-items:center;justify-content:space-between;gap:var(--s-2);width:100%;min-width:0;min-height:32px;padding:6px 10px;color:var(--text);background:var(--input);border:1px solid var(--border-strong);border-radius:var(--r-control);font-size:12px;line-height:1.5;text-align:left;cursor:pointer;outline:none;box-shadow:none;transition:border-color .18s,box-shadow .18s}
+.ui-select-trigger:hover:not(:disabled){background:var(--input);border-color:var(--muted)}
+.ui-select-trigger:focus-visible,.ui-select-trigger[data-state=open]{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 12%,transparent)}
+.ui-select-trigger:disabled{opacity:.45;cursor:not-allowed}
+.ui-select-trigger>span:first-child{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ui-select-icon{flex:0 0 auto;width:14px;height:14px;color:var(--muted);transition:transform var(--motion-fast) var(--ease-out),color var(--motion-fast)}
+.ui-select-trigger[data-state=open] .ui-select-icon{color:var(--accent);transform:rotate(180deg)}
+
+.ui-select-content{z-index:1200;min-width:var(--radix-select-trigger-width);max-height:min(320px,var(--radix-select-content-available-height));overflow:hidden;background:var(--surface);border:1px solid var(--border-strong);border-radius:var(--r-card);box-shadow:none;animation:ui-select-in var(--motion-fast) var(--ease-out)}
+.ui-select-viewport{max-height:min(320px,var(--radix-select-content-available-height));padding:4px;overflow-y:auto}
+.ui-select-item{position:relative;display:flex;align-items:center;padding:6px 8px 6px 26px;color:var(--text);border-radius:var(--r-tag);font-size:12px;line-height:1.5;cursor:pointer;outline:none;user-select:none}
+.ui-select-item[data-highlighted]{background:var(--accent-soft);color:var(--title)}
+.ui-select-item[data-state=checked]{color:var(--accent);font-weight:600}
+.ui-select-item[data-disabled]{opacity:.45;cursor:not-allowed}
+.ui-select-item-indicator{position:absolute;left:8px;top:50%;display:inline-flex;align-items:center;justify-content:center;width:12px;height:12px;margin-top:-6px;color:var(--accent)}
+.ui-select-item-indicator svg{width:12px;height:12px}
+@keyframes ui-select-in{from{opacity:0;transform:translateY(-4px)}
+to{opacity:1;transform:none}
+}
+@media (prefers-reduced-motion: reduce){.ui-select-content{animation:none}
+.ui-switch-thumb{transition:none}
+}
+
+@supports (corner-shape: squircle){.ui-btn,.ui-input,.ui-switch,.ui-select-trigger,.ui-select-content,.ui-select-item{corner-shape:squircle}
+}
+
+/* ---------- 设置页上下文：覆盖 .setting-control 的历史控件尺寸 ---------- */
+.setting-control .ui-switch{min-height:18px;height:18px;padding:0;border-radius:var(--r-tag)}
+.setting-control .ui-select-trigger{width:220px;max-width:100%;min-height:32px;margin:0;padding:6px 10px;font-size:var(--fs-body,13px);line-height:1.5;border-radius:var(--r-control)}
+@media (max-width: 740px){.setting-control .ui-select-trigger{width:140px}
+}

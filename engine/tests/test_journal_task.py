@@ -112,8 +112,18 @@ class FakeRuntime:
         print(message)
 
 
+class _NoopDailyRunner:
+    """journal_checkin 默认开启后，与日常签到无关的用例用空跑桩避免真起 OCR。"""
+
+    async def run(self):
+        return []
+
+
 def make_task(runtime: FakeRuntime) -> JournalTask:
-    return JournalTask(runtime_factory=lambda ctx, settings: runtime)
+    return JournalTask(
+        runtime_factory=lambda ctx, settings: runtime,
+        daily_runner_factory=lambda _c, _ctrl, _dl: _NoopDailyRunner(),
+    )
 
 
 async def _wait_until(predicate, timeout: float = 2.0) -> None:
@@ -133,7 +143,7 @@ def test_journal_settings_defaults_and_tolerant_parsing() -> None:
     assert (settings.sec, settings.loop, settings.difficulty, settings.live_snap) == (120.0, 3, "S0", True)
     clamped = JournalSettings.from_config(parse_config({"journal": {
         "sec": "oops", "loop": 99, "stage": "unknown", "difficulty": "nightmare"}}))
-    assert (clamped.sec, clamped.loop, clamped.stage, clamped.difficulty) == (540.0, 10, "limited", "S1")
+    assert (clamped.sec, clamped.loop, clamped.stage, clamped.difficulty) == (0.0, 99, "limited", "S1")
 
 
 def test_journal_task_is_registered_with_the_engine() -> None:
@@ -439,39 +449,196 @@ def test_loader_isolates_vendored_modules_from_engine_packages() -> None:
     assert hasattr(engine_config_package, "loader")
     assert IdvAutoLoader is not None
 
-# ---------------------------------------------------------------- round ledger
 
-def test_completed_round_is_appended_to_history(tmp_path):
-    import json
-    from datetime import datetime, timedelta
+class RecordingRuntime(FakeRuntime):
+    """Fake runtime that captures journal-file lines instead of printing."""
 
-    runtime = object.__new__(IdvAutoJournalRuntime)
-    runtime._runtime_dir = tmp_path
-    runtime._recorded_rounds = 0
-    runtime._round_started_at = (datetime.now() - timedelta(seconds=480)).isoformat(timespec="seconds")
-    runtime._round_started_mono = time.monotonic() - 480
-    runtime._round_peaks = {"bag_value": 26000, "purple_confirmed": 2,
-                            "purple_max": 2, "muse_done": True}
-    runtime.quota = SimpleNamespace(round_active=False, rounds_today=1)
-    runtime.journal_ctx = SimpleNamespace(_round_result={
-        "outcome": "success", "value": 26500, "settle_keys": ["quota.round"],
-    })
-    runtime.settings = JournalSettings()
-    runtime._say = lambda message: None
-    runtime._progress_metrics = lambda: {
-        "bag_value": 24000, "purple_confirmed": 2, "purple_max": 2, "muse_done": True,
-    }
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.say_messages: list[str] = []
+        self.close_called = False
 
-    runtime._track_round()
+    def _say(self, message: str) -> None:
+        self.say_messages.append(message)
 
-    rows = [json.loads(line) for line in
-            (tmp_path / "journal_history.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert len(rows) == 1
-    row = rows[0]
-    assert row["outcome"] == "success"
-    assert row["value"] == 26500
-    assert row["duration_sec"] >= 470
-    assert row["purple_confirmed"] == 2
-    assert row["muse_done"] is True
-    assert runtime._recorded_rounds == 1
-    assert runtime._round_started_at is None
+    def close(self) -> None:
+        self.close_called = True
+        self.release()
+
+
+
+
+def test_sell_runner_triggers_on_round_increase_and_payload_carries_status(monkeypatch) -> None:
+    import tasks.journal_task as journal_module
+
+    sold: list[int] = []
+
+    class FakeSellRunner:
+        def __init__(self, driver, settings) -> None:
+            self.last_status = "skipped"
+
+        async def run_after_settle(self, cycles: int) -> str:
+            sold.append(cycles)
+            self.last_status = "success"
+            return self.last_status
+
+    monkeypatch.setattr(journal_module, "ChapterSellRunner", FakeSellRunner)
+
+    async def exercise():
+        ctx = FakeContext(journal={"loop": 0})
+        runtime = RecordingRuntime(ctx, JournalSettings(),
+                                   tick_delay=0.025, finishes_after=6, cycles_per_tick=2)
+        task = make_task(runtime)
+        result = await asyncio.wait_for(task.run(ctx, TaskControl()), 3)
+        return result, task, ctx
+
+    result, task, ctx = asyncio.run(exercise())
+    assert result is TaskFinishReason.COMPLETED
+    assert sold, "run_after_settle should run after a settled round"
+    progress = ctx.of("task_progress")
+    assert progress
+    assert all("sell_chapter" in p for p in progress)
+    assert progress[-1]["sell_chapter"] == "success"
+
+
+def test_runtime_say_on_main_thread_redirects_stdout_to_stderr(capsys) -> None:
+    runtime = IdvAutoJournalRuntime.__new__(IdvAutoJournalRuntime)
+    runtime.journal_ctx = SimpleNamespace(log=lambda msg: print(msg))
+    runtime._say("journal 结束：completed")
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "journal 结束：completed" in captured.err
+
+
+def test_journal_post_3_match_hook_respects_match_threshold(monkeypatch) -> None:
+    import tasks.journal_task as journal_module
+
+    calls: list[bool] = []
+
+    class FakeBattleRunner:
+        def __init__(self, _ctx, _control, _deadline) -> None:
+            pass
+
+        async def run_battle_stats_only(self, *, return_home: bool = True):
+            calls.append(return_home)
+            return SimpleNamespace(status="done", message="ok")
+
+    monkeypatch.setattr(journal_module, "LoginRoutineRunner", FakeBattleRunner)
+
+    async def exercise(cycles_per_tick: int, finishes_after: int):
+        ctx = FakeContext(journal={"loop": 0})
+        runtime = RecordingRuntime(
+            ctx,
+            JournalSettings(),
+            tick_delay=0.01,
+            finishes_after=finishes_after,
+            cycles_per_tick=cycles_per_tick,
+        )
+        task = make_task(runtime)
+        return await asyncio.wait_for(task.run(ctx, TaskControl()), 3)
+
+    assert asyncio.run(exercise(2, 6)) is TaskFinishReason.COMPLETED
+    assert calls == []
+    assert asyncio.run(exercise(1, 4)) is TaskFinishReason.COMPLETED
+    assert calls == [True]
+
+
+def test_detect_disconnect_button_and_runtime_recovery() -> None:
+    import numpy as np
+    from core.models import Rect
+    from tasks.journal_task import detect_disconnect_button
+    from vision.ocr import OcrResult
+
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    fake_ocr = SimpleNamespace(
+        read_text=lambda _crop: [
+            OcrResult("您与服务器已失去连接，请返回登录界面重新连接", 0.98, Rect(120, 90, 900, 40)),
+            OcrResult("重新连接", 0.99, Rect(496, 175, 160, 44)),
+        ]
+    )
+    pt = detect_disconnect_button(frame, ocr=fake_ocr)
+    assert pt is not None
+    assert 940.0 <= pt[0] <= 980.0
+    assert 550.0 <= pt[1] <= 580.0
+
+    clean_ocr = SimpleNamespace(read_text=lambda _crop: [OcrResult("倒计时08:15", 0.99, Rect(40, 10, 120, 30))])
+    assert detect_disconnect_button(frame, ocr=clean_ocr) is None
+
+
+def test_journal_task_reconnects_after_disconnect_and_respects_cap() -> None:
+    ctx = FakeContext(journal={"loop": 3, "disconnect_max_reconnects": 2, "journal_checkin": True})
+    daily_calls: list[bool] = []
+    reconnect_pts: list[tuple[float, float] | None] = []
+    runs: list[JournalSettings] = []
+
+    class FakeDailyRunner:
+        async def run(self):
+            daily_calls.append(True)
+            return []
+
+    class DisconnectingRuntime:
+        def __init__(self, c, settings: JournalSettings, idx: int) -> None:
+            self.ctx = c
+            self.settings = settings
+            self.idx = idx
+            self.finish_reason: str | None = None
+            self.disconnect_point = (960.0, 560.0)
+            self._ticks = 0
+
+        def prepare(self) -> None:
+            return None
+
+        def tick(self) -> None:
+            self._ticks += 1
+            if self.idx == 0 and self._ticks >= 2:
+                self.finish_reason = "disconnected"
+            elif self.idx == 1 and self._ticks >= 2:
+                self.finish_reason = "rounds"
+
+        def snapshot(self) -> dict[str, object]:
+            return {
+                "stage": "explore",
+                "fsm_state": "Explore",
+                "completed_cycles": 1 if self.idx == 0 else self.settings.loop,
+                "blocked_actions": 0,
+            }
+
+        def request_stop(self) -> None:
+            if self.finish_reason is None:
+                self.finish_reason = "stopped"
+
+        def release(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        def _say(self, _m: str) -> None:
+            return None
+
+    def factory(c, settings: JournalSettings):
+        idx = len(runs)
+        runs.append(settings)
+        return DisconnectingRuntime(c, settings, idx)
+
+    task = JournalTask(
+        runtime_factory=factory,
+        reconnect_handler=lambda _c, _ctrl, pt: reconnect_pts.append(pt),
+        daily_runner_factory=lambda _c, _ctrl, _dl: FakeDailyRunner(),
+    )
+    res = asyncio.run(asyncio.wait_for(task.run(ctx, TaskControl()), 5))
+    assert res is TaskFinishReason.COMPLETED
+    assert daily_calls == [True]
+    assert reconnect_pts == [(960.0, 560.0)]
+    assert [r.loop for r in runs] == [3, 2]
+    assert task.cycles == 3
+
+    ctx_cap = FakeContext(journal={"loop": 2, "disconnect_max_reconnects": 0})
+    cap_task = JournalTask(
+        runtime_factory=lambda c, s: DisconnectingRuntime(c, s, 0),
+        reconnect_handler=lambda _c, _ctrl, _pt: None,
+        daily_runner_factory=lambda _c, _ctrl, _dl: _NoopDailyRunner(),
+    )
+    assert asyncio.run(asyncio.wait_for(cap_task.run(ctx_cap, TaskControl()), 5)) is TaskFinishReason.ENGINE_ERROR
+
+

@@ -673,6 +673,52 @@ class PcMotionTests(unittest.TestCase):
             locked.pitch(10)
 
 
+class TurnRateCapTests(unittest.TestCase):
+    """A5b 转向/位移速率上限（2026-12-11，D006 可回退）。"""
+
+    def test_turn_deg_capped_to_per_second_window(self):
+        import config
+        with mock.patch.object(config, "STOP_GATE",
+                               {"turn_rate_cap_enabled": True,
+                                "turn_deg_per_sec_cap": 180.0,
+                                "move_delta_tick_cap": 120.0}):
+            motion = KeyMotion(_RelativeInput(), touch_cfg={"backend": "windows"},
+                               max_step_px=350, dead_zone_px=8)
+            self.assertAlmostEqual(motion._cap_turn_deg(300.0), 180.0, places=6)
+            # 1s 窗口内累计已用 180 → 第二条再被截断到 0。
+            self.assertAlmostEqual(motion._cap_turn_deg(300.0), 0.0, places=6)
+
+    def test_turn_deg_cap_disabled_is_legacy(self):
+        import config
+        with mock.patch.object(config, "STOP_GATE",
+                               {"turn_rate_cap_enabled": False}):
+            motion = KeyMotion(_RelativeInput(), touch_cfg={"backend": "windows"})
+            self.assertAlmostEqual(motion._cap_turn_deg(300.0), 300.0, places=6)
+
+    def test_move_delta_tick_capped(self):
+        import config
+        with mock.patch.object(config, "STOP_GATE",
+                               {"turn_rate_cap_enabled": True,
+                                "move_delta_tick_cap": 120.0}):
+            tr = _Transport()
+            inp = pc_platform.WindowsInput(hwnd=123, transport=tr,
+                                           client_size=(1920, 1080))
+            inp.move_relative(500, -500)
+            ev = next(e for e in tr.events if e[0] == "mouse")
+            self.assertEqual((ev[2], ev[3]), (120, -120))
+
+    def test_move_delta_cap_disabled_is_legacy(self):
+        import config
+        with mock.patch.object(config, "STOP_GATE",
+                               {"turn_rate_cap_enabled": False}):
+            tr = _Transport()
+            inp = pc_platform.WindowsInput(hwnd=123, transport=tr,
+                                           client_size=(1920, 1080))
+            inp.move_relative(500, -500)
+            ev = next(e for e in tr.events if e[0] == "mouse")
+            self.assertEqual((ev[2], ev[3]), (500, -500))
+
+
 class MainFactoryTests(unittest.TestCase):
     def test_pc_platform_uses_pc_capture_and_windows_input(self):
         import main

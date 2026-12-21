@@ -125,7 +125,7 @@ MUTATIONS = [
     ("P3-M4 已开过还允许再按（alt 是 toggle ⇒ 第二下会把夜视仪关掉）",
      "core/nightvision.py",
      """    if done:
-        return False, "本局已经开过了 → 不再动（主人指定：开一次就够）\"""",
+        return False, "本局已经开过了 → 不再动（用户指定：开一次就够）\"""",
      """    pass  # 变异：已开过也放行""",
      SUITE_NV),
 
@@ -158,7 +158,7 @@ MUTATIONS = [
      """            pass  # 变异：不复位""",
      SUITE_NV),
 
-    ("P3-M9 `Explore.update` 不调夜视仪（模块写好但没接上 ⇒ 主人仍然看到「没打开」）",
+    ("P3-M9 `Explore.update` 不调夜视仪（模块写好但没接上 ⇒ 用户仍然看到「没打开」）",
      "tasks/states.py",
      """            if _nv_tick(ctx, now, self.act, _nv_indoor):
                 return None         # 这一拍已被夜视仪占用（采样/按键），让出""",

@@ -5,18 +5,39 @@ import { createPortal } from "react-dom";
 import { isTauri } from "@tauri-apps/api/core";
 import { version as appVersion } from "../package.json";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { bridge } from "./bridge";
+import { bridge, type LoginAccountList } from "./bridge";
 import JournalPage from "./JournalPage";
+import ChildSessionPage, { DEFAULT_CHILD_SESSION_SETTINGS } from "./ChildSessionPage";
 import OverlayView, { isOverlayWindow } from "./OverlayView";
-import GameLauncher from "./GameLauncher";
 import UpdatePanel from "./UpdatePanel";
+import GameLauncher from "./GameLauncher";
 import SupportPanel from "./SupportPanel";
 import { useDialog } from "./useDialog";
 import { useJournalRecognition } from "./useJournalRecognition";
 import { NumberInput, KeywordsInput } from "./SettingsInput";
-import SettingRow, { SettingGroup } from "./SettingRow";
+import SettingRow, { CollapsibleSettingGroup } from "./SettingRow";
 import Icon, { type IconName } from "./Icon";
-import { defaultJournalRunSettings, defaultJournalSettings, type JournalRunSettings, type JournalSettings } from "./journalData";
+import { Button } from "./components/ui/button";
+import { Input } from "./components/ui/input";
+import { SettingSelect } from "./components/ui/select";
+import { Switch } from "./components/ui/switch";
+import {
+  defaultJournalRunSettings,
+  defaultJournalSettings,
+  formatRunKey,
+  JOURNAL_DIFFICULTIES,
+  JOURNAL_LOADOUT_ITEMS,
+  JOURNAL_MAPS,
+  JOURNAL_ROLES,
+  keyEventToRunKey,
+  mouseButtonToRunKey,
+  normalizeJournalDifficulty,
+  normalizeJournalMap,
+  normalizeJournalRole,
+  normalizeRunKey,
+  type JournalRunSettings,
+  type JournalSettings,
+} from "./journalData";
 import { appendLogBatch, appendNormalLogBatch, filterLogs, isWindowDiagnostic, logDetails, progressLog, type LogEntry, type LogLevel } from "./logs";
 import type {
   CaptureFrame,
@@ -25,6 +46,7 @@ import type {
   JournalRunConfig,
   JournalTaskProgress,
   OverlayRuntimeState,
+  RuntimeSessionInfo,
   Settings,
   TaskItem,
   TemplateTestResult,
@@ -39,6 +61,7 @@ type Page =
   | "dashboard"
   | "tasks"
   | "launcher"
+  | "child_session"
   | "journal"
   | "runtime"
   | "debug"
@@ -68,6 +91,7 @@ const translations = {
       dashboard: "概览",
       tasks: "任务",
       launcher: "游戏启动",
+      child_session: "桌面分身",
       journal: "加页手记",
       runtime: "服务详情",
       debug: "捕捉诊断",
@@ -111,6 +135,7 @@ const translations = {
       hunter_rank: ["自动监管者排位", "自动进入传统排位、游玩并返回归宿"],
       hide_seek: ["捉迷藏", "自动匹配坏孩子、完成对局并返回归宿"],
       journal: ["加页手记自动通关", "自动进入加页手记对局、搜刮物资并撤离"],
+      battle_claim: ["一键领取三局对局奖励", "前往推理之径对战统计一键领取今日完成三局后的战斗奖励"],
     },
     dashboard: {
       eyebrow: "自动化服务状态",
@@ -161,7 +186,7 @@ const translations = {
       unknown: "待确认",
       results: { completed: "已完成", user_stopped: "已停止", timeout: "等待超时", window_lost: "窗口已关闭", window_recovery_timeout: "窗口恢复超时", engine_error: "执行失败" },
       stages: {
-        platform_choice: "选择登录平台", login_landing: "等待登录", announcement: "处理公告", activity_popup: "处理活动弹窗", home_lobby: "已到大厅",
+        platform_choice: "选择登录平台", login_landing: "等待登录", account_login: "账号登录页", announcement: "处理公告", activity_popup: "处理活动弹窗", home_lobby: "已到大厅",
         starting: "正在启动", waiting_home: "等待归宿", home: "已到归宿",
         waiting_chaos: "等待混沌纷争", chaos: "混沌纷争",
         waiting_blackjack: "等待黑杰克", blackjack: "黑杰克",
@@ -302,8 +327,6 @@ const translations = {
       focusGameOnStartHint: "开始任务前由助手把游戏窗口切到前台，避免引擎因 Windows 前台锁无法发送输入；关闭后不主动切换焦点。",
       refocusGameWhenRunning: "运行中失焦自动拉回",
       refocusGameWhenRunningHint: "任务运行期间，游戏窗口失焦超过 1 秒会自动切回前台；若检测到您在连续切换窗口，会暂停自动拉回 60 秒，避免和您抢鼠标。关闭后不再干预前台窗口。",
-      overlayAlwaysOnTop: "日志遮罩始终置顶",
-      overlayAlwaysOnTopHint: "任务运行期间让实时日志遮罩保持在其他窗口之上，并每秒重申一次，避免被游戏或其他置顶窗口压住；只作用于日志遮罩，不改变游戏窗口的层级。",
       windowPositions: { center: "居中", unrestricted: "无限制", top_left: "左上", top_right: "右上", bottom_left: "左下", bottom_right: "右下" },
       titleKeywords: "窗口标题关键词",
       processNames: "进程名",
@@ -311,9 +334,24 @@ const translations = {
       loginAutomation: "登录自动化",
       loginAutomationHint: "随机偏移始终启用；每次点击前会重复确认当前画面。",
       loginPlatform: "登录平台",
+      loginAccount: "登录账号",
+      followIdvLoginDefault: "跟随 IDV-LOGIN 默认账号",
+      loginAdvanced: "高级设置 · 等待与点击时序",
       android: "Android",
       ios: "iOS",
       loginTimeout: "最长等待时间（秒）",
+      loginRoutine: "登录后日常",
+      loginRoutineHint: "进入归宿后按勾选执行；登录分享走推理之径，每日奖励走邮件一键领取，协会签到从好友入口进入；商城只领取每日免费礼包，绝不确认人民币支付。",
+      shareReward: "登录分享奖励",
+      shareMakeupCard: "允许登录分享使用补签卡",
+      dailyReward: "每日奖励（邮件一键领取）",
+      guildCheckin: "协会签到",
+      storeSpecial: "商城每日免费特惠",
+      storeAllowPurchase: "允许付费购买（不推荐）",
+      storeAllowPurchaseHint: "默认关闭。即使打开，引擎也只把「领取」视为免费礼包，遇到「购买/支付」会立即退出。",
+      battleStats: "每日三局对局奖励",
+      battleStatsAfterMatches: "完成三局对局后自动领取每日奖励",
+      routineStepTimeout: "单步等待（秒）",
       screenshotDelay: "点击后等待截图（毫秒）",
       clickDelay: "识别后等待点击（毫秒）",
       positionJitter: "点击位置随机范围（像素）",
@@ -335,13 +373,33 @@ const translations = {
       recognition: "识别与诊断",
       threshold: "模板匹配阈值",
       journalRun: "加页手记自动任务",
-      journalRunHint: "设置单局预算、连续轮数与实时画面快照；难度固定为新手 S0。",
+      journalRunHint: "地图、难度与职业当前锁定为「厄运之女 · 新手 · 信使」；连续完成轮数填 0 为无限运行，填正整数无上限。",
+      journalMap: "地图",
+      journalMapDifficulty: "难度",
+      journalRole: "职业",
       journalSec: "单局预算（秒）",
       journalLoop: "连续完成轮数",
+      journalRunKey: "奔跑键位切换",
+      journalRunKeyHint: "点击后按下想用的按键，或点鼠标右键/中键/侧键；Esc 取消。",
+      journalRunKeyListening: "请按键或鼠标右键/中键/侧键（Esc 取消）",
+      journalRunKeyReset: "恢复默认",
+      journalLoadout: "道具搭配",
+      journalLoadoutHint: "当前固定每局自动补齐「被遗忘的信仰」与「谎言之眼」，其余道具暂未开放。",
+      journalLocked: "暂未开放",
       journalLiveSnap: "保存实时画面快照",
       journalSecHint: "按有效运行时间计算，暂停不计入；每局结束时停止。",
-      journalLoopHint: "完成指定轮数后自动结束，最多 10 轮。",
+      journalLoopHint: "填 0 表示无限连续运行（直到手动停止）；填正整数则完成指定局数后自动结束，无上限。",
       journalLiveSnapHint: "每 10 秒保存最新一帧到 journal\\live_snaps，最多 120 张。",
+      journalSell: "自动出售辞章",
+      journalSellInterval: "出售间隔",
+      journalSellEveryRound: "每局",
+      journalSellEveryN: "每 N 局",
+      journalSellEveryNCount: "每 N 局（N）",
+      journalSellQualities: "出售品质",
+      journalSellHint: "每局结算后按间隔出售背包中的辞章；识别或筛选失败会跳过本次出售，不影响下一局。其余品质待进游戏确认后补充。",
+      journalDisconnectGuard: "服务器断线弹窗自动重连",
+      journalCheckin: "加页手记每日签到（活动 → 每日签到）",
+      journalRewards: "加页手记奖励/里程碑领取（OCR 实验开关）",
       overlayTitle: "实时日志依附",
       overlayHint: "把游戏实时运行日志贴在游戏窗口旁；默认侧边栏，也可切换为左下角遮罩。",
       overlayModeLabel: "依附模式",
@@ -351,6 +409,8 @@ const translations = {
       overlayModeHint: "侧边栏位于游戏窗口右侧外，不影响识别；左下角遮罩覆盖部分游戏画面，任务运行时会强制优先使用 WGC 窗口捕捉。",
       overlayInteractive: "允许鼠标操作日志遮罩",
       overlayInteractiveHint: "默认点击穿透且不抢焦点，不会挡住游戏输入；开启后可以滚动日志，但落在遮罩上的点击不会再传给游戏（左下角遮罩会挡住该区域的游戏点击）。",
+      overlayAlwaysOnTop: "日志遮罩始终置顶",
+      overlayAlwaysOnTopHint: "任务运行期间让实时日志遮罩保持在其他窗口之上，并每秒重申一次，避免被游戏或其他置顶窗口压住；只作用于日志遮罩，不改变游戏窗口的层级。",
       overlayStateLabel: "当前状态",
       overlayStateVisible: "侧边栏已显示",
       overlayStateVisibleManual: "侧边栏已显示（手动预览）",
@@ -397,6 +457,7 @@ const translations = {
       dashboard: "Overview",
       tasks: "Tasks",
       launcher: "Game launch",
+      child_session: "Desktop clone",
       journal: "Journal",
       runtime: "Service details",
       debug: "Capture diagnostics",
@@ -445,6 +506,7 @@ const translations = {
       hunter_rank: ["Automatic Hunter Rank", "Join traditional hunter rank, play and return home"],
       hide_seek: ["Hide and Seek", "Match as a Bad Child, finish the round, and return home"],
       journal: ["Journal auto run", "Enter a Journal match automatically, loot, and evacuate"],
+      battle_claim: ["Claim 3-Match Rewards", "Open Reasoning Path -> Battle Stats and claim daily 3-match rewards"],
     },
     dashboard: {
       eyebrow: "AUTOMATION SERVICE",
@@ -495,7 +557,7 @@ const translations = {
       unknown: "Unconfirmed",
       results: { completed: "Completed", user_stopped: "Stopped", timeout: "Timed out", window_lost: "Game window lost", window_recovery_timeout: "Window recovery timed out", engine_error: "Failed" },
       stages: {
-        platform_choice: "Choosing login platform", login_landing: "Waiting for login", announcement: "Handling announcement", activity_popup: "Handling activity popup", home_lobby: "At lobby",
+        platform_choice: "Choosing login platform", login_landing: "Waiting for login", account_login: "Account login page", announcement: "Handling announcement", activity_popup: "Handling activity popup", home_lobby: "At lobby",
         starting: "Starting", waiting_home: "Waiting for home", home: "At home",
         waiting_chaos: "Waiting for Chaos", chaos: "Chaos mode",
         waiting_blackjack: "Waiting for Blackjack", blackjack: "Blackjack",
@@ -643,9 +705,6 @@ const translations = {
       refocusGameWhenRunning: "Pull the game back when focus is lost",
       refocusGameWhenRunningHint:
         "While a task runs, pull the game back to the foreground after it has been unfocused for one second. If you switch windows twice within ten seconds, auto-refocus pauses for 60 seconds so it does not fight your mouse. When off, foreground focus is never touched.",
-      overlayAlwaysOnTop: "Keep the log overlay on top",
-      overlayAlwaysOnTopHint:
-        "Keep the live log overlay above other windows while a task runs and re-assert it once a second so the game or another topmost window cannot bury it. This only affects the log overlay, never the game window's z-order.",
       windowPositions: { center: "Center", unrestricted: "Unrestricted", top_left: "Top left", top_right: "Top right", bottom_left: "Bottom left", bottom_right: "Bottom right" },
       titleKeywords: "Window title keywords",
       processNames: "Process names",
@@ -654,9 +713,24 @@ const translations = {
       loginAutomationHint:
         "Random variation is always enabled. The current screen is confirmed again before every click.",
       loginPlatform: "Login platform",
+      loginAccount: "Login account",
+      followIdvLoginDefault: "Use IDV-LOGIN default",
+      loginAdvanced: "Advanced · wait and click timing",
       android: "Android",
       ios: "iOS",
       loginTimeout: "Maximum wait time (seconds)",
+      loginRoutine: "Post-login routines",
+      loginRoutineHint: "Run the selected chores after reaching the home lobby. Login share uses the logic path, daily reward claims all mail, and guild check-in opens from friends. The store routine only claims the free daily gift and never confirms a CNY payment.",
+      shareReward: "Login share reward",
+      shareMakeupCard: "Allow makeup card for login share",
+      dailyReward: "Daily reward (mail claim all)",
+      guildCheckin: "Guild check-in",
+      storeSpecial: "Store free daily gift",
+      storeAllowPurchase: "Allow paid purchases (not recommended)",
+      storeAllowPurchaseHint: "Off by default. Even when on, the engine only treats Claim as free and backs out immediately on Buy/Pay.",
+      battleStats: "Daily 3-match battle rewards",
+      battleStatsAfterMatches: "Auto-claim daily reward after 3 completed matches",
+      routineStepTimeout: "Per-step wait (seconds)",
       screenshotDelay: "Wait before screenshot after click (ms)",
       clickDelay: "Wait before click after detection (ms)",
       positionJitter: "Click position variation (px)",
@@ -678,13 +752,33 @@ const translations = {
       recognition: "Recognition and diagnostics",
       threshold: "Template match threshold",
       journalRun: "Journal auto run",
-      journalRunHint: "Set the per-round budget, round count and live snapshots. Difficulty is fixed to Novice S0.",
+      journalRunHint: "Map, difficulty and role are currently locked to \"Daughter of Doom · Novice · Messenger\". Set rounds to 0 for unlimited runs, or any positive number.",
+      journalMap: "Map",
+      journalMapDifficulty: "Difficulty",
+      journalRole: "Role",
       journalSec: "Per-round budget (seconds)",
       journalLoop: "Rounds to complete",
+      journalRunKey: "Run key",
+      journalRunKeyHint: "Click, then press a key or the mouse right/middle/side button. Esc cancels.",
+      journalRunKeyListening: "Press a key or mouse button (Esc to cancel)",
+      journalRunKeyReset: "Reset",
+      journalLoadout: "Loadout",
+      journalLoadoutHint: "Every run automatically refills \"Forgotten Faith\" and \"Eye of Lies\"; other items are not yet unlocked.",
+      journalLocked: "Locked",
       journalLiveSnap: "Save live snapshots",
       journalSecHint: "Counts active runtime only; pauses are excluded. The round stops when the budget ends.",
-      journalLoopHint: "The task ends after the requested rounds, up to 10.",
+      journalLoopHint: "Enter 0 to run continuously until stopped, or any positive round count with no upper limit.",
       journalLiveSnapHint: "Save the latest frame every 10 seconds to journal\\live_snaps, up to 120 files.",
+      journalSell: "Sell chapters automatically",
+      journalSellInterval: "Sell interval",
+      journalSellEveryRound: "Every round",
+      journalSellEveryN: "Every N rounds",
+      journalSellEveryNCount: "Every N rounds (N)",
+      journalSellQualities: "Qualities to sell",
+      journalSellHint: "Sells chapters from the backpack after a settled round on the chosen interval. A recognition or filter failure skips this sell and never blocks the next round. Other qualities are added after in-game confirmation.",
+      journalDisconnectGuard: "Auto-reconnect on server disconnect modal",
+      journalCheckin: "Journal daily check-in (Activity → Daily check-in)",
+      journalRewards: "Journal milestone/reward claim (OCR experimental)",
       overlayTitle: "Live log overlay",
       overlayHint: "Attach live run logs to the game window. The sidebar is the default; a bottom-left corner mask is also available.",
       overlayModeLabel: "Overlay mode",
@@ -694,6 +788,8 @@ const translations = {
       overlayModeHint: "The sidebar sits outside the game window on the right and does not affect recognition. The corner mask covers part of the game view, so tasks prefer WGC window capture while it is enabled.",
       overlayInteractive: "Allow mouse interaction with the log overlay",
       overlayInteractiveHint: "By default the overlay is click-through and never activates, so game input passes through. When enabled the log can be scrolled, but clicks on the overlay no longer reach the game (the corner mask will block clicks in that area).",
+      overlayAlwaysOnTop: "Keep log overlay on top",
+      overlayAlwaysOnTopHint: "Keep the live log overlay above other windows while a task runs and reassert every second. Only affects the overlay and never changes the game window z-order.",
       overlayStateLabel: "Current state",
       overlayStateVisible: "Sidebar is visible",
       overlayStateVisibleManual: "Sidebar is visible (manual preview)",
@@ -704,14 +800,14 @@ const translations = {
       overlayStateUnknown: "State unknown",
       overlayManualPreviewHint: "Manual preview works even while no task is running",
       globalHotkeys: "Global shortcuts",
-      globalHotkeysHint: "Work globally, including while the game is in the foreground. Start launches the task selected on the Tasks page (journal by default) when idle and resumes when paused; Stop stops the current task; the overlay key shows or hides the live log, including manual preview while no task runs. If a combination is already taken, registration fails with a notice and the previous shortcuts stay active.",
+      globalHotkeysHint: "Work globally, including while the game is in the foreground. Start launches the task selected on the Tasks page (journal by default) when idle and resumes when paused; Stop stops the current task; Toggle overlay shows or hides live logs during runs or manual preview. If a combination is already taken, registration fails with a notice and the previous shortcuts stay active.",
       hotkeyStartLabel: "Start task",
       hotkeyStopLabel: "Stop task",
       hotkeyOverlayLabel: "Toggle live log overlay",
       hotkeyStartHint: "For example Ctrl+Alt+J",
       hotkeyStopHint: "For example Ctrl+Alt+K",
-      hotkeyOverlayHint: "For example Ctrl+Alt+O; preview works even when no task is running",
-      hotkeyConflictWarning: "Duplicates the start or stop shortcut: saving is allowed, but the combination may not register.",
+      hotkeyOverlayHint: "For example Ctrl+Alt+O; works even when no task is running",
+      hotkeyConflictWarning: "Duplicates start or stop shortcut; saving stays allowed, but registration may fail.",
       hotkeyAction: { start: "Shortcut start task", stop: "Shortcut stop task" },
       autosave: "Changes are saved automatically",
     },
@@ -742,9 +838,10 @@ const translations = {
 } as const;
 
 const nav: Array<{ id: Page; icon: IconName }> = [
+  { id: "launcher", icon: "game" },
   { id: "dashboard", icon: "dashboard" },
   { id: "tasks", icon: "tasks" },
-  { id: "launcher", icon: "game" },
+  { id: "child_session", icon: "monitor" },
   { id: "journal", icon: "journal" },
   { id: "runtime", icon: "runtime" },
   { id: "debug", icon: "debug" },
@@ -762,6 +859,13 @@ const initialTasks: TaskItem[] = [
   {
     id: "journal",
     name: "journal",
+    description: "",
+    enabled: false,
+    status: "idle",
+  },
+  {
+    id: "battle_claim",
+    name: "battle_claim",
     description: "",
     enabled: false,
     status: "idle",
@@ -795,7 +899,15 @@ const initialTasks: TaskItem[] = [
     status: "idle",
   },
 ];
+const CHAPTER_SELL_QUALITIES = [
+  { id: "mythic", zh: "虚妄", en: "Mythic" },
+  { id: "epic", zh: "稀世", en: "Epic" },
+  { id: "rare", zh: "奇珍", en: "Rare" },
+  { id: "unique", zh: "独特", en: "Unique" },
+] as const;
+
 const defaults: Settings = {
+  child_session: { ...DEFAULT_CHILD_SESSION_SETTINGS },
   tasks: { enabled: ["login_lobby"] },
   journal: { ...defaultJournalRunSettings },
   journal_view: { ...defaultJournalSettings },
@@ -816,6 +928,7 @@ const defaults: Settings = {
     prevent_display_sleep: false,
     check_updates_on_start: true,
     update_source: "direct",
+    idv_login_auto_clean: false,
   },
   engine: {
     memory_protection: false,
@@ -829,8 +942,8 @@ const defaults: Settings = {
     always_on_top: true,
     focus_game_on_start: true,
     refocus_game_when_running: true,
-    refocus_grace_sec: 1.0,
-    refocus_cooldown_sec: 3.0,
+    refocus_grace_sec: 1,
+    refocus_cooldown_sec: 3,
     refocus_max_per_min: 10,
     refocus_respect_user_switch: true,
     process_names: ["dwrg.exe", "IdentityV.exe"],
@@ -839,11 +952,26 @@ const defaults: Settings = {
   },
   capture: { backend: "wgc", idle_fps: 3, active_fps: 10 },
   hotkeys: { ...DEFAULT_HOTKEYS },
-  overlay: { mode: "sidebar", always_on_top: true, reassert_sec: 1.0, interactive: false },
+  overlay: { mode: "sidebar", always_on_top: true, reassert_sec: 1, interactive: false },
   vision: { template_threshold: 0.85, state_confirmation_count: 2 },
   automation: {
     login_platform: "android",
     login_timeout_seconds: 300,
+    login_account_uuid: "",
+    login_account_name: "",
+    login_routine: {
+      enabled: true,
+      share_reward: false,
+      share_use_makeup_card: false,
+      daily_reward: false,
+      guild_checkin: false,
+      store_special: true,
+      store_allow_purchase: false,
+      battle_stats: true,
+      battle_stats_after_matches: true,
+      battle_stats_min_matches: 3,
+      step_timeout_sec: 20,
+    },
     screenshot_after_click_ms: 500,
     click_after_detection_ms: 500,
     click_position_jitter_px: 14,
@@ -886,18 +1014,44 @@ function taskCopy(task: TaskItem, language: Language) {
 // The engine parses config.journal with JournalSettings.from_config; recognition
 // preferences live in journal_view and never cross the process boundary.
 function journalEngineConfig(journal?: JournalRunConfig): Record<string, unknown> {
+  const validQualities = new Set<string>(CHAPTER_SELL_QUALITIES.map((q) => q.id));
+  const rawQualities = Array.isArray(journal?.chapter_sell_qualities)
+    ? journal.chapter_sell_qualities.filter((q) => validQualities.has(q))
+    : [];
+  const everyN = typeof journal?.chapter_sell_every_n === "number" && Number.isFinite(journal.chapter_sell_every_n)
+    ? Math.max(2, Math.min(100, Math.floor(journal.chapter_sell_every_n)))
+    : defaultJournalRunSettings.chapter_sell_every_n;
   return {
     sec: journal?.sec ?? defaultJournalRunSettings.sec,
-    loop: journal?.loop ?? defaultJournalRunSettings.loop,
+    loop: typeof journal?.loop === "number" && Number.isFinite(journal.loop)
+      ? Math.max(0, Math.floor(journal.loop))
+      : defaultJournalRunSettings.loop,
+    map: journal?.map ?? defaultJournalRunSettings.map,
+    map_difficulty: journal?.map_difficulty ?? defaultJournalRunSettings.map_difficulty,
+    role: journal?.role ?? defaultJournalRunSettings.role,
+    run_key: journal?.run_key ?? defaultJournalRunSettings.run_key,
+    loadout_items: Array.isArray(journal?.loadout_items) ? journal.loadout_items : defaultJournalRunSettings.loadout_items,
     live_snap: journal?.live_snap ?? defaultJournalRunSettings.live_snap,
     stage: journal?.stage ?? defaultJournalRunSettings.stage,
-    difficulty: "S0",
     foreground_wait_sec: journal?.foreground_wait_sec ?? defaultJournalRunSettings.foreground_wait_sec,
     foreground_wait_poll_sec: journal?.foreground_wait_poll_sec ?? defaultJournalRunSettings.foreground_wait_poll_sec,
+    chapter_sell_enabled: journal?.chapter_sell_enabled ?? defaultJournalRunSettings.chapter_sell_enabled,
+    chapter_sell_interval: journal?.chapter_sell_interval === "every" ? "every" : "every_n",
+    chapter_sell_every_n: everyN,
+    chapter_sell_qualities: rawQualities.length ? rawQualities : defaultJournalRunSettings.chapter_sell_qualities,
+    chapter_sell_confirm_dialog_probe_enabled: journal?.chapter_sell_confirm_dialog_probe_enabled ?? false,
+    chapter_sell_move_empty_guard_enabled: journal?.chapter_sell_move_empty_guard_enabled ?? true,
+    disconnect_guard_enabled: journal?.disconnect_guard_enabled ?? defaultJournalRunSettings.disconnect_guard_enabled,
+    disconnect_max_reconnects: typeof journal?.disconnect_max_reconnects === "number" && Number.isFinite(journal.disconnect_max_reconnects)
+      ? Math.max(0, Math.min(10, Math.floor(journal.disconnect_max_reconnects)))
+      : defaultJournalRunSettings.disconnect_max_reconnects,
+    journal_checkin: journal?.journal_checkin ?? defaultJournalRunSettings.journal_checkin,
+    journal_rewards: journal?.journal_rewards ?? defaultJournalRunSettings.journal_rewards,
+    difficulty: "S0",
   };
 }
 export function engineSettingsPayload(settings: Settings): Record<string, unknown> {
-  const { journal: _journal, journal_view: _journalView, hotkeys: _hotkeys, ...rest } = settings;
+  const { journal: _journal, journal_view: _journalView, hotkeys: _hotkeys, child_session: _childSession, ...rest } = settings;
   return { ...rest, journal: journalEngineConfig(settings.journal) };
 }
 const JOURNAL_STAGES = ["observe", "dry_run", "short", "limited", "normal"] as const;
@@ -913,14 +1067,44 @@ function hydrateJournal(loaded: Settings): { run: JournalRunSettings; view: Jour
     : defaultJournalRunSettings.stage;
   return {
     run: {
+      ...defaultJournalRunSettings,
       sec: typeof legacy.sec === "number" ? legacy.sec : defaultJournalRunSettings.sec,
       loop: typeof legacy.loop === "number" ? legacy.loop : defaultJournalRunSettings.loop,
+      map: typeof legacy.map === "string" ? legacy.map : defaultJournalRunSettings.map,
+      map_difficulty: typeof legacy.map_difficulty === "string" ? legacy.map_difficulty : defaultJournalRunSettings.map_difficulty,
+      role: typeof legacy.role === "string" ? legacy.role : defaultJournalRunSettings.role,
+      run_key: typeof legacy.run_key === "string" ? legacy.run_key : defaultJournalRunSettings.run_key,
+      loadout_items: Array.isArray(legacy.loadout_items)
+        ? legacy.loadout_items.filter((v): v is string => typeof v === "string")
+        : defaultJournalRunSettings.loadout_items,
       live_snap: typeof legacy.live_snap === "boolean" ? legacy.live_snap : defaultJournalRunSettings.live_snap,
       stage,
-      foreground_wait_sec: typeof legacy.foreground_wait_sec === "number"
-        ? legacy.foreground_wait_sec : defaultJournalRunSettings.foreground_wait_sec,
-      foreground_wait_poll_sec: typeof legacy.foreground_wait_poll_sec === "number"
-        ? legacy.foreground_wait_poll_sec : defaultJournalRunSettings.foreground_wait_poll_sec,
+      foreground_wait_sec: typeof legacy.foreground_wait_sec === "number" ? legacy.foreground_wait_sec : defaultJournalRunSettings.foreground_wait_sec,
+      foreground_wait_poll_sec: typeof legacy.foreground_wait_poll_sec === "number" ? legacy.foreground_wait_poll_sec : defaultJournalRunSettings.foreground_wait_poll_sec,
+      chapter_sell_enabled: typeof legacy.chapter_sell_enabled === "boolean" ? legacy.chapter_sell_enabled : defaultJournalRunSettings.chapter_sell_enabled,
+      chapter_sell_interval: legacy.chapter_sell_interval === "every" ? "every" : "every_n",
+      chapter_sell_every_n: typeof legacy.chapter_sell_every_n === "number" ? legacy.chapter_sell_every_n : defaultJournalRunSettings.chapter_sell_every_n,
+      chapter_sell_qualities: Array.isArray(legacy.chapter_sell_qualities)
+        ? legacy.chapter_sell_qualities.filter((v): v is string => typeof v === "string")
+        : defaultJournalRunSettings.chapter_sell_qualities,
+      chapter_sell_confirm_dialog_probe_enabled: typeof legacy.chapter_sell_confirm_dialog_probe_enabled === "boolean"
+        ? legacy.chapter_sell_confirm_dialog_probe_enabled
+        : defaultJournalRunSettings.chapter_sell_confirm_dialog_probe_enabled,
+      chapter_sell_move_empty_guard_enabled: typeof legacy.chapter_sell_move_empty_guard_enabled === "boolean"
+        ? legacy.chapter_sell_move_empty_guard_enabled
+        : defaultJournalRunSettings.chapter_sell_move_empty_guard_enabled,
+      disconnect_guard_enabled: typeof legacy.disconnect_guard_enabled === "boolean"
+        ? legacy.disconnect_guard_enabled
+        : defaultJournalRunSettings.disconnect_guard_enabled,
+      disconnect_max_reconnects: typeof legacy.disconnect_max_reconnects === "number"
+        ? legacy.disconnect_max_reconnects
+        : defaultJournalRunSettings.disconnect_max_reconnects,
+      journal_checkin: typeof legacy.journal_checkin === "boolean"
+        ? legacy.journal_checkin
+        : defaultJournalRunSettings.journal_checkin,
+      journal_rewards: typeof legacy.journal_rewards === "boolean"
+        ? legacy.journal_rewards
+        : defaultJournalRunSettings.journal_rewards,
     },
     view,
   };
@@ -1074,6 +1258,8 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [notice, noticeHeld]);
   const [windowInfo, setWindowInfo] = useState<WindowInfo | null>(null);
+  const windowInfoRef = useRef<WindowInfo | null>(null);
+  useEffect(() => { windowInfoRef.current = windowInfo; }, [windowInfo]);
   const [frame, setFrame] = useState<CaptureFrame | null>(null);
   const [diagnosticError, setDiagnosticError] = useState<EngineEvent | null>(
     null,
@@ -1240,6 +1426,7 @@ export default function App() {
         const hydrated: Settings = {
           ...defaults,
           ...loaded,
+          child_session: { ...DEFAULT_CHILD_SESSION_SETTINGS, ...loaded.child_session },
           tasks: { enabled: initialTasks.filter((task) => enabled.has(task.id)).map((task) => task.id) },
           app: { ...defaults.app, ...loaded.app },
           engine: { ...defaults.engine, ...loaded.engine },
@@ -1248,7 +1435,14 @@ export default function App() {
           hotkeys: { ...DEFAULT_HOTKEYS, ...loaded.hotkeys },
           overlay: { ...defaults.overlay, ...loaded.overlay },
           vision: { ...defaults.vision, ...loaded.vision },
-          automation: { ...defaults.automation, ...loaded.automation },
+          automation: {
+            ...defaults.automation,
+            ...loaded.automation,
+            login_routine: {
+              ...defaults.automation.login_routine,
+              ...loaded.automation?.login_routine,
+            },
+          },
           debug: { ...defaults.debug, ...loaded.debug },
           journal: journalState.run,
           journal_view: journalState.view,
@@ -1593,6 +1787,73 @@ export default function App() {
       dispose?.();
     };
   }, [appendLog]);
+  const [runtimeSession, setRuntimeSession] = useState<RuntimeSessionInfo>({
+    in_child_session: false,
+    session_id: 0,
+    auto_launch_game: false,
+    auto_start_journal: false,
+  });
+  const [childAutoStartBanner, setChildAutoStartBanner] = useState<string | null>(null);
+  const childAutoStartStartedRef = useRef(false);
+  const childAutoStartCancelledRef = useRef(false);
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    void bridge
+      .childSessionRuntimeInfo()
+      .then((info) => { if (active) setRuntimeSession(info); })
+      .catch(() => undefined);
+    return () => { active = false; };
+  }, []);
+  useEffect(() => {
+    if (!settingsLoaded || !runtimeSession.in_child_session || childAutoStartStartedRef.current) return;
+    if (!runtimeSession.auto_launch_game && !runtimeSession.auto_start_journal) return;
+    childAutoStartStartedRef.current = true;
+    childAutoStartCancelledRef.current = false;
+    const sleep = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
+    void (async () => {
+      const zh = languageRef.current === "zh-CN";
+      try {
+        if (runtimeSession.auto_launch_game && !childAutoStartCancelledRef.current) {
+          setChildAutoStartBanner(zh ? "桌面分身正在自动启动第五人格…" : "Desktop clone is launching Identity V…");
+          try {
+            if (!(await bridge.getLauncherStatus()).component_path) {
+              appendLog("warning", zh ? "分身自动启动跳过：尚未配置官方登录组件" : "Clone auto-launch skipped: login component not configured", "child_session", true);
+            } else {
+              const exePath = await bridge.locateGame(settings.game_window.executable_path);
+              if (!childAutoStartCancelledRef.current) await bridge.launchGame(exePath);
+            }
+          } catch (error) {
+            appendLog("warning", `${zh ? "分身自动启动游戏未完成：" : "Clone auto-launch game failed: "}${asMessage(error)}`, "child_session", true);
+          }
+        }
+        if (runtimeSession.auto_start_journal && !childAutoStartCancelledRef.current) {
+          setChildAutoStartBanner(zh ? "等待第五人格窗口就绪后自动开始加页手记（如首次登录请先完成登录）…" : "Waiting for Identity V window to auto-start Journal…");
+          if (["stopped", "error"].includes(engineStatusRef.current)) {
+            await bridge.startEngine().catch(() => {});
+            for (let i = 0; i < 25 && !childAutoStartCancelledRef.current && ["stopped", "starting", "error"].includes(engineStatusRef.current); i += 1) {
+              await sleep(1000);
+            }
+          }
+          let found = false;
+          for (let i = 0; i < 60 && !childAutoStartCancelledRef.current; i += 1) {
+            await bridge.detectWindow().catch(() => {});
+            await sleep(1500);
+            if (windowInfoRef.current?.found) { found = true; break; }
+            await sleep(1500);
+          }
+          if (found && !childAutoStartCancelledRef.current) {
+            appendLog("info", zh ? "分身内已检测到第五人格窗口，自动开始加页手记" : "Game window detected in clone; starting Journal task", "child_session", true);
+            await sendEngineCommand("分身自动任务", { type: "start_tasks", tasks: ["login_lobby", "journal"] });
+          } else if (!childAutoStartCancelledRef.current) {
+            appendLog("warning", zh ? "等待第五人格窗口超时，未自动启动加页手记" : "Timed out waiting for game window in clone", "child_session", true);
+          }
+        }
+      } finally {
+        setChildAutoStartBanner(null);
+      }
+    })();
+  }, [settingsLoaded, runtimeSession, settings.game_window.executable_path, appendLog, sendEngineCommand]);
   useEffect(() => {
     if (!settingsLoaded || startupHandled.current) return;
     startupHandled.current = true;
@@ -1716,8 +1977,8 @@ export default function App() {
   useLayoutEffect(() => {
     if (!document.hasFocus()) return;
     if (document.activeElement?.closest(".sidebar nav")) return;
-    const heading = workspaceRef.current?.querySelector<HTMLElement>(page === "launcher" ? ".launcher-choose" : ".topbar h1");
-    if (heading) { if (heading.tagName !== "BUTTON") heading.tabIndex = -1; heading.focus({preventScroll: true}); }
+    const container = workspaceRef.current?.querySelector<HTMLElement>(".page-content");
+    if (container) { container.tabIndex = -1; container.focus({preventScroll: true}); }
   }, [page]);
   useEffect(
     () => () => {
@@ -1758,6 +2019,27 @@ export default function App() {
     },
     [page],
   );
+  const [hostLaunchRequest, setHostLaunchRequest] = useState(0);
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void bridge
+      .onHostLaunchGame(() => {
+        if (disposed) return;
+        navigate("launcher");
+        setHostLaunchRequest((value) => value + 1);
+      })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [navigate]);
   useEffect(() => {
     if (
       !settings.app.developer_mode &&
@@ -1814,14 +2096,31 @@ export default function App() {
         onCommand={sendEngineCommand}
       />
     ),
-    launcher: <GameLauncher language={language} appSettings={settings.app} onAppSettingsChange={(app) => setSettings((current) => ({...current, app}))} executablePath={settings.game_window.executable_path}
+    launcher: <GameLauncher language={language} appSettings={settings.app} onAppSettingsChange={(app) => setSettings((current) => ({...current, app}))} automationSettings={settings.automation} onAutomationChange={(automation) => setSettings((current) => ({...current, automation}))} executablePath={settings.game_window.executable_path}
+      gameWindow={settings.game_window}
+      onGameWindowChange={(game_window) => setSettings((previous) => ({ ...previous, game_window }))}
+      hostLaunchRequest={hostLaunchRequest}
+      onHostLaunchHandled={() => setHostLaunchRequest(0)}
       onLog={(message) => appendLog("info", message, "launcher", true)}
       onExecutableChange={(executable_path) => setSettings((previous) => ({ ...previous, game_window: { ...previous.game_window, executable_path } }))} />,
+    child_session: <ChildSessionPage
+      language={language}
+      settings={settings}
+      onSettingsChange={(patch) => setSettings((previous) => ({
+        ...previous,
+        child_session: { ...DEFAULT_CHILD_SESSION_SETTINGS, ...previous.child_session, ...patch },
+      }))}
+      runtimeSession={runtimeSession}
+      onNotice={setNotice}
+      onLog={(message) => appendLog("info", message, "child_session", true)}
+    />,
     journal: <JournalPage language={language} settings={{ ...defaultJournalSettings, ...settings.journal_view }} onSettingsChange={(journal) => setSettings((previous) => ({ ...previous, journal_view: journal }))}
       onLog={message => appendLog("info", message, "journal.recognition", true)}
       recognition={journalRecognition.view} onRecognize={() => void journalRecognition.start()} onCancelRecognition={journalRecognition.cancel} shortcut={settings.app.recognition_hotkey} floorShortcut={settings.app.floor_hotkey}
-      journalEvent={journalProgress} journalStatus={tasks.find((task) => task.id === "journal")?.status ?? "idle"} onCommand={sendEngineCommand}
-      onNotice={setNotice} />,
+      onNotice={setNotice}
+      journalEvent={journalProgress}
+      journalStatus={tasks.find((task) => task.id === "journal")?.status ?? "idle"}
+      onCommand={sendEngineCommand} />,
     runtime: (
       <Runtime
         language={language}
@@ -1853,6 +2152,9 @@ export default function App() {
       overlayState={overlayState}
       settings={{ ...settings, tasks: { enabled: enabledTaskIds ? enabledTaskIds.split(",") : [] } }}
       setSettings={value => { if (!supportBusyRef.current) setSettings(value); }}
+      updatePanel={<UpdatePanel settings={settings} loaded={settingsLoaded} expanded={settingsLoaded}
+        onSettingsChange={app => setSettings(previous => ({ ...previous, app }))}
+        onOpen={() => navigate("settings")} />}
       support={<SupportPanel language={language} taskActive={tasks.some(task => task.status === "running" || task.status === "paused")} onNotice={setNotice}
         includeImages={settings.app.diagnostic_images}
         onIncludeImagesChange={diagnostic_images => setSettings(current => ({...current, app: {...current.app, diagnostic_images}}))}
@@ -1927,16 +2229,6 @@ export default function App() {
           </div>
         </aside>
         <section className={`workspace${page === "launcher" ? " workspace-launcher" : ""}`} ref={workspaceRef}>
-          <header className="topbar">
-            <div key={page} className="page-heading">
-              <h1>{t.nav[page]}</h1>
-              <p>IdentityV Assistant</p>
-            </div>
-            <div className="engine-status">
-              <span className={`dot ${engineState(snapshot)}`} />
-              <span key={eventError || snapshotError ? "unavailable" : engineState(snapshot)} className="status-label">{eventError || snapshotError ? (language === "zh-CN" ? "状态不可用" : "Status unavailable") : `${t.engine} ${stateLabel(engineState(snapshot), language)}`}</span>
-            </div>
-          </header>
           {visibleNotice && (
             <div className={`notice-slot${notice ? "" : " is-leaving"}`}><div className="notice-clip">
             <div className={`notice${visibleNotice.error ? " notice-error" : ""}${notice ? "" : " notice-leave"}`} role={visibleNotice.error ? "alert" : "status"}
@@ -1955,9 +2247,9 @@ export default function App() {
             onAnimationEnd={(event) => { if (event.target === event.currentTarget && event.animationName === "page-in") setPagePhase("idle"); }}>
             {(eventError || snapshotError) && <div className="persistent-feedback" role="alert"><div><strong>{language === "zh-CN" ? "状态连接失败，显示内容可能已过时" : "Status connection failed; displayed information may be outdated"}</strong><details><summary>{language === "zh-CN" ? "错误详情" : "Error details"}</summary><p>{messageLanguage(eventError || snapshotError, language)}</p></details></div><button onClick={() => setConnectionAttempt(value => value + 1)}>{language === "zh-CN" ? "重新连接" : "Reconnect"}</button></div>}
             {page === "settings" && settingsSaveError && <div className="persistent-feedback settings-save-error" role="alert"><div><strong>{settingsSaveError.saved ? (language === "zh-CN" ? "设置已保存，但引擎尚未应用" : "Settings saved, but not applied by the engine") : (language === "zh-CN" ? "尚未保存" : "Settings not saved")}</strong><p>{messageLanguage(settingsSaveError.message, language)}</p></div><button onClick={() => setSupportRevision(value => value + 1)}>{language === "zh-CN" ? "重试保存" : "Retry save"}</button></div>}
-            <UpdatePanel settings={settings} loaded={settingsLoaded} expanded={page === "settings" && settingsLoaded}
+            {page !== "settings" && <UpdatePanel settings={settings} loaded={settingsLoaded} expanded={false}
               onSettingsChange={(app) => setSettings((previous) => ({ ...previous, app }))}
-              onOpen={() => navigate("settings")} />
+              onOpen={() => navigate("settings")} />}
             {preflight && createPortal(<dialog ref={preflightDialog} data-closing={preflightClosing || undefined} className="update-dialog preflight-dialog" aria-labelledby="preflight-title"
               onCancel={(event) => { event.preventDefault(); if (!preflightBusy) closePreflight(); }}>
               <button className="update-dialog-close" disabled={preflightBusy} aria-label={language === "zh-CN" ? "关闭启动检查" : "Close task preflight"} onClick={() => closePreflight()}>×</button>
@@ -1974,7 +2266,8 @@ export default function App() {
                 <button autoFocus disabled={preflightBusy} onClick={() => closePreflight()}>{language === "zh-CN" ? "关闭" : "Close"}</button>
               </footer>
             </dialog>, document.body)}
-            {!settingsLoaded && ["settings", "tasks", "launcher", "journal"].includes(page) ? <section className="panel" role={settingsLoadError ? "alert" : "status"}><h2>{language === "zh-CN" ? "读取设置" : "Loading settings"}</h2><p>{settingsLoadError || (language === "zh-CN" ? "正在读取配置…" : "Reading configuration…")}</p>{settingsLoadError && <button onClick={() => setSettingsLoadAttempt(value => value + 1)}>{language === "zh-CN" ? "重新加载" : "Reload settings"}</button>}</section> : content}
+            {childAutoStartBanner && <div className="child-autostart-banner" role="status"><span>{childAutoStartBanner}</span><button onClick={() => { childAutoStartCancelledRef.current = true; setChildAutoStartBanner(null); }}>{language === "zh-CN" ? "取消自动衔接" : "Cancel auto-start"}</button></div>}
+            {!settingsLoaded && ["settings", "tasks", "launcher", "child_session", "journal"].includes(page) ? <section className="panel" role={settingsLoadError ? "alert" : "status"}><h2>{language === "zh-CN" ? "读取设置" : "Loading settings"}</h2><p>{settingsLoadError || (language === "zh-CN" ? "正在读取配置…" : "Reading configuration…")}</p>{settingsLoadError && <button onClick={() => setSettingsLoadAttempt(value => value + 1)}>{language === "zh-CN" ? "重新加载" : "Reload settings"}</button>}</section> : content}
           </div>
         </section>
       </main>
@@ -2015,39 +2308,18 @@ function Dashboard({
           <header className="overview-head">
             <span className="eyebrow">{t.eyebrow}</span>
             <h2>{stateLabel(state, language)}</h2>
-            <p>
-              {snapshot.taskStatus && snapshot.taskStatus !== "idle"
-                ? `${t.taskState}${statusLabel(snapshot.taskStatus as TaskItem["status"], language)}`
-                : t.noTask}
-            </p>
+            <p>{snapshot.taskStatus && snapshot.taskStatus !== "idle" ? `${t.taskState}${statusLabel(snapshot.taskStatus as TaskItem["status"], language)}` : t.noTask}</p>
           </header>
           <dl className="overview-stats">
-            <div>
-              <dt>{t.process}</dt>
-              <dd>{snapshot.pid ? `#${snapshot.pid}` : t.notStarted}</dd>
-            </div>
-            <div>
-              <dt>{t.heartbeat}</dt>
-              <dd>{snapshot.heartbeatAgeSeconds == null ? "—" : `${snapshot.heartbeatAgeSeconds.toFixed(1)} s`}</dd>
-            </div>
-            <div>
-              <dt>{t.enabledTasks}</dt>
-              <dd>{String(tasks.filter((task) => task.enabled).length)}</dd>
-            </div>
-            <div>
-              <dt>{t.version}</dt>
-              <dd>{snapshot.engineVersion ?? "—"}</dd>
-            </div>
+            <div><dt>{t.process}</dt><dd>{snapshot.pid ? `#${snapshot.pid}` : t.notStarted}</dd></div>
+            <div><dt>{t.heartbeat}</dt><dd>{snapshot.heartbeatAgeSeconds == null ? "—" : `${snapshot.heartbeatAgeSeconds.toFixed(1)} s`}</dd></div>
+            <div><dt>{t.enabledTasks}</dt><dd>{String(tasks.filter((task) => task.enabled).length)}</dd></div>
+            <div><dt>{t.version}</dt><dd>{snapshot.engineVersion ?? "—"}</dd></div>
           </dl>
           <div className="overview-block">
             <div className="panel-title">
-              <div>
-                <h3>{t.overview}</h3>
-                <p>{t.overviewHint}</p>
-              </div>
-              <button className="link-button" onClick={() => onNavigate("tasks")}>
-                {t.manage}
-              </button>
+              <div><h3>{t.overview}</h3><p>{t.overviewHint}</p></div>
+              <button className="link-button" onClick={() => onNavigate("tasks")}>{t.manage}</button>
             </div>
             <div className="task-summary">
               {tasks.map((task) => (
@@ -2063,48 +2335,26 @@ function Dashboard({
               <small className="progress-stage" key={`${progress.taskId}:${progress.stage}:${progress.result ?? ""}`} aria-live="polite">{progress.result ? (progressCopy.results[progress.result as keyof typeof progressCopy.results] ?? progress.result) : (progressCopy.stages[progress.stage as keyof typeof progressCopy.stages] ?? progress.stage)}</small>
               <small>{progressCopy.cycles}: {progress.completedCycles} · {progressCopy.role}: {progress.role ? progressCopy[progress.role] : progressCopy.unknown} · {Math.floor(progress.taskElapsed ?? 0)}s</small>
               {progress.pauseReason && <small>{language === "zh-CN" ? "暂停原因：" : "Paused: "}{progressCopy.results[progress.pauseReason as keyof typeof progressCopy.results] ?? (progress.pauseReason === "user_paused" ? (language === "zh-CN" ? "手动暂停" : "Paused by user") : progress.pauseReason)}</small>}
-              {!progress.result && <small>{language === "zh-CN" ? "下一步：" : "Next: "}{({review_and_resume: ["检查原因后恢复任务", "Review the cause, then resume"], recover_window: ["等待窗口恢复", "Wait for window recovery"], wait_for_screen: ["等待目标画面并确认", "Wait for and confirm the expected screen"], observe_match: ["继续识别对局状态", "Continue observing the match"], recognize_and_continue: ["识别画面后继续", "Recognize the screen and continue"]}[progress.nextAction ?? "recognize_and_continue"] ?? ["等待识别结果", "Wait for recognition"])[language === "zh-CN" ? 0 : 1]}</small>}
+              {!progress.result && <small>{language === "zh-CN" ? "下一步：" : "Next: "}{({ review_and_resume: ["检查原因后恢复任务", "Review the cause, then resume"], recover_window: ["等待窗口恢复", "Wait for window recovery"], wait_for_screen: ["等待目标画面并确认", "Wait for and confirm the expected screen"], observe_match: ["继续识别对局状态", "Continue observing the match"], recognize_and_continue: ["识别画面后继续", "Recognize the screen and continue"] }[progress.nextAction ?? "recognize_and_continue"] ?? ["等待识别结果", "Wait for recognition"])[language === "zh-CN" ? 0 : 1]}</small>}
             </div>}
           </div>
         </section>
-
         <aside className="overview-side">
           <section className="panel overview-log">
             <div className="panel-title">
-              <div>
-                <h3>{t.logs}</h3>
-                <p>{t.logsHint}</p>
-              </div>
-              <button className="link-button" onClick={() => onNavigate("logs")}>
-                {t.viewLogs}
-              </button>
+              <div><h3>{t.logs}</h3><p>{t.logsHint}</p></div>
+              <button className="link-button" onClick={() => onNavigate("logs")}>{t.viewLogs}</button>
             </div>
             <ol className="log-peek">
               {logs.length ? logs.slice(-7).reverse().map((entry) => (
-                <li key={entry.id} className={`log-peek-row ${entry.level}`}>
-                  <time>{entry.at}</time>
-                  <span>{messageLanguage(entry.message, language)}</span>
-                </li>
+                <li key={entry.id} className={`log-peek-row ${entry.level}`}><time>{entry.at}</time><span>{messageLanguage(entry.message, language)}</span></li>
               )) : <li className="log-peek-empty">{t.noLogs}</li>}
             </ol>
           </section>
           <div className="overview-actions">
-            <button
-              className="primary"
-              disabled={!!pending || !["stopped", "error"].includes(state)}
-              onClick={onStart}
-            >
-              {pending === "start" ? (language === "zh-CN" ? "启动中…" : "Starting…") : t.start}
-            </button>
-            <button
-              disabled={pending === "stop" || (state === "stopped" && !pending) || state === "stopping"}
-              onClick={onStop}
-            >
-              {pending === "stop" ? (language === "zh-CN" ? "停止中…" : "Stopping…") : t.stop}
-            </button>
-            <button disabled={!!pending || state === "starting" || state === "stopping"} onClick={onRestart}>
-              {pending === "restart" ? (language === "zh-CN" ? "重启中…" : "Restarting…") : t.restart}
-            </button>
+            <button disabled={pending === "stop" || (state === "stopped" && !pending) || state === "stopping"} onClick={onStop}>{pending === "stop" ? (language === "zh-CN" ? "停止中…" : "Stopping…") : t.stop}</button>
+            <button disabled={!!pending || state === "starting" || state === "stopping"} onClick={onRestart}>{pending === "restart" ? (language === "zh-CN" ? "重启中…" : "Restarting…") : t.restart}</button>
+            <button className="primary" disabled={!!pending || !["stopped", "error"].includes(state)} onClick={onStart}>{pending === "start" ? (language === "zh-CN" ? "启动中…" : "Starting…") : t.start}</button>
           </div>
         </aside>
       </div>
@@ -2148,8 +2398,79 @@ function Tasks({
   const [overlayVisible, setOverlayVisible] = useState(false);
   const updateAutomation = (patch: Partial<Settings["automation"]>) =>
     setSettings({ ...settings, automation: { ...settings.automation, ...patch } });
+  const updateLoginRoutine = (patch: Partial<Settings["automation"]["login_routine"]>) =>
+    setSettings({
+      ...settings,
+      automation: {
+        ...settings.automation,
+        login_routine: { ...defaults.automation.login_routine, ...settings.automation.login_routine, ...patch },
+      },
+    });
   const updateJournal = (patch: Partial<JournalRunSettings>) =>
     setSettings({ ...settings, journal: { ...defaultJournalRunSettings, ...settings.journal, ...patch } });
+  const [loginAccounts, setLoginAccounts] = useState<LoginAccountList | null>(null);
+  const [loginAccountsError, setLoginAccountsError] = useState("");
+  const [loginAccountBusy, setLoginAccountBusy] = useState(false);
+  useEffect(() => {
+    if (editingTask !== "login_lobby" || !isTauri()) return;
+    let cancelled = false;
+    setLoginAccountBusy(true);
+    setLoginAccountsError("");
+    bridge.listLoginAccounts().then((list) => { if (!cancelled) setLoginAccounts(list); })
+      .catch((error) => { if (!cancelled) { setLoginAccounts(null); setLoginAccountsError(String(error)); } })
+      .finally(() => { if (!cancelled) setLoginAccountBusy(false); });
+    return () => { cancelled = true; };
+  }, [editingTask]);
+  const selectLoginAccount = async (uuid: string) => {
+    const account = loginAccounts?.accounts.find((item) => item.uuid === uuid);
+    setLoginAccountsError("");
+    try {
+      await bridge.selectLoginAccount(uuid, account?.name ?? "");
+      updateAutomation({ login_account_uuid: uuid, login_account_name: account?.name ?? "" });
+      setLoginAccounts((current) => current && { ...current, selectedUuid: uuid });
+    } catch (error) { setLoginAccountsError(String(error)); }
+  };
+  const [capturingRunKey, setCapturingRunKey] = useState(false);
+  const runKeyBtnRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => { if (editingTask !== "journal") setCapturingRunKey(false); }, [editingTask]);
+  useEffect(() => {
+    if (!capturingRunKey) return;
+    const apply = (key: string) => { updateJournal({ run_key: key }); setCapturingRunKey(false); };
+    const onKeyDown = (event: KeyboardEvent) => {
+      event.preventDefault(); event.stopPropagation();
+      const mapped = keyEventToRunKey(event);
+      if (mapped === "CANCEL") setCapturingRunKey(false);
+      else if (mapped) apply(mapped);
+    };
+    const onMouseDown = (event: MouseEvent) => {
+      if (event.button === 2) { event.preventDefault(); event.stopPropagation(); return; }
+      const mapped = mouseButtonToRunKey(event.button);
+      if (mapped) { event.preventDefault(); event.stopPropagation(); apply(mapped); return; }
+      if (event.button === 0 && !runKeyBtnRef.current?.contains(event.target as Node | null)) {
+        event.preventDefault(); setCapturingRunKey(false);
+      }
+    };
+    const suppressMouse = (event: MouseEvent) => { if (event.button >= 1) { event.preventDefault(); event.stopPropagation(); } };
+    const onContext = (event: MouseEvent) => { event.preventDefault(); event.stopPropagation(); apply("mouse_right"); };
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("mousedown", onMouseDown, true);
+    window.addEventListener("mouseup", suppressMouse, true);
+    window.addEventListener("auxclick", suppressMouse, true);
+    window.addEventListener("contextmenu", onContext, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("mousedown", onMouseDown, true);
+      window.removeEventListener("mouseup", suppressMouse, true);
+      window.removeEventListener("auxclick", suppressMouse, true);
+      window.removeEventListener("contextmenu", onContext, true);
+    };
+  }, [capturingRunKey]);
+  const selectedMap = normalizeJournalMap(settings.journal?.map);
+  const mapMeta = JOURNAL_MAPS.find((item) => item.id === selectedMap) ?? JOURNAL_MAPS[0];
+  const selectedDifficulty = normalizeJournalDifficulty(selectedMap, settings.journal?.map_difficulty);
+  const selectedRole = normalizeJournalRole(settings.journal?.role);
+  const selectedRunKey = normalizeRunKey(settings.journal?.run_key);
+  const lockedSuffix = language === "zh-CN" ? `（${labels.journalLocked}）` : ` (${labels.journalLocked})`;
   const timingFields = [
     ["screenshot_after_click_ms", labels.screenshotDelay, 0, 10000],
     ["click_after_detection_ms", labels.clickDelay, 0, 10000],
@@ -2203,16 +2524,7 @@ function Tasks({
           onClick={() => void bridge.toggleOverlay().then(setOverlayVisible).catch(() => setOverlayVisible(false))}
         >
           {t.overlayToggle}
-        </button><button
-          className="primary"
-          disabled={!enabledTasks.length || hasActiveTask || commandPending}
-          onClick={() => void startFirst()}
-        >
-          {(pendingCommand?.type === "start" || startPending) && !pendingCommand?.taskId ? (language === "zh-CN" ? "启动检查中…" : "Checking before start…") : t.startEnabled}
-        </button><button disabled={!hasActiveTask || commandPending} onClick={() => {
-          setPendingCommand({type: "stop", afterRevision: taskControlEvent.revision});
-          void onCommand(t.stopTask, {type: "stop_task"}).then(sent => { if (!sent) setPendingCommand(null); }, () => setPendingCommand(null));
-        }}>{pendingCommand?.type === "stop" ? (language === "zh-CN" ? "停止中…" : "Stopping…") : (language === "zh-CN" ? "停止任务与队列" : "Stop task and queue")}</button></div>
+        </button></div>
       </div>
       <div className="task-list">
         {tasks.map((task) => {
@@ -2292,18 +2604,111 @@ function Tasks({
               <div><section id={`editor-${task.id}`} className="task-editor panel">
               <h3>{name} · {t.edit}</h3>
               {task.id === "journal" ? <>
-                <label>{labels.journalSec}
-                  <NumberInput language={language} min="30" max="3600" step="30" value={settings.journal?.sec ?? defaultJournalRunSettings.sec} onValue={sec => updateJournal({sec})} />
+                <label>{labels.journalMap}
+                  <select value={selectedMap} onChange={(event) => {
+                    const nextMap = normalizeJournalMap(event.target.value);
+                    updateJournal({ map: nextMap, map_difficulty: normalizeJournalDifficulty(nextMap, settings.journal?.map_difficulty) });
+                  }}>
+                    {JOURNAL_MAPS.map((item) => <option key={item.id} value={item.id} disabled={!item.unlocked}>{language === "zh-CN" ? item.zh : item.en}{item.unlocked ? "" : lockedSuffix}</option>)}
+                  </select>
+                </label>
+                <label>{labels.journalMapDifficulty}
+                  <select value={selectedDifficulty} onChange={(event) => updateJournal({ map_difficulty: normalizeJournalDifficulty(selectedMap, event.target.value) })}>
+                    {mapMeta.difficulties.map((diffId) => {
+                      const diff = JOURNAL_DIFFICULTIES[diffId];
+                      const ok = mapMeta.unlocked && diff.unlocked;
+                      return <option key={diffId} value={diffId} disabled={!ok}>{language === "zh-CN" ? diff.zh : diff.en}{ok ? "" : lockedSuffix}</option>;
+                    })}
+                  </select>
+                </label>
+                <label>{labels.journalRole}
+                  <select value={selectedRole} onChange={(event) => updateJournal({ role: normalizeJournalRole(event.target.value) })}>
+                    {Object.values(JOURNAL_ROLES).map((item) => <option key={item.id} value={item.id} disabled={!item.unlocked}>{language === "zh-CN" ? item.zh : item.en}{item.unlocked ? "" : lockedSuffix}</option>)}
+                  </select>
                 </label>
                 <label>{labels.journalLoop}
-                  <NumberInput language={language} min="1" max="10" value={settings.journal?.loop ?? defaultJournalRunSettings.loop} onValue={loop => updateJournal({loop})} />
+                  <NumberInput language={language} min="0" step="1" value={settings.journal?.loop ?? defaultJournalRunSettings.loop} onValue={(loop) => updateJournal({ loop: Math.max(0, Math.floor(loop)) })} />
                 </label>
-                <div className="task-toggle"><span>{labels.journalLiveSnap}</span>
+                <div className="task-key-capture">
+                  <div className="task-key-capture-text"><span>{labels.journalRunKey}</span><small>{capturingRunKey ? labels.journalRunKeyListening : labels.journalRunKeyHint}</small></div>
+                  <div className="task-key-capture-controls">
+                    <button ref={runKeyBtnRef} type="button" className={`task-key-btn${capturingRunKey ? " is-capturing" : ""}`} aria-label={labels.journalRunKey} aria-pressed={capturingRunKey} onClick={() => setCapturingRunKey((value) => !value)}>
+                      {capturingRunKey ? labels.journalRunKeyListening : formatRunKey(selectedRunKey, language)}
+                    </button>
+                    <button type="button" className="task-key-reset" disabled={selectedRunKey === "shift"} onClick={() => updateJournal({ run_key: "shift" })}>{labels.journalRunKeyReset}</button>
+                  </div>
+                </div>
+                <div className="task-loadout-group">
+                  <span>{labels.journalLoadout}</span>
+                  <div className="task-loadout-grid">
+                    {JOURNAL_LOADOUT_ITEMS.map((item) => <label className="task-loadout-item" key={item.id}>
+                      <input type="checkbox" checked={item.lockedChecked} disabled />
+                      <span>{language === "zh-CN" ? item.zh : item.en}</span>
+                      {item.unlocked ? null : <em>{labels.journalLocked}</em>}
+                    </label>)}
+                  </div>
+                  <p>{labels.journalLoadoutHint}</p>
+                </div>
+                <div className="task-toggle">
+                  <span>{labels.journalLiveSnap}</span>
+                  <label className="switch"><input type="checkbox" aria-label={labels.journalLiveSnap} checked={settings.journal?.live_snap ?? false} onChange={(event) => updateJournal({ live_snap: event.target.checked })} /><span /></label>
+                </div>
+                <div className="task-toggle">
+                  <span>{labels.journalDisconnectGuard}</span>
                   <label className="switch">
-                    <input type="checkbox" aria-label={labels.journalLiveSnap} checked={settings.journal?.live_snap ?? false} onChange={event => updateJournal({live_snap: event.target.checked})} />
+                    <input type="checkbox" aria-label={labels.journalDisconnectGuard} checked={settings.journal?.disconnect_guard_enabled ?? true} onChange={(event) => updateJournal({ disconnect_guard_enabled: event.target.checked })} />
                     <span />
                   </label>
                 </div>
+                <div className="task-toggle">
+                  <span>{labels.journalCheckin}</span>
+                  <label className="switch">
+                    <input type="checkbox" aria-label={labels.journalCheckin} checked={settings.journal?.journal_checkin ?? true} onChange={(event) => updateJournal({ journal_checkin: event.target.checked })} />
+                    <span />
+                  </label>
+                </div>
+                <div className="task-toggle">
+                  <span>{labels.journalRewards}</span>
+                  <label className="switch">
+                    <input type="checkbox" aria-label={labels.journalRewards} checked={settings.journal?.journal_rewards ?? false} onChange={(event) => updateJournal({ journal_rewards: event.target.checked })} />
+                    <span />
+                  </label>
+                </div>
+                <div className="task-toggle">
+                  <span>{labels.journalSell}</span>
+                  <label className="switch">
+                    <input type="checkbox" aria-label={labels.journalSell} checked={settings.journal?.chapter_sell_enabled ?? false} onChange={(event) => updateJournal({ chapter_sell_enabled: event.target.checked })} />
+                    <span />
+                  </label>
+                </div>
+                {(settings.journal?.chapter_sell_enabled ?? false) && <>
+                  <label>{labels.journalSellInterval}
+                    <select value={settings.journal?.chapter_sell_interval === "every" ? "every" : "every_n"} onChange={(event) => updateJournal({ chapter_sell_interval: event.target.value === "every" ? "every" : "every_n" })}>
+                      <option value="every">{labels.journalSellEveryRound}</option>
+                      <option value="every_n">{labels.journalSellEveryN}</option>
+                    </select>
+                  </label>
+                  {(settings.journal?.chapter_sell_interval ?? "every_n") === "every_n" && <label>{labels.journalSellEveryNCount}
+                    <NumberInput language={language} min="2" max="100" step="1" value={settings.journal?.chapter_sell_every_n ?? 5} onValue={(n) => updateJournal({ chapter_sell_every_n: Math.max(2, Math.min(100, Math.floor(n))) })} />
+                  </label>}
+                  <div className="task-loadout-group">
+                    <span>{labels.journalSellQualities}</span>
+                    <div className="task-loadout-grid">
+                      {CHAPTER_SELL_QUALITIES.map((q) => {
+                        const selected = new Set(settings.journal?.chapter_sell_qualities ?? ["unique"]);
+                        return <label className="task-loadout-item" key={q.id}>
+                          <input type="checkbox" checked={selected.has(q.id)} onChange={(event) => {
+                            const next = new Set(selected);
+                            if (event.target.checked) next.add(q.id); else next.delete(q.id);
+                            updateJournal({ chapter_sell_qualities: [...next] });
+                          }} />
+                          <span>{language === "zh-CN" ? q.zh : q.en}</span>
+                        </label>;
+                      })}
+                    </div>
+                    <p>{labels.journalSellHint}</p>
+                  </div>
+                </>}
                 <p>{labels.journalRunHint}</p>
               </> : task.id === "login_lobby" ? <>
                 <label>{labels.loginPlatform}
@@ -2312,18 +2717,73 @@ function Tasks({
                     <option value="ios">{labels.ios}</option>
                   </select>
                 </label>
-                <label>{labels.loginTimeout}
-                  <NumberInput language={language} min="30" max="900" value={settings.automation.login_timeout_seconds} onValue={login_timeout_seconds => updateAutomation({login_timeout_seconds})} />
+                <label>{labels.loginAccount}
+                  <select aria-label={labels.loginAccount} value={settings.automation.login_account_uuid ?? ""} disabled={loginAccountBusy} onChange={(event) => void selectLoginAccount(event.target.value)}>
+                    <option value="">{labels.followIdvLoginDefault}</option>
+                    {(loginAccounts?.accounts ?? []).map((account) => <option key={account.uuid} value={account.uuid}>{account.name}{account.channel ? ` · ${account.channel}` : ""}</option>)}
+                  </select>
                 </label>
-                {timingFields.map(([key, label, min, max]) => <label key={key}>{label}
-                  <NumberInput language={language} min={min} max={max} value={settings.automation[key]} onValue={value => updateAutomation({[key]: value})} />
-                </label>)}
-              </> : <>
-                <div className="task-toggle"><span>{t.infiniteLoop}</span>
+                {loginAccountsError && <p role="alert">{loginAccountsError}</p>}
+                <details className="advanced-settings task-advanced">
+                  <summary>{labels.loginAdvanced}</summary>
+                  <div className="task-advanced-grid">
+                    <label>{labels.loginTimeout}
+                      <NumberInput language={language} min="30" max="900" value={settings.automation.login_timeout_seconds} onValue={login_timeout_seconds => updateAutomation({login_timeout_seconds})} />
+                    </label>
+                    {timingFields.map(([key, label, min, max]) => <label key={key}>{label}
+                      <NumberInput language={language} min={min} max={max} value={settings.automation[key]} onValue={value => updateAutomation({[key]: value})} />
+                    </label>)}
+                    <label>{labels.routineStepTimeout}
+                      <NumberInput language={language} min="5" max="120" value={settings.automation.login_routine.step_timeout_sec} onValue={step_timeout_sec => updateLoginRoutine({step_timeout_sec})} />
+                    </label>
+                  </div>
+                </details>
+                <h3>{labels.loginRoutine}</h3>
+                <p>{labels.loginRoutineHint}</p>
+                {([
+                  ["share_reward", labels.shareReward],
+                  ["daily_reward", labels.dailyReward],
+                  ["guild_checkin", labels.guildCheckin],
+                  ["store_special", labels.storeSpecial],
+                  ["battle_stats", labels.battleStats],
+                ] as const).map(([key, label]) => <div className="task-toggle" key={key}><span>{label}</span>
                   <label className="switch">
-                    <input type="checkbox" aria-label={t.infiniteLoop} checked={settings.automation[loopKey]} onChange={(event) => updateAutomation({ [loopKey]: event.target.checked })} />
+                    <input type="checkbox" aria-label={label} checked={Boolean(settings.automation.login_routine[key])} onChange={(event) => updateLoginRoutine({ [key]: event.target.checked })} />
                     <span />
                   </label>
+                </div>)}
+                {settings.automation.login_routine.battle_stats && <div className="task-toggle"><span>{labels.battleStatsAfterMatches}</span>
+                  <label className="switch">
+                    <input type="checkbox" aria-label={labels.battleStatsAfterMatches} checked={Boolean(settings.automation.login_routine.battle_stats_after_matches)} onChange={(event) => updateLoginRoutine({ battle_stats_after_matches: event.target.checked })} />
+                    <span />
+                  </label>
+                </div>}
+                {settings.automation.login_routine.share_reward && <div className="task-toggle"><span>{labels.shareMakeupCard}</span>
+                  <label className="switch">
+                    <input type="checkbox" aria-label={labels.shareMakeupCard} checked={settings.automation.login_routine.share_use_makeup_card} onChange={(event) => updateLoginRoutine({ share_use_makeup_card: event.target.checked })} />
+                    <span />
+                  </label>
+                </div>}
+                <div className="task-toggle"><span>{labels.storeAllowPurchase}</span>
+                  <label className="switch">
+                    <input type="checkbox" aria-label={labels.storeAllowPurchase} checked={settings.automation.login_routine.store_allow_purchase} onChange={(event) => updateLoginRoutine({ store_allow_purchase: event.target.checked })} />
+                    <span />
+                  </label>
+                </div>
+                <p>{labels.storeAllowPurchaseHint}</p>
+              </> : task.id === "battle_claim" ? <>
+                <div className="task-toggle"><span>{labels.battleStatsAfterMatches}</span>
+                  <label className="switch">
+                    <input type="checkbox" aria-label={labels.battleStatsAfterMatches} checked={Boolean(settings.automation.login_routine.battle_stats_after_matches)} onChange={(event) => updateLoginRoutine({ battle_stats_after_matches: event.target.checked })} />
+                    <span />
+                  </label>
+                </div>
+                <label>{labels.routineStepTimeout}
+                  <NumberInput language={language} min="5" max="120" value={settings.automation.login_routine.step_timeout_sec} onValue={step_timeout_sec => updateLoginRoutine({step_timeout_sec})} />
+                </label>
+              </> : <>
+                <div className="task-toggle"><span>{t.infiniteLoop}</span>
+                  <label className="switch"><input type="checkbox" aria-label={t.infiniteLoop} checked={settings.automation[loopKey]} onChange={(event) => updateAutomation({ [loopKey]: event.target.checked })} /><span /></label>
                 </div>
                 {task.id === "blackjack" && <label>{t.cameraScale}
                   <NumberInput language={language} min="20" max="300" value={settings.automation.camera_turn_scale_percent} onValue={camera_turn_scale_percent => updateAutomation({camera_turn_scale_percent})} />
@@ -2337,6 +2797,15 @@ function Tasks({
             </div>
           );
         })}
+      </div>
+      <div className="task-actions">
+        <button disabled={!hasActiveTask || commandPending} onClick={() => {
+          setPendingCommand({ type: "stop", afterRevision: taskControlEvent.revision });
+          onCommand(t.stopTask, { type: "stop_task" }).then((sent) => { if (!sent) setPendingCommand(null); }, () => setPendingCommand(null));
+        }}>{pendingCommand?.type === "stop" ? (language === "zh-CN" ? "停止中…" : "Stopping…") : (language === "zh-CN" ? "停止任务与队列" : "Stop task and queue")}</button>
+        <button className="primary" disabled={!enabledTasks.length || hasActiveTask || commandPending} onClick={() => void startFirst()}>
+          {(pendingCommand?.type === "start" || startPending) && !pendingCommand?.taskId ? (language === "zh-CN" ? "启动检查中…" : "Checking before start…") : t.startEnabled}
+        </button>
       </div>
     </>
   );
@@ -2441,141 +2910,115 @@ function Debug({
       appendLog("info", waitsForResult ? completed : translations[language].waitingEvent(label), "debug");
       setNotice(waitsForResult ? completed : translations[language].actionNotice(label));
     } catch (error) {
-      const message = translations[language].actionFailed(
-        label,
-        asMessage(error),
-      );
+      const message = translations[language].actionFailed(label, asMessage(error));
       appendLog("error", message, "debug");
       setNotice(language === "zh-CN" ? "操作未完成" : "Action failed", true, asMessage(error));
-    } finally {
-      setBusy(null);
-    }
+    } finally { setBusy(null); }
   };
   const sendInput = async (label: string, action: Record<string, unknown>) =>
     request(label, async () => {
-      if (!developerInputEnabled)
-        await bridge.inputTest({ type: "set_enabled", enabled: true });
+      if (!developerInputEnabled) await bridge.inputTest({ type: "set_enabled", enabled: true });
       await bridge.inputTest(action);
     });
   const dash = "—";
-  const matchReasons = windowInfo?.match_reasons?.map(
-    (reason) =>
-      t.matchReasonLabels[
-        reason as keyof typeof t.matchReasonLabels
-      ] ?? reason,
-  );
+  const matchReasons = windowInfo?.match_reasons?.map((reason) => t.matchReasonLabels[reason as keyof typeof t.matchReasonLabels] ?? reason);
+  const zh = language === "zh-CN";
   return (
     <div className="debug-page">
       {diagnosticError && (
         <section className="diagnostic-error" role="alert">
           <strong>{t.errorTitle}</strong>
           <span>{messageLanguage(diagnosticError.message ?? diagnosticError.code ?? "", language)}</span>
-          {diagnosticError.request_id && (
-            <small>
-              {t.requestId}: {diagnosticError.request_id}
-            </small>
-          )}
+          {diagnosticError.request_id && <small>{t.requestId}: {diagnosticError.request_id}</small>}
         </section>
       )}
-      <div className="debug-tabs" role="tablist" aria-label={language === "zh-CN" ? "诊断视图" : "Diagnostics views"}>
-        <button type="button" role="tab" aria-selected={tab === "capture"} className={`debug-tab${tab === "capture" ? " is-active" : ""}`} onClick={() => setTab("capture")}>{language === "zh-CN" ? "捕捉诊断" : "Capture"}</button>
-        <button type="button" role="tab" aria-selected={tab === "dev"} className={`debug-tab${tab === "dev" ? " is-active" : ""}`} onClick={() => setTab("dev")}>{language === "zh-CN" ? "开发工具" : "Developer tools"}</button>
+      <div className="debug-tabs" role="tablist" aria-label={zh ? "诊断视图" : "Diagnostics views"}>
+        <button type="button" role="tab" aria-selected={tab === "capture"} className={`debug-tab${tab === "capture" ? " is-active" : ""}`} onClick={() => setTab("capture")}>{zh ? "捕捉诊断" : "Capture"}</button>
+        <button type="button" role="tab" aria-selected={tab === "dev"} className={`debug-tab${tab === "dev" ? " is-active" : ""}`} onClick={() => setTab("dev")}>{zh ? "开发工具" : "Developer tools"}</button>
       </div>
       {tab === "capture" && <>
-      <div className="debug-toolbar">
-        <p className={`debug-status${windowInfo?.found ? " is-found" : ""}`}>
-          <i className="debug-dot" aria-hidden="true" />
-          {windowInfo ? <>
-            <b>{windowInfo.found ? t.found : t.notFound}</b>
-            <span className="debug-sep">/</span>{windowInfo.title || dash}
-            <span className="debug-sep">/</span>{[windowInfo.process_name, windowInfo.process_id && `#${windowInfo.process_id}`].filter(Boolean).join(" ") || dash}
-            <span className="debug-sep">/</span>{windowInfo.client_rect ? `${windowInfo.client_rect.width ?? "?"} × ${windowInfo.client_rect.height ?? "?"}` : dash}
-          </> : <b>{language === "zh-CN" ? "尚未检测窗口" : "No window detected"}</b>}
-        </p>
-        <div className="debug-actions">
-          <button type="button" className="ghost" disabled={Boolean(busy)} onClick={() => void request(t.detectWindow, bridge.detectWindow, true)}>{busy === t.detectWindow ? (language === "zh-CN" ? "检查中…" : "Checking…") : t.detect}</button>
-          <button type="button" className="primary" disabled={Boolean(busy)} onClick={() => void request(t.captureFrame, bridge.captureFrame, true)}>{busy === t.captureFrame ? (language === "zh-CN" ? "捕获中…" : "Capturing…") : t.capture}</button>
+        <div className="debug-toolbar">
+          <p className={`debug-status${windowInfo?.found ? " is-found" : ""}`}>
+            <i className="debug-dot" aria-hidden="true" />
+            {windowInfo ? <>
+              <b>{windowInfo.found ? t.found : t.notFound}</b>
+              <span className="debug-sep">/</span>{windowInfo.title || dash}
+              <span className="debug-sep">/</span>{[windowInfo.process_name, windowInfo.process_id && `#${windowInfo.process_id}`].filter(Boolean).join(" ") || dash}
+              <span className="debug-sep">/</span>{windowInfo.client_rect ? `${windowInfo.client_rect.width ?? "?"} × ${windowInfo.client_rect.height ?? "?"}` : dash}
+            </> : <b>{zh ? "尚未检测窗口" : "No window detected"}</b>}
+          </p>
         </div>
-      </div>
-      <section className="debug-card">
-        <div className="debug-card-head">
-          <h2>{t.preview}</h2>
-          <span>{frame ? <>{language === "zh-CN" ? "最近一帧" : "Latest frame"} <b>{frame.captured_at ?? dash}</b></> : (language === "zh-CN" ? "尚未捕获" : "No frame yet")}</span>
-        </div>
-        <div className="debug-card-body">
-          <div className={`debug-stage${frame?.imageUrl ? " has-frame" : ""}`}>
-            {frame?.imageUrl ? <img src={frame.imageUrl} alt={t.captureAlt} />
-              : frame ? <span>{frame.width} × {frame.height}<small>{frame.source ?? "unknown"} · {frame.path}</small></span>
-              : <span className="debug-empty"><b>{t.noFrame}</b><small>{language === "zh-CN" ? "捕获后在这里显示 16:9 游戏画面" : "The captured 16:9 frame appears here"}</small></span>}
+        <section className="debug-card">
+          <div className="debug-card-head">
+            <h2>{t.preview}</h2>
+            <span>{frame ? <>{zh ? "最近一帧" : "Latest frame"} <b>{frame.captured_at ?? dash}</b></> : (zh ? "尚未捕获" : "No frame yet")}</span>
           </div>
-          <aside className="debug-facts">
-            <dl><dt>{t.resolution}</dt><dd>{frame ? `${frame.width ?? "?"} × ${frame.height ?? "?"}` : dash}</dd></dl>
-            <dl><dt>{t.duration}</dt><dd>{frame?.capture_ms == null ? dash : `${frame.capture_ms.toFixed(1)} ms`}</dd></dl>
-            <dl><dt>{t.fileSize}</dt><dd>{frame?.file_size == null ? dash : `${(frame.file_size / 1024).toFixed(1)} KiB`}</dd></dl>
-            <dl><dt>{t.captureBackend}</dt><dd>{frame?.source ?? dash}</dd></dl>
-            <div className="debug-path">
-              <span>{t.filePath}</span>
-              <code>{frame?.path ?? dash}</code>
-              <div className="debug-path-actions">
-                <button type="button" disabled={!frame?.path} onClick={() => { void bridge.openScreenshotsDirectory().catch(() => undefined); }}>{language === "zh-CN" ? "打开目录" : "Open folder"}</button>
-                <button type="button" disabled={!frame?.path} onClick={() => { if (frame?.path) void navigator.clipboard?.writeText(frame.path).then(() => setNotice(language === "zh-CN" ? "路径已复制" : "Path copied")).catch(() => undefined); }}>{language === "zh-CN" ? "复制路径" : "Copy path"}</button>
+          <div className="debug-card-body">
+            <div className={`debug-stage${frame?.imageUrl ? " has-frame" : ""}`}>
+              {frame?.imageUrl ? <img src={frame.imageUrl} alt={t.captureAlt} />
+                : frame ? <span>{frame.width} × {frame.height}<small>{frame.source ?? "unknown"} · {frame.path}</small></span>
+                : <span className="debug-empty"><b>{t.noFrame}</b><small>{zh ? "捕获后在这里显示 16:9 游戏画面" : "The captured 16:9 frame appears here"}</small></span>}
+            </div>
+            <aside className="debug-facts">
+              <dl><dt>{t.resolution}</dt><dd>{frame ? `${frame.width ?? "?"} × ${frame.height ?? "?"}` : dash}</dd></dl>
+              <dl><dt>{t.duration}</dt><dd>{frame?.capture_ms == null ? dash : `${frame.capture_ms.toFixed(1)} ms`}</dd></dl>
+              <dl><dt>{t.fileSize}</dt><dd>{frame?.file_size == null ? dash : `${(frame.file_size / 1024).toFixed(1)} KiB`}</dd></dl>
+              <dl><dt>{t.captureBackend}</dt><dd>{frame?.source ?? dash}</dd></dl>
+              <div className="debug-path">
+                <span>{t.filePath}</span>
+                <code>{frame?.path ?? dash}</code>
+                <div className="debug-path-actions">
+                  <button type="button" disabled={!frame?.path} onClick={() => { void bridge.openScreenshotsDirectory().catch(() => {}); }}>{zh ? "打开目录" : "Open folder"}</button>
+                  <button type="button" disabled={!frame?.path} onClick={() => { if (frame?.path) navigator.clipboard?.writeText(frame.path).then(() => setNotice(zh ? "路径已复制" : "Path copied")).catch(() => {}); }}>{zh ? "复制路径" : "Copy path"}</button>
+                </div>
               </div>
-            </div>
-          </aside>
+            </aside>
+          </div>
+        </section>
+        <div className="debug-actions debug-page-actions">
+          <button type="button" className="ghost" disabled={Boolean(busy)} onClick={() => void request(t.detectWindow, bridge.detectWindow, true)}>{busy === t.detectWindow ? (zh ? "检查中…" : "Checking…") : t.detect}</button>
+          <button type="button" className="primary" disabled={Boolean(busy)} onClick={() => void request(t.captureFrame, bridge.captureFrame, true)}>{busy === t.captureFrame ? (zh ? "捕获中…" : "Capturing…") : t.capture}</button>
         </div>
-      </section>
-      {windowInfo && <details className="debug-drawer">
-        <summary>
-          <span className="debug-drawer-title">{t.gameWindow}</span>
-          <span className="debug-drawer-summary">{windowInfo ? [windowInfo.title || dash, [windowInfo.process_name, windowInfo.process_id && `#${windowInfo.process_id}`].filter(Boolean).join(" "), windowInfo.is_foreground == null ? "" : windowInfo.is_foreground ? t.foreground : t.background, windowInfo.client_rect ? `${windowInfo.client_rect.width ?? "?"} × ${windowInfo.client_rect.height ?? "?"}` : ""].filter(Boolean).join(" · ") : (language === "zh-CN" ? "尚未检测" : "Not detected yet")}</span>
-          <i className="debug-drawer-caret" aria-hidden="true" />
-        </summary>
-        {windowInfo && <dl className="debug-spec">
-          <div><dt>{t.title}</dt><dd>{windowInfo.title || dash}</dd></div>
-          <div><dt>{t.process}</dt><dd>{[windowInfo.process_name, windowInfo.process_id && `#${windowInfo.process_id}`].filter(Boolean).join(" ") || dash}</dd></div>
-          <div><dt>{t.className}</dt><dd>{windowInfo.class_name || dash}</dd></div>
-          <div><dt>{t.clientRect}</dt><dd>{windowInfo.client_rect ? `(${windowInfo.client_rect.left ?? "?"}, ${windowInfo.client_rect.top ?? "?"}) · ${windowInfo.client_rect.width ?? "?"} × ${windowInfo.client_rect.height ?? "?"}` : dash}</dd></div>
-          <div><dt>{t.dpi}</dt><dd>{windowInfo.dpi_scale == null ? dash : `${windowInfo.dpi_scale}×`}</dd></div>
-          <div><dt>{t.windowState}</dt><dd>{windowInfo.is_foreground == null && windowInfo.is_minimized == null ? dash : `${windowInfo.is_foreground ? t.foreground : t.background} · ${windowInfo.is_minimized ? t.minimized : t.restored}`}</dd></div>
-          <div><dt>{t.responding}</dt><dd>{windowInfo.is_responding == null ? dash : windowInfo.is_responding ? t.responsive : t.unresponsive}</dd></div>
-          <div><dt>{t.matchReasons}</dt><dd>{matchReasons?.length ? matchReasons.join(language === "zh-CN" ? "、" : ", ") : dash}</dd></div>
-          <div><dt>{t.captureBackend}</dt><dd>{windowInfo.capture_backend ?? dash}</dd></div>
-          <div><dt>{t.configuredBackend}</dt><dd>{windowInfo.capture_backend_configured ?? dash}</dd></div>
-          <div><dt>{t.captureNote}</dt><dd>{windowInfo.capture_last_error ?? dash}</dd></div>
-          <div><dt>{t.requestId}</dt><dd>{windowInfo.request_id ?? dash}</dd></div>
-        </dl>}
-      </details>}
+        {windowInfo && <details className="debug-drawer">
+          <summary>
+            <span className="debug-drawer-title">{t.gameWindow}</span>
+            <span className="debug-drawer-summary">{windowInfo ? [windowInfo.title || dash, [windowInfo.process_name, windowInfo.process_id && `#${windowInfo.process_id}`].filter(Boolean).join(" "), windowInfo.is_foreground == null ? "" : windowInfo.is_foreground ? t.foreground : t.background, windowInfo.client_rect ? `${windowInfo.client_rect.width ?? "?"} × ${windowInfo.client_rect.height ?? "?"}` : ""].filter(Boolean).join(" · ") : (zh ? "尚未检测" : "Not detected yet")}</span>
+            <i className="debug-drawer-caret" aria-hidden="true" />
+          </summary>
+          <dl className="debug-spec">
+            <div><dt>{t.title}</dt><dd>{windowInfo.title || dash}</dd></div>
+            <div><dt>{t.process}</dt><dd>{[windowInfo.process_name, windowInfo.process_id && `#${windowInfo.process_id}`].filter(Boolean).join(" ") || dash}</dd></div>
+            <div><dt>{t.className}</dt><dd>{windowInfo.class_name || dash}</dd></div>
+            <div><dt>{t.clientRect}</dt><dd>{windowInfo.client_rect ? `(${windowInfo.client_rect.left ?? "?"}, ${windowInfo.client_rect.top ?? "?"}) · ${windowInfo.client_rect.width ?? "?"} × ${windowInfo.client_rect.height ?? "?"}` : dash}</dd></div>
+            <div><dt>{t.dpi}</dt><dd>{windowInfo.dpi_scale == null ? dash : `${windowInfo.dpi_scale}×`}</dd></div>
+            <div><dt>{t.windowState}</dt><dd>{windowInfo.is_foreground == null && windowInfo.is_minimized == null ? dash : `${windowInfo.is_foreground ? t.foreground : t.background} · ${windowInfo.is_minimized ? t.minimized : t.restored}`}</dd></div>
+            <div><dt>{t.responding}</dt><dd>{windowInfo.is_responding == null ? dash : windowInfo.is_responding ? t.responsive : t.unresponsive}</dd></div>
+            <div><dt>{t.matchReasons}</dt><dd>{matchReasons?.length ? matchReasons.join(zh ? "、" : ", ") : dash}</dd></div>
+            <div><dt>{t.captureBackend}</dt><dd>{windowInfo.capture_backend ?? dash}</dd></div>
+            <div><dt>{t.configuredBackend}</dt><dd>{windowInfo.capture_backend_configured ?? dash}</dd></div>
+            <div><dt>{t.captureNote}</dt><dd>{windowInfo.capture_last_error ?? dash}</dd></div>
+            <div><dt>{t.requestId}</dt><dd>{windowInfo.request_id ?? dash}</dd></div>
+          </dl>
+        </details>}
       </>}
-      {tab === "dev" && <section className="debug-card debug-dev">
-        <div className="debug-dev-cols">
-          <div className="debug-dev-col">
-            <h3>{t.template}</h3>
-            <p>{t.templateHint}</p>
-            <div className="debug-dev-field">
-              <input value={templateName} onChange={(event) => setTemplateName(event.target.value)} placeholder={t.templatePlaceholder} aria-label={t.templatePath} />
-              <button type="button" className="primary" disabled={Boolean(busy) || !templateName.trim()} onClick={() => void request(t.testTemplateRequest, () => bridge.testTemplate(templateName.trim()))}>{t.testTemplate}</button>
-            </div>
-            {templateMatch && <div className="debug-dev-result">
-              <span>{t.result}</span>
-              <b>{templateMatch.found ? t.matched : t.unmatched}</b>
-              <span>{t.confidence} {templateMatch.confidence?.toFixed(3) ?? dash}</span>
-              <code>{templateMatch.template ?? dash}</code>
-            </div>}
+      {tab === "dev" && <section className="debug-card debug-dev"><div className="debug-dev-cols">
+        <div className="debug-dev-col">
+          <h3>{t.template}</h3><p>{t.templateHint}</p>
+          <div className="debug-dev-field">
+            <input value={templateName} onChange={(event) => setTemplateName(event.target.value)} placeholder={t.templatePlaceholder} aria-label={t.templatePath} />
+            <button type="button" className="primary" disabled={Boolean(busy) || !templateName.trim()} onClick={() => void request(t.testTemplateRequest, () => bridge.testTemplate(templateName.trim()))}>{t.testTemplate}</button>
           </div>
-          <div className="debug-dev-col">
-            <h3>{t.input}</h3>
-            <p>{t.inputHint}{developerInputEnabled ? t.enabled : t.disabled}。</p>
-            <div className="debug-dev-buttons">
-              <button type="button" disabled={Boolean(busy)} onClick={() => void sendInput(t.clickTest, { type: "click", x: 100, y: 100 })}>{t.testClick}</button>
-              <button type="button" disabled={Boolean(busy)} onClick={() => void sendInput(t.keyTest, { type: "press", key: "esc" })}>{t.testEsc}</button>
-            </div>
-            {lastPlannedAction && <div className="debug-dev-result">
-              <span>{t.lastAction}</span>
-              <code>{lastPlannedAction.action ?? dash}</code>
-            </div>}
-          </div>
+          {templateMatch && <div className="debug-dev-result"><span>{t.result}</span><b>{templateMatch.found ? t.matched : t.unmatched}</b><span>{t.confidence} {templateMatch.confidence?.toFixed(3) ?? dash}</span><code>{templateMatch.template ?? dash}</code></div>}
         </div>
-      </section>}
+        <div className="debug-dev-col">
+          <h3>{t.input}</h3><p>{t.inputHint}{developerInputEnabled ? t.enabled : t.disabled}{zh ? "。" : "."}</p>
+          <div className="debug-dev-buttons">
+            <button type="button" disabled={Boolean(busy)} onClick={() => void sendInput(t.clickTest, { type: "click", x: 100, y: 100 })}>{t.testClick}</button>
+            <button type="button" disabled={Boolean(busy)} onClick={() => void sendInput(t.keyTest, { type: "press", key: "esc" })}>{t.testEsc}</button>
+          </div>
+          {lastPlannedAction && <div className="debug-dev-result"><span>{t.lastAction}</span><code>{lastPlannedAction.action ?? dash}</code></div>}
+        </div>
+      </div></section>}
     </div>
   );
 }
@@ -2711,6 +3154,7 @@ export function SettingsPage({
   settings,
   setSettings,
   support,
+  updatePanel,
   onNotice,
   overlayState,
 }: {
@@ -2718,281 +3162,220 @@ export function SettingsPage({
   settings: Settings;
   setSettings: (value: Settings) => void;
   support: ReactNode;
+  updatePanel?: ReactNode;
   onNotice: (message: string, error?: boolean, details?: string) => void;
   overlayState?: OverlayRuntimeState | null;
 }) {
+  const zh = language === "zh-CN";
   const t = translations[language].settings;
   const [settingsActionBusy, setSettingsActionBusy] = useState(false);
   const desktopAction = async (action: () => Promise<unknown>) => {
     if (settingsActionBusy) return;
     setSettingsActionBusy(true);
-    try { await action(); } catch (error) { onNotice(language === "zh-CN" ? "操作未完成" : "Action failed", true, asMessage(error)); }
+    try { await action(); } catch (error) { onNotice(zh ? "操作未完成" : "Action failed", true, asMessage(error)); }
     finally { setSettingsActionBusy(false); }
   };
-  const updateApp = (patch: Partial<Settings["app"]>) =>
-    setSettings({ ...settings, app: { ...settings.app, ...patch } });
-  const updateEngine = (patch: Partial<Settings["engine"]>) =>
-    setSettings({ ...settings, engine: { ...settings.engine, ...patch } });
-  const updateWindow = (patch: Partial<Settings["game_window"]>) =>
-    setSettings({
-      ...settings,
-      game_window: { ...settings.game_window, ...patch },
-    });
-  const updateCapture = (patch: Partial<Settings["capture"]>) =>
-    setSettings({ ...settings, capture: { ...settings.capture, ...patch } });
-  const updateVision = (patch: Partial<Settings["vision"]>) =>
-    setSettings({ ...settings, vision: { ...settings.vision, ...patch } });
+  const updateApp = (patch: Partial<Settings["app"]>) => setSettings({ ...settings, app: { ...settings.app, ...patch } });
+  const updateEngine = (patch: Partial<Settings["engine"]>) => setSettings({ ...settings, engine: { ...settings.engine, ...patch } });
+  const updateWindow = (patch: Partial<Settings["game_window"]>) => setSettings({ ...settings, game_window: { ...settings.game_window, ...patch } });
+  const updateCapture = (patch: Partial<Settings["capture"]>) => setSettings({ ...settings, capture: { ...settings.capture, ...patch } });
+  const updateVision = (patch: Partial<Settings["vision"]>) => setSettings({ ...settings, vision: { ...settings.vision, ...patch } });
   const updateOverlay = (patch: Partial<Settings["overlay"]>) =>
-    setSettings({
-      ...settings,
-      overlay: { ...defaults.overlay, ...settings.overlay, ...patch },
-    });
+    setSettings({ ...settings, overlay: { ...defaults.overlay, ...settings.overlay, ...patch } });
   const updateHotkeys = (patch: Partial<Settings["hotkeys"]>) =>
-    setSettings({
-      ...settings,
-      hotkeys: { ...DEFAULT_HOTKEYS, ...settings.hotkeys, ...patch },
-    });
-  const overlayHotkeyWarning = overlayHotkeyConflict(settings.hotkeys);
+    setSettings({ ...settings, hotkeys: { ...DEFAULT_HOTKEYS, ...settings.hotkeys, ...patch } });
+  const hotkeyConflict = overlayHotkeyConflict(settings.hotkeys);
+  const [openGroup, setOpenGroup] = useState<string>(() => {
+    try { return localStorage.getItem("iva.settings.openGroup") ?? "appearance"; } catch { return "appearance"; }
+  });
+  const [searchQuery, setSearchQuery] = useState("");
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const groupsRef = useRef<HTMLDivElement>(null);
+  const toggleGroup = (id: string) => setOpenGroup((current) => {
+    const next = current === id ? "" : id;
+    try { localStorage.setItem("iva.settings.openGroup", next); } catch { /* ignore */ }
+    return next;
+  });
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
+        event.preventDefault(); searchInputRef.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+  useEffect(() => {
+    const rows = groupsRef.current?.querySelectorAll<HTMLElement>(".setting-row");
+    if (!rows) return;
+    const q = searchQuery.trim().toLowerCase();
+    rows.forEach((row) => { row.hidden = !!q && !(row.textContent ?? "").toLowerCase().includes(q); });
+  }, [searchQuery, openGroup]);
+  const themeLabel = settings.app.theme === "light" ? t.light : settings.app.theme === "dark" ? t.dark : t.system;
+  const overlayMode = settings.overlay?.mode ?? "sidebar";
+  const overlayModeLabel = overlayMode === "off" ? t.overlayOff : overlayMode === "corner" ? t.overlayCorner : t.overlaySidebar;
+  const captureLabel = settings.capture.backend === "auto" ? t.auto : settings.capture.backend === "wgc" ? t.windowCapture : settings.capture.backend.toUpperCase();
+  const startupCount = [settings.app.launch_on_login, settings.app.launch_engine_on_start, settings.app.idv_login_auto_clean, settings.app.prevent_system_sleep, settings.app.prevent_display_sleep].filter(Boolean).length;
+  const isGroupOpen = (id: string) => !!searchQuery.trim() || openGroup === id;
   return (
     <section className="settings-form">
-      <section className="panel">
-        <h2>{t.general}</h2>
-        <p>{t.generalHint}</p>
-        <SettingGroup>
-        <SettingRow icon="theme" title={t.theme} description={language === "zh-CN" ? "设置助手界面的外观" : "Choose the appearance of the assistant."} language={language}>
-          <select
-            value={settings.app.theme}
-            onChange={(event) =>
-              updateApp({
-                theme: event.target.value as Settings["app"]["theme"],
-              })
-            }
-          >
-            <option value="system">{t.system}</option>
-            <option value="light">{t.light}</option>
-            <option value="dark">{t.dark}</option>
-          </select>
-        </SettingRow>
-        <SettingRow icon="language" title={t.language} description={language === "zh-CN" ? "设置程序界面使用的语言" : "Choose the interface language."} language={language}>
-          <select
-            value={settings.app.language}
-            onChange={(event) =>
-              updateApp({ language: event.target.value as Language })
-            }
-          >
-            <option value="zh-CN">简体中文</option>
-            <option value="en-US">English</option>
-          </select>
-        </SettingRow>
-        <SettingRow icon="power" title={language === "zh-CN" ? "开机启动助手" : "Launch at sign-in"} description={language === "zh-CN" ? "登录 Windows 后自动启动助手" : "Start the assistant when you sign in to Windows."} language={language}>
-          <input type="checkbox" role="switch" checked={settings.app.launch_on_login} onChange={(event) => updateApp({ launch_on_login: event.target.checked })} />
-        </SettingRow>
-        <SettingRow icon="scale" title={language === "zh-CN" ? "界面缩放" : "Interface scale"} description={language === "zh-CN" ? "调整文字与控件的显示大小" : "Adjust the size of text and controls."} language={language}>
-          <select value={settings.app.ui_scale_percent} onChange={(event) => updateApp({ ui_scale_percent: Number(event.target.value) })}>{[75, 90, 100, 110, 125, 150].map((scale) => <option key={scale} value={scale}>{scale}%</option>)}</select>
-        </SettingRow>
-        <SettingRow icon="window" title={language === "zh-CN" ? "恢复窗口默认大小" : "Restore default window size"} description={language === "zh-CN" ? "恢复助手窗口为 1280 × 840，不改变界面缩放" : "Restore the assistant to 1280 × 840 without changing interface scale."} language={language}>
-          <button disabled={settingsActionBusy || !isTauri()} onClick={() => void desktopAction(bridge.resetWindowSize)}>{language === "zh-CN" ? "恢复默认" : "Restore default"}</button>
-        </SettingRow>
-        <SettingRow icon="keyboard" title={language === "zh-CN" ? "启动 / 停止引擎快捷键" : "Start / stop engine shortcut"} description={language === "zh-CN" ? "在任何窗口中使用此快捷键切换引擎状态" : "Toggle the engine from any window."} language={language}>
-          <select value={settings.app.engine_hotkey} onChange={(event) => updateApp({ engine_hotkey: event.target.value })}>{Array.from({ length: 12 }, (_, index) => `F${index + 1}`).map((key) => <option key={key} disabled={key === settings.app.recognition_hotkey || key === settings.app.floor_hotkey}>{key}</option>)}</select>
-        </SettingRow>
-        </SettingGroup>
-        <SettingGroup>
-        <h3 className="setting-group-title">{t.globalHotkeys}</h3>
-        <p className="setting-group-hint">{t.globalHotkeysHint}</p>
-        <SettingRow icon="keyboard" title={language === "zh-CN" ? "地图识别快捷键" : "Map recognition shortcut"} description={language === "zh-CN" ? "仅在游戏前台响应，保留原按键，不切走游戏焦点。先在手记中选择赛季、难度与显示方式。" : "Works only while the game is foreground; preserves game input and focus. Select the season, difficulty and display in Journal first."} language={language}>
-          <select value={settings.app.recognition_hotkey} onChange={event => updateApp({ recognition_hotkey: event.target.value })}>{[..."ABCDEFGHIJKLMNOPQRSTUVWXYZ", ...Array.from({ length: 12 }, (_, index) => `F${index + 1}`)].map(key => <option key={key} disabled={key === settings.app.engine_hotkey || key === settings.app.floor_hotkey}>{key}</option>)}</select>
-        </SettingRow>
-        <SettingRow icon="keyboard" title={language === "zh-CN" ? "楼层切换快捷键" : "Floor switching shortcut"} description={language === "zh-CN" ? "进入地图的全窗口预览后，在游戏或助手前台切换显示楼层，不操作游戏。" : "Cycle displayed floors in the full-window map preview while the game or assistant is foreground. Does not control the game."} language={language}>
-          <select value={settings.app.floor_hotkey} onChange={event => updateApp({ floor_hotkey: event.target.value })}>{[..."ABCDEFGHIJKLMNOPQRSTUVWXYZ", ...Array.from({ length: 12 }, (_, index) => `F${index + 1}`)].map(key => <option key={key} disabled={key === settings.app.engine_hotkey || key === settings.app.recognition_hotkey}>{key}</option>)}</select>
-        </SettingRow>
-        <SettingRow icon="keyboard" title={t.hotkeyStartLabel} description={t.hotkeyStartHint} language={language}>
-          <input type="text" spellCheck={false} placeholder={DEFAULT_HOTKEYS.start} value={settings.hotkeys?.start ?? DEFAULT_HOTKEYS.start} onChange={(event) => updateHotkeys({ start: event.target.value })} />
-        </SettingRow>
-        <SettingRow icon="keyboard" title={t.hotkeyStopLabel} description={t.hotkeyStopHint} language={language}>
-          <input type="text" spellCheck={false} placeholder={DEFAULT_HOTKEYS.stop} value={settings.hotkeys?.stop ?? DEFAULT_HOTKEYS.stop} onChange={(event) => updateHotkeys({ stop: event.target.value })} />
-        </SettingRow>
-        <SettingRow
-          icon="window"
-          title={t.hotkeyOverlayLabel}
-          description={<>{t.hotkeyOverlayHint}{overlayHotkeyWarning && <span className="setting-inline-note" role="alert">{t.hotkeyConflictWarning}</span>}</>}
-          language={language}
-        >
-          <input type="text" spellCheck={false} placeholder={DEFAULT_HOTKEYS.overlay_toggle} value={settings.hotkeys?.overlay_toggle ?? DEFAULT_HOTKEYS.overlay_toggle} onChange={(event) => updateHotkeys({ overlay_toggle: event.target.value })} />
-        </SettingRow>
-        <SettingRow icon="play" title={t.launch} description={language === "zh-CN" ? "打开助手时自动启动自动化引擎" : "Start the automation engine when the assistant opens."} language={language}>
-          <input
-            type="checkbox" role="switch"
-            checked={settings.app.launch_engine_on_start}
-            onChange={(event) =>
-              updateApp({ launch_engine_on_start: event.target.checked })
-            }
-          />
-        </SettingRow>
-        <SettingRow icon="moon" title={t.preventSystemSleep} description={language === "zh-CN" ? "助手打开期间阻止系统自动休眠" : "Prevent automatic system sleep while the assistant is open."} language={language}>
-          <input
-            type="checkbox" role="switch"
-            checked={settings.app.prevent_system_sleep}
-            onChange={(event) =>
-              updateApp({ prevent_system_sleep: event.target.checked })
-            }
-          />
-        </SettingRow>
-        <SettingRow icon="monitor" title={t.preventDisplaySleep} description={language === "zh-CN" ? "助手打开期间保持屏幕亮起，阻止空闲自动锁屏" : "Keep the display awake and prevent idle locking while open."} language={language}>
-          <input
-            type="checkbox" role="switch"
-            checked={settings.app.prevent_display_sleep}
-            onChange={(event) =>
-              updateApp({ prevent_display_sleep: event.target.checked })
-            }
-          />
-        </SettingRow>
-        <SettingRow icon="journal" title={t.overlayModeLabel} description={<>{t.overlayModeHint}<span className="setting-inline-note">{t.overlayStateLabel}：{overlayStateText(overlayState, settings.overlay?.mode ?? "sidebar", t)}<br />{t.overlayManualPreviewHint}</span></>} language={language}>
-          <select
-            value={settings.overlay?.mode ?? "sidebar"}
-            onChange={(event) => {
-              const mode = event.target.value as Settings["overlay"]["mode"];
-              updateOverlay({ mode });
-              void bridge.setOverlayMode(mode).catch(error =>
-                onNotice(language === "zh-CN" ? "实时日志依附设置失败" : "Live log overlay setting failed", true, asMessage(error)));
-            }}
-          >
-            <option value="off">{t.overlayOff}</option>
-            <option value="sidebar">{t.overlaySidebar}</option>
-            <option value="corner">{t.overlayCorner}</option>
-          </select>
-        </SettingRow>
-        <SettingRow icon="window" title={t.overlayInteractive} description={t.overlayInteractiveHint} language={language}>
-          <input type="checkbox" role="switch"
-            checked={settings.overlay?.interactive ?? false}
-            onChange={(event) => updateOverlay({ interactive: event.target.checked })} />
-        </SettingRow>
-        <SettingRow icon="code" title={t.developerMode} description={t.developerModeHint} language={language}>
-          <input
-            type="checkbox" role="switch"
-            checked={settings.app.developer_mode}
-            onChange={(event) =>
-              updateApp({ developer_mode: event.target.checked })
-            }
-          />
-        </SettingRow>
-        </SettingGroup>
+      <section className="settings-section" aria-labelledby="settings-general-title">
+        <h2 id="settings-general-title" className="settings-section-title">{zh ? "通用" : "General"}</h2>
+        <div className="settings-search">
+          <Icon name="search" />
+          <input ref={searchInputRef} type="search" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder={zh ? "搜索设置项，例如「主题」「快捷键」" : "Search settings, e.g. theme or shortcut"} aria-label={zh ? "搜索设置项" : "Search settings"} />
+          <kbd>Ctrl F</kbd>
+        </div>
+        <div className="settings-groups" ref={groupsRef}>
+          <CollapsibleSettingGroup id="appearance" icon="theme" title={zh ? "外观与语言" : "Appearance & language"} count={4} open={isGroupOpen("appearance")} onToggle={() => toggleGroup("appearance")} summary={`${themeLabel} · ${settings.app.language === "en-US" ? "English" : "简体中文"} · ${settings.app.ui_scale_percent}%`}>
+            <SettingRow icon="theme" title={t.theme} description={zh ? "设置助手界面的外观" : "Choose the appearance of the assistant."} language={language}>
+              <SettingSelect value={settings.app.theme} onValueChange={(value) => updateApp({ theme: value as Settings["app"]["theme"] })}>
+                <option value="system">{t.system}</option><option value="light">{t.light}</option><option value="dark">{t.dark}</option>
+              </SettingSelect>
+            </SettingRow>
+            <SettingRow icon="language" title={t.language} description={zh ? "设置程序界面使用的语言" : "Choose the interface language."} language={language}>
+              <SettingSelect value={settings.app.language} onValueChange={(value) => updateApp({ language: value as Language })}>
+                <option value="zh-CN">简体中文</option><option value="en-US">English</option>
+              </SettingSelect>
+            </SettingRow>
+            <SettingRow icon="scale" title={zh ? "界面缩放" : "Interface scale"} description={zh ? "调整文字与控件的显示大小" : "Adjust the size of text and controls."} language={language}>
+              <SettingSelect value={settings.app.ui_scale_percent} onValueChange={(value) => updateApp({ ui_scale_percent: Number(value) })}>{[75, 90, 100, 110, 125, 150].map((scale) => <option key={scale} value={scale}>{scale}%</option>)}</SettingSelect>
+            </SettingRow>
+            <SettingRow icon="window" title={zh ? "恢复窗口默认大小" : "Restore default window size"} description={zh ? "恢复助手窗口为 1280 × 840，不改变界面缩放" : "Restore the assistant to 1280 × 840 without changing interface scale."} language={language}>
+              <Button size="sm" disabled={settingsActionBusy || !isTauri()} onClick={() => void desktopAction(bridge.resetWindowSize)}>{zh ? "恢复默认" : "Restore default"}</Button>
+            </SettingRow>
+          </CollapsibleSettingGroup>
+          <CollapsibleSettingGroup id="startup" icon="power" title={zh ? "启动与运行" : "Startup & runtime"} count={5} open={isGroupOpen("startup")} onToggle={() => toggleGroup("startup")} summary={zh ? `开机启动 ${settings.app.launch_on_login ? "开" : "关"} · 已启用 ${startupCount}/5` : `Launch at sign-in ${settings.app.launch_on_login ? "on" : "off"} · ${startupCount}/5 on`}>
+            <SettingRow icon="power" title={zh ? "开机启动助手" : "Launch at sign-in"} description={zh ? "登录 Windows 后自动启动助手" : "Start the assistant when you sign in to Windows."} language={language}>
+              <Switch data-iva-control="switch" checked={settings.app.launch_on_login} onCheckedChange={(checked) => updateApp({ launch_on_login: checked })} />
+            </SettingRow>
+            <SettingRow icon="play" title={t.launch} description={zh ? "打开助手时自动启动自动化引擎" : "Start the automation engine when the assistant opens."} language={language}>
+              <Switch data-iva-control="switch" checked={settings.app.launch_engine_on_start} onCheckedChange={(checked) => updateApp({ launch_engine_on_start: checked })} />
+            </SettingRow>
+            <SettingRow icon="game" title={zh ? "自动清理残留的登录工具" : "Auto-clean leftover login tool"} description={zh ? "启动游戏前发现 IDV-LOGIN 仍在运行时，直接清理并启动，不再弹窗确认；关闭后每次启动都会先询问。" : "Clean up a running IDV-LOGIN and launch without asking; turn off to confirm each launch."} language={language}>
+              <Switch data-iva-control="switch" checked={settings.app.idv_login_auto_clean} onCheckedChange={(checked) => updateApp({ idv_login_auto_clean: checked })} />
+            </SettingRow>
+            <SettingRow icon="moon" title={t.preventSystemSleep} description={zh ? "助手打开期间阻止系统自动休眠" : "Prevent automatic system sleep while the assistant is open."} language={language}>
+              <Switch data-iva-control="switch" checked={settings.app.prevent_system_sleep} onCheckedChange={(checked) => updateApp({ prevent_system_sleep: checked })} />
+            </SettingRow>
+            <SettingRow icon="monitor" title={t.preventDisplaySleep} description={zh ? "助手打开期间保持屏幕亮起，阻止空闲自动锁屏" : "Keep the display awake and prevent idle locking while open."} language={language}>
+              <Switch data-iva-control="switch" checked={settings.app.prevent_display_sleep} onCheckedChange={(checked) => updateApp({ prevent_display_sleep: checked })} />
+            </SettingRow>
+          </CollapsibleSettingGroup>
+          <CollapsibleSettingGroup id="shortcuts" icon="keyboard" title={zh ? "全局快捷键" : "Global shortcuts"} count={6} open={isGroupOpen("shortcuts")} onToggle={() => toggleGroup("shortcuts")} summary={`${settings.app.engine_hotkey} 启停 · ${settings.app.recognition_hotkey} 地图 · ${settings.app.floor_hotkey} 楼层`}>
+            <p className="setting-group-hint">{t.globalHotkeysHint}</p>
+            <SettingRow icon="keyboard" title={zh ? "启动 / 停止引擎快捷键" : "Start / stop engine shortcut"} description={zh ? "在任何窗口中使用此快捷键切换引擎状态" : "Toggle the engine from any window."} language={language}>
+              <SettingSelect value={settings.app.engine_hotkey} onValueChange={(value) => updateApp({ engine_hotkey: value })}>{Array.from({ length: 12 }, (_, index) => `F${index + 1}`).map((key) => <option key={key} disabled={key === settings.app.recognition_hotkey || key === settings.app.floor_hotkey}>{key}</option>)}</SettingSelect>
+            </SettingRow>
+            <SettingRow icon="keyboard" title={zh ? "地图识别快捷键" : "Map recognition shortcut"} description={zh ? "仅在游戏前台响应，保留原按键，不切走游戏焦点。先在手记中选择赛季、难度与显示方式。" : "Works only while the game is foreground; preserves game input and focus. Select the season, difficulty and display in Journal first."} language={language}>
+              <SettingSelect value={settings.app.recognition_hotkey} onValueChange={(value) => updateApp({ recognition_hotkey: value })}>{[..."ABCDEFGHIJKLMNOPQRSTUVWXYZ", ...Array.from({ length: 12 }, (_, index) => `F${index + 1}`)].map((key) => <option key={key} disabled={key === settings.app.engine_hotkey || key === settings.app.floor_hotkey}>{key}</option>)}</SettingSelect>
+            </SettingRow>
+            <SettingRow icon="keyboard" title={zh ? "楼层切换快捷键" : "Floor switching shortcut"} description={zh ? "进入地图的全窗口预览后，在游戏或助手前台切换显示楼层，不操作游戏。" : "Cycle displayed floors in the full-window map preview while the game or assistant is foreground. Does not control the game."} language={language}>
+              <SettingSelect value={settings.app.floor_hotkey} onValueChange={(value) => updateApp({ floor_hotkey: value })}>{[..."ABCDEFGHIJKLMNOPQRSTUVWXYZ", ...Array.from({ length: 12 }, (_, index) => `F${index + 1}`)].map((key) => <option key={key} disabled={key === settings.app.engine_hotkey || key === settings.app.recognition_hotkey}>{key}</option>)}</SettingSelect>
+            </SettingRow>
+            <SettingRow icon="keyboard" title={t.hotkeyStartLabel} description={t.hotkeyStartHint} language={language}>
+              <Input type="text" spellCheck={false} placeholder={DEFAULT_HOTKEYS.start} value={settings.hotkeys?.start ?? DEFAULT_HOTKEYS.start} onChange={(event) => updateHotkeys({ start: event.target.value })} />
+            </SettingRow>
+            <SettingRow icon="keyboard" title={t.hotkeyStopLabel} description={t.hotkeyStopHint} language={language}>
+              <Input type="text" spellCheck={false} placeholder={DEFAULT_HOTKEYS.stop} value={settings.hotkeys?.stop ?? DEFAULT_HOTKEYS.stop} onChange={(event) => updateHotkeys({ stop: event.target.value })} />
+            </SettingRow>
+            <SettingRow icon="window" title={t.hotkeyOverlayLabel} description={<>{t.hotkeyOverlayHint}{hotkeyConflict && <span className="setting-inline-note" role="alert">{t.hotkeyConflictWarning}</span>}</>} language={language}>
+              <Input type="text" spellCheck={false} placeholder={DEFAULT_HOTKEYS.overlay_toggle} value={settings.hotkeys?.overlay_toggle ?? DEFAULT_HOTKEYS.overlay_toggle} onChange={(event) => updateHotkeys({ overlay_toggle: event.target.value })} />
+            </SettingRow>
+          </CollapsibleSettingGroup>
+          <CollapsibleSettingGroup id="overlay" icon="monitor" title={zh ? "实时日志浮层" : "Live log overlay"} count={3} open={isGroupOpen("overlay")} onToggle={() => toggleGroup("overlay")} summary={`${overlayModeLabel} · ${(settings.overlay?.always_on_top ?? true) ? (zh ? "始终置顶" : "always on top") : (zh ? "不置顶" : "not on top")}`}>
+            <SettingRow icon="journal" title={t.overlayModeLabel} description={<>{t.overlayModeHint}<span className="setting-inline-note">{t.overlayStateLabel}{zh ? "：" : ": "}{overlayStateText(overlayState, settings.overlay?.mode, t)}<br />{t.overlayManualPreviewHint}</span></>} language={language}>
+              <SettingSelect value={overlayMode} onValueChange={(value) => {
+                const mode = value as Settings["overlay"]["mode"];
+                updateOverlay({ mode });
+                void bridge.setOverlayMode(mode).catch((error) => onNotice(zh ? "实时日志依附设置失败" : "Live log overlay setting failed", true, asMessage(error)));
+              }}>
+                <option value="off">{t.overlayOff}</option><option value="sidebar">{t.overlaySidebar}</option><option value="corner">{t.overlayCorner}</option>
+              </SettingSelect>
+            </SettingRow>
+            <SettingRow icon="window" title={t.overlayInteractive} description={t.overlayInteractiveHint} language={language}>
+              <Switch data-iva-control="switch" checked={settings.overlay?.interactive ?? false} onCheckedChange={(checked) => updateOverlay({ interactive: checked })} />
+            </SettingRow>
+            <SettingRow icon="window" title={t.overlayAlwaysOnTop} description={t.overlayAlwaysOnTopHint} language={language}>
+              <Switch data-iva-control="switch" checked={settings.overlay?.always_on_top ?? true} onCheckedChange={(checked) => updateOverlay({ always_on_top: checked })} />
+            </SettingRow>
+          </CollapsibleSettingGroup>
+          <CollapsibleSettingGroup id="window" icon="window" title={zh ? "游戏窗口" : "Game window"} count={6} open={isGroupOpen("window")} onToggle={() => toggleGroup("window")} summary={`${settings.game_window.resolution.replace("x", " × ")} · ${t.windowPositions[settings.game_window.position]} · ${settings.game_window.borderless_layout ? (zh ? "无边框" : "borderless") : (zh ? "窗口化" : "windowed")}`}>
+            <SettingRow icon="resolution" title={t.windowResolution} description={zh ? "开启引擎时应用；单独启动游戏不应用" : "Apply when the engine is enabled, not when launching the game alone."} language={language}>
+              <SettingSelect value={settings.game_window.resolution} onValueChange={(value) => updateWindow({ resolution: value as Settings["game_window"]["resolution"] })}>
+                {["2560x1440", "1920x1080", "1600x900", "1280x720"].map((value) => <option key={value} value={value}>{value.replace("x", " × ")}</option>)}
+              </SettingSelect>
+            </SettingRow>
+            <SettingRow icon="position" title={t.windowPosition} description={zh ? "开启引擎时应用；单独启动游戏不改变位置" : "Apply when the engine is enabled; game launch alone preserves placement."} language={language}>
+              <SettingSelect value={settings.game_window.position} onValueChange={(value) => updateWindow({ position: value as Settings["game_window"]["position"] })}>
+                {Object.entries(t.windowPositions).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </SettingSelect>
+            </SettingRow>
+            <SettingRow icon="window" title={t.borderlessLayout} description={t.borderlessLayoutHint} language={language}>
+              <Switch data-iva-control="switch" checked={settings.game_window.borderless_layout} onCheckedChange={(checked) => updateWindow({ borderless_layout: checked })} />
+            </SettingRow>
+            <SettingRow icon="window" title={t.alwaysOnTop} description={t.alwaysOnTopHint} language={language}>
+              <Switch data-iva-control="switch" checked={settings.game_window.always_on_top} onCheckedChange={(checked) => updateWindow({ always_on_top: checked })} />
+            </SettingRow>
+            <SettingRow icon="play" title={t.focusGameOnStart} description={t.focusGameOnStartHint} language={language}>
+              <Switch data-iva-control="switch" checked={settings.game_window.focus_game_on_start ?? true} onCheckedChange={(checked) => updateWindow({ focus_game_on_start: checked })} />
+            </SettingRow>
+            <SettingRow icon="position" title={t.refocusGameWhenRunning} description={t.refocusGameWhenRunningHint} language={language}>
+              <Switch data-iva-control="switch" checked={settings.game_window.refocus_game_when_running ?? true} onCheckedChange={(checked) => updateWindow({ refocus_game_when_running: checked })} />
+            </SettingRow>
+          </CollapsibleSettingGroup>
+          <CollapsibleSettingGroup id="capture" icon="camera" title={zh ? "捕捉与识别" : "Capture & recognition"} count={3} open={isGroupOpen("capture")} onToggle={() => toggleGroup("capture")} summary={`${captureLabel} · ${settings.engine.heartbeat_interval_seconds}s · ${settings.engine.memory_protection ? (zh ? "内存保护开" : "memory guard on") : (zh ? "内存保护关" : "memory guard off")}`}>
+            <SettingRow icon="camera" title={t.captureBackend} description={zh ? "选择游戏画面的截图方式" : "Choose how game frames are captured."} language={language}>
+              <SettingSelect value={settings.capture.backend} onValueChange={(value) => updateCapture({ backend: value })}>
+                <option value="auto">{t.auto}</option><option value="wgc">{t.windowCapture}</option><option value="dxcam">DXcam</option><option value="mss">MSS</option>
+              </SettingSelect>
+            </SettingRow>
+            <SettingRow icon="clock" title={t.heartbeat} description={zh ? "检测自动化引擎连接状态的时间间隔" : "Interval between engine connection checks."} language={language}>
+              <NumberInput language={language} min="0.5" step="0.5" value={settings.engine.heartbeat_interval_seconds} onValue={(heartbeat_interval_seconds) => updateEngine({ heartbeat_interval_seconds })} />
+            </SettingRow>
+            <SettingRow icon="memory" title={t.memoryProtection} description={zh ? "自动检测电脑总内存占用，超过 90% 时清理未使用缓存，可能略微影响脚本速度" : "Monitor total system memory; above 90%, release unused caches. This may briefly slow automation."} language={language}>
+              <Switch data-iva-control="switch" checked={settings.engine.memory_protection} onCheckedChange={(checked) => updateEngine({ memory_protection: checked })} />
+            </SettingRow>
+          </CollapsibleSettingGroup>
+          <CollapsibleSettingGroup id="diagnostics" icon="logFolder" title={zh ? "数据与诊断" : "Data & diagnostics"} count={4} open={isGroupOpen("diagnostics")} onToggle={() => toggleGroup("diagnostics")} summary={`${zh ? "日志 7 天 · 截图 3 天" : "logs 7 days · shots 3 days"} · ${settings.debug.save_failure_screenshots ? (zh ? "失败留图开" : "failure frames on") : (zh ? "失败留图关" : "failure frames off")}`}>
+            <SettingRow icon="screenshots" title={zh ? "任务失败时保存游戏画面" : "Save game frames on task failure"} description={zh ? "默认开启，仅保存 WGC 游戏窗口画面，最多 20 张、共 100 MiB。可能包含昵称或聊天，也可能早于失败；其他捕捉后端不自动留图。导出需另行选择。" : "On by default for WGC game-window frames, up to 20 images / 100 MiB. May include names or chat and predate the failure. Other backends do not save automatic images; export requires separate selection."} language={language}>
+              <Switch data-iva-control="switch" checked={settings.debug.save_failure_screenshots} onCheckedChange={(checked) => setSettings({ ...settings, debug: { ...settings.debug, save_failure_screenshots: checked } })} />
+            </SettingRow>
+            <SettingRow icon="logFolder" title={zh ? "日志文件" : "Log files"} description={zh ? "完整运行日志保留 7 天，可打开目录查看" : "Full runtime logs are retained for 7 days. Open the folder to inspect them."} language={language}>
+              <Button size="sm" disabled={settingsActionBusy} onClick={() => void desktopAction(() => bridge.openLogsDirectory())}>{zh ? "打开日志目录" : "Open logs folder"}</Button>
+            </SettingRow>
+            <SettingRow icon="screenshots" title={zh ? "截图文件" : "Screenshot files"} description={zh ? "识图、调试和失败截图保留 3 天；导出诊断包时可选择追加历史会话。" : "Recognition, debug and failure images are retained for 3 days. Historical sessions can be selected when exporting diagnostics."} language={language}>
+              <Button size="sm" disabled={settingsActionBusy} onClick={() => void desktopAction(() => bridge.openScreenshotsDirectory())}>{zh ? "打开截图目录" : "Open screenshots folder"}</Button>
+            </SettingRow>
+            <SettingRow icon="threshold" title={t.threshold} description={zh ? "仅用于开发者模板诊断，不影响任务内的识别规则" : "Used for template diagnostics only; task recognition rules are unchanged."} language={language}>
+              <NumberInput language={language} min="0" max="1" step="0.01" value={settings.vision.template_threshold} onValue={(template_threshold) => updateVision({ template_threshold })} />
+            </SettingRow>
+          </CollapsibleSettingGroup>
+          <CollapsibleSettingGroup id="advanced" icon="code" title={zh ? "高级" : "Advanced"} count={4} open={isGroupOpen("advanced")} onToggle={() => toggleGroup("advanced")} summary={`${zh ? "窗口匹配" : "window match"} · ${settings.app.developer_mode ? (zh ? "开发者模式开" : "developer mode on") : (zh ? "开发者模式关" : "developer mode off")}`}>
+            <SettingRow icon="search" title={t.titleKeywords} description={zh ? "用于查找游戏窗口，多个关键词用逗号分隔" : "Find the game window using comma-separated title keywords."} language={language}>
+              <KeywordsInput value={settings.game_window.title_contains} onValue={(title_contains) => updateWindow({ title_contains })} placeholder="第五人格，Identity V" />
+            </SettingRow>
+            <SettingRow icon="process" title={t.processNames} description={zh ? "用于识别游戏进程，多个名称用逗号分隔" : "Identify game processes using comma-separated names."} language={language}>
+              <KeywordsInput value={settings.game_window.process_names} onValue={(process_names) => updateWindow({ process_names })} placeholder="dwrg.exe，IdentityV.exe" />
+            </SettingRow>
+            <SettingRow icon="classes" title={t.classNames} description={zh ? "可选窗口类名；留空使用默认识别" : "Optional window classes. Leave empty for default detection."} language={language}>
+              <KeywordsInput value={settings.game_window.class_names} onValue={(class_names) => updateWindow({ class_names })} />
+            </SettingRow>
+            <SettingRow icon="code" title={t.developerMode} description={t.developerModeHint} language={language}>
+              <Switch data-iva-control="switch" checked={settings.app.developer_mode} onCheckedChange={(checked) => updateApp({ developer_mode: checked })} />
+            </SettingRow>
+          </CollapsibleSettingGroup>
+        </div>
       </section>
-      <details className="advanced-settings"><summary>{language === "zh-CN" ? "高级设置 · 游戏窗口 / 捕捉 / 识别诊断" : "Advanced · window / capture / diagnostics"}</summary>
-      <section className="panel developer-panel">
-        <h2>{t.gameWindow}</h2>
-        <p>{t.gameWindowHint}</p>
-        <SettingGroup>
-        <SettingRow icon="resolution" title={t.windowResolution} description={language === "zh-CN" ? "开启引擎时应用；单独启动游戏不应用" : "Apply when the engine is enabled, not when launching the game alone."} language={language}>
-          <select value={settings.game_window.resolution} onChange={(event) => updateWindow({ resolution: event.target.value as Settings["game_window"]["resolution"] })}>
-            {["2560x1440", "1920x1080", "1600x900", "1280x720"].map((value) => <option key={value} value={value}>{value.replace("x", " × ")}</option>)}
-          </select>
-        </SettingRow>
-        <SettingRow icon="position" title={t.windowPosition} description={language === "zh-CN" ? "开启引擎时应用；单独启动游戏不改变位置" : "Apply when the engine is enabled; game launch alone preserves placement."} language={language}>
-          <select value={settings.game_window.position} onChange={(event) => updateWindow({ position: event.target.value as Settings["game_window"]["position"] })}>
-            {Object.entries(t.windowPositions).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-          </select>
-        </SettingRow>
-        <SettingRow icon="window" title={t.borderlessLayout} description={t.borderlessLayoutHint} language={language}>
-          <input type="checkbox" role="switch"
-            checked={settings.game_window.borderless_layout}
-            onChange={(event) => updateWindow({ borderless_layout: event.target.checked })} />
-        </SettingRow>
-        <SettingRow icon="window" title={t.alwaysOnTop} description={t.alwaysOnTopHint} language={language}>
-          <input type="checkbox" role="switch"
-            checked={settings.game_window.always_on_top}
-            onChange={(event) => updateWindow({ always_on_top: event.target.checked })} />
-        </SettingRow>
-        <SettingRow icon="play" title={t.focusGameOnStart} description={t.focusGameOnStartHint} language={language}>
-          <input type="checkbox" role="switch"
-            checked={settings.game_window.focus_game_on_start}
-            onChange={(event) => updateWindow({ focus_game_on_start: event.target.checked })} />
-        </SettingRow>
-        <SettingRow icon="position" title={t.refocusGameWhenRunning} description={t.refocusGameWhenRunningHint} language={language}>
-          <input type="checkbox" role="switch"
-            checked={settings.game_window.refocus_game_when_running ?? true}
-            onChange={(event) => updateWindow({ refocus_game_when_running: event.target.checked })} />
-        </SettingRow>
-        <SettingRow icon="window" title={t.overlayAlwaysOnTop} description={t.overlayAlwaysOnTopHint} language={language}>
-          <input type="checkbox" role="switch"
-            checked={settings.overlay?.always_on_top ?? true}
-            onChange={(event) => updateOverlay({ always_on_top: event.target.checked })} />
-        </SettingRow>
-        <SettingRow icon="search" title={t.titleKeywords} description={language === "zh-CN" ? "用于查找游戏窗口，多个关键词用逗号分隔" : "Find the game window using comma-separated title keywords."} language={language}>
-          <KeywordsInput
-            value={settings.game_window.title_contains}
-            onValue={title_contains => updateWindow({title_contains})}
-            placeholder="第五人格，Identity V"
-          />
-        </SettingRow>
-        <SettingRow icon="process" title={t.processNames} description={language === "zh-CN" ? "用于识别游戏进程，多个名称用逗号分隔" : "Identify game processes using comma-separated names."} language={language}>
-          <KeywordsInput
-            value={settings.game_window.process_names}
-            onValue={process_names => updateWindow({process_names})}
-            placeholder="dwrg.exe，IdentityV.exe"
-          />
-        </SettingRow>
-        <SettingRow icon="classes" title={t.classNames} description={language === "zh-CN" ? "可选窗口类名；留空使用默认识别" : "Optional window classes. Leave empty for default detection."} language={language}>
-          <KeywordsInput value={settings.game_window.class_names} onValue={class_names => updateWindow({class_names})} />
-        </SettingRow>
-        </SettingGroup>
-      </section>
-      <section className="panel developer-panel">
-        <h2>{t.engineCapture}</h2>
-        <p>{t.engineCaptureHint}</p>
-        <SettingGroup>
-        <SettingRow icon="clock" title={t.heartbeat} description={language === "zh-CN" ? "检测自动化引擎连接状态的时间间隔" : "Interval between engine connection checks."} language={language}>
-          <NumberInput language={language}
-            min="0.5"
-            step="0.5"
-            value={settings.engine.heartbeat_interval_seconds}
-            onValue={heartbeat_interval_seconds => updateEngine({heartbeat_interval_seconds})}
-          />
-        </SettingRow>
-        <SettingRow icon="camera" title={t.captureBackend} description={language === "zh-CN" ? "选择游戏画面的截图方式" : "Choose how game frames are captured."} language={language}>
-          <select
-            value={settings.capture.backend}
-            onChange={(event) => updateCapture({ backend: event.target.value })}
-          >
-            <option value="auto">{t.auto}</option>
-            <option value="wgc">{t.windowCapture}</option>
-            <option value="dxcam">DXcam</option>
-            <option value="mss">MSS</option>
-          </select>
-        </SettingRow>
-        <SettingRow icon="memory" title={t.memoryProtection} description={language === "zh-CN" ? "自动检测电脑总内存占用，超过 90% 时清理未使用缓存，可能略微影响脚本速度" : "Monitor total system memory; above 90%, release unused caches. This may briefly slow automation."} language={language}>
-          <input
-            type="checkbox" role="switch"
-            checked={settings.engine.memory_protection}
-            onChange={(event) =>
-              updateEngine({ memory_protection: event.target.checked })
-            }
-          />
-        </SettingRow>
-        </SettingGroup>
-      </section>
-      <section className="panel developer-panel">
-        <h2>{t.recognition}</h2>
-        <SettingGroup>
-        <SettingRow icon="screenshots" title={language === "zh-CN" ? "任务失败时保存游戏画面" : "Save game frames on task failure"} description={language === "zh-CN" ? "默认开启，仅保存 WGC 游戏窗口画面，最多 20 张、共 100 MiB。可能包含昵称或聊天，也可能早于失败；其他捕捉后端不自动留图。导出需另行选择。" : "On by default for WGC game-window frames, up to 20 images / 100 MiB. May include names or chat and predate the failure. Other backends do not save automatic images; export requires separate selection."} language={language}>
-          <input type="checkbox" checked={settings.debug.save_failure_screenshots} onChange={event => setSettings({...settings, debug: {...settings.debug, save_failure_screenshots: event.target.checked}})} />
-        </SettingRow>
-        <SettingRow icon="logFolder" title={language === "zh-CN" ? "日志文件" : "Log files"} description={language === "zh-CN" ? "完整运行日志保留 7 天，可打开目录查看" : "Full runtime logs are retained for 7 days. Open the folder to inspect them."} language={language}><button disabled={settingsActionBusy} onClick={() => void desktopAction(() => bridge.openLogsDirectory())}>{language === "zh-CN" ? "打开日志目录" : "Open logs folder"}</button></SettingRow>
-        <SettingRow icon="screenshots" title={language === "zh-CN" ? "截图文件" : "Screenshot files"} description={language === "zh-CN" ? "识图、调试和失败截图保留 3 天；导出诊断包时可选择追加历史会话。" : "Recognition, debug and failure images are retained for 3 days. Historical sessions can be selected when exporting diagnostics."} language={language}><button disabled={settingsActionBusy} onClick={() => void desktopAction(() => bridge.openScreenshotsDirectory())}>{language === "zh-CN" ? "打开截图目录" : "Open screenshots folder"}</button></SettingRow>
-        <SettingRow icon="threshold" title={t.threshold} description={language === "zh-CN" ? "仅用于开发者模板诊断，不影响任务内的识别规则" : "Used for template diagnostics only; task recognition rules are unchanged."} language={language}>
-          <NumberInput language={language}
-            min="0"
-            max="1"
-            step="0.01"
-            value={settings.vision.template_threshold}
-            onValue={template_threshold => updateVision({template_threshold})}
-          />
-        </SettingRow>
-        </SettingGroup>
+      {updatePanel}
+      <section className="settings-section" aria-labelledby="settings-backup-title">
+        <h2 id="settings-backup-title" className="settings-section-title">{zh ? "备份与诊断" : "Backup & diagnostics"}</h2>
         {support}
       </section>
-      </details>
-      <About language={language} />
+      <section className="settings-section" aria-labelledby="settings-about-title">
+        <h2 id="settings-about-title" className="settings-section-title">{zh ? "关于" : "About"}</h2>
+        <About language={language} />
+      </section>
     </section>
   );
 }

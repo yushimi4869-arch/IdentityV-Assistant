@@ -184,3 +184,4 @@ def main(config_path: Path) -> int:
     except Exception as error:
         emit("error", message=str(error))
         return 1
+

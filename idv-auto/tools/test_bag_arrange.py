@@ -3,7 +3,7 @@
 
 ═══ 为什么要这个文件（2026-10-21 真机事故，亏了 25000 墨迹） ═══
 
-主人原话（需求源头）：
+用户原话（需求源头）：
 
     「背包-看左侧槽位和顺序-点击该道具可收回背包-拖动该道具可改变位置-
       右侧界面的仓库有三个分类：全部、道具、辞章。你要选中道具-
@@ -216,9 +216,9 @@ class PlanBagTests(unittest.TestCase):
 
 
 class ClearExtraTests(unittest.TestCase):
-    """★★ 主人 2026-10-21 拍板：**只带前两件，其他撤掉**。
+    """★★ 用户 2026-10-21 拍板：**只带前两件，其他撤掉**。
 
-    主人原话：「你槽位都带满了，你只需要带前面两个就行了，其他撤掉，带了也出不来，浪费了」
+    用户原话：「你槽位都带满了，你只需要带前面两个就行了，其他撤掉，带了也出不来，浪费了」
     随后澄清（这句才是**真实理由**）：
       「我这里的'带了也出不来，浪费了'的意思是，**目前我们脚本还不具备跑完一局的能力**，
         你带进去不就浪费了吗」
@@ -421,7 +421,7 @@ class PageKindTests(unittest.TestCase):
         self.assertNotEqual(tuple(loadout.SLOT_DY), tuple(loadout.BAG_DY[0]))
 
     def test_bag_slot_centers_are_left_to_right_top_to_bottom(self):
-        """主人原话：顺序 = **从左到右、从上到下**。"""
+        """用户原话：顺序 = **从左到右、从上到下**。"""
         c = loadout.bag_slot_centers((575.5, 290.75))
         self.assertEqual(len(c), 6)
         row0, row1 = c[:3], c[3:]

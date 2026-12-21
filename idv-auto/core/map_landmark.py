@@ -1,4 +1,4 @@
-"""同帧定位室外地图。入口 4 已由主人确认；喷泉只用作配准锚。
+"""同帧定位室外地图。入口 4 已由用户确认；喷泉只用作配准锚。
 
 输入为 1920x1080 真彩 BGR。世界图幅会在两次开图之间平移，所以目标
 始终由当前帧的两个独立锚估出，不复用上一次开图的屏幕坐标。
@@ -223,6 +223,54 @@ class MapLandmarkReader:
             return out
         out.update(found=True, offset=(dx, dy), target=target,
                    reason="双锚同帧平移一致")
+        return out
+
+    def probe_anchor(self, frame, name=None):
+        """**单锚探针**：只回答「这个锚本帧在哪、响应多少、峰有多独特」。
+
+        ★ 2026-12-20（b43）：给「相对定位的绝对再对齐」用 —— 相对模式（b42）不读
+          任何装饰锚，但**每次开图首读需要一个绝对参考**把漂移的 base 拽回来；
+          雪天版地图上「右墙双门形」这个**结构**锚仍然达标（12-19/12-20 真机日志里
+          失败原因永远只报喷泉，而 `read()` 的 `first_fail` 取**配置顺序第一个**
+          不达标的锚 ⇒ 右墙从未掉过阈值）。
+        ⚠️ 本方法**不做任何证据链裁决**：双锚一致 / pin / solo 仍由 `read()` 独家负责，
+           这里一个字都不改它。调用方（`core/entry_node.py`）自己加两道闸
+           （响应阈值 + 峰−次峰下限、按锚反推的玩家 base 合法范围）。
+        ⚠️ 不改 `read()` 的行为 ⇒ 现有回归一个都不会红。
+        """
+        out = dict(found=False, name=name, score=0.0, threshold=0.0, offset=None,
+                   margin=0.0, top_left=None, reason="")
+        if frame is None or frame.shape[:2] != (1080, 1920):
+            out["reason"] = "入口地图仅标定 1920x1080 真彩帧"
+            return out
+        try:
+            templates = self._load()
+        except (OSError, ValueError, cv2.error) as exc:
+            out["reason"] = "地标模板不可用：%s" % exc
+            return out
+        picked = None
+        for spec, template in templates:
+            if name is None or spec.get("name") == name:
+                picked = (dict(spec), template)
+                break
+        if picked is None:
+            out["reason"] = "未配置名为 %s 的锚" % name
+            return out
+        spec, template = picked
+        x1, y1, x2, y2 = self.cfg.get("landmark_roi", (590, 130, 1660, 940))
+        gray = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+        if template.shape[0] > gray.shape[0] or template.shape[1] > gray.shape[1]:
+            out["reason"] = "地标模板大于搜索区域"
+            return out
+        response = cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED)
+        peak_pos = np.unravel_index(int(response.argmax()), response.shape)
+        score = float(response[peak_pos])
+        px, py = int(peak_pos[1]) + x1, int(peak_pos[0]) + y1
+        bx, by = spec["base_xy"]
+        out.update(found=True, name=spec.get("name"), score=score,
+                   threshold=float(spec["threshold"]), offset=(px - bx, py - by),
+                   margin=self._peak_margin(response, peak_pos), top_left=(px, py),
+                   reason="")
         return out
 
     def resolve(self, frame, map_view=None, base_point=None):

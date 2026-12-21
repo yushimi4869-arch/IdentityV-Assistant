@@ -105,19 +105,30 @@ class CaptureManager:
             errors.append(f"{self.backend_name}: {primary_error}")
             if self.backend_name == "wgc":
                 self._warn_overlay_fallback(errors)
-            if self.config.backend == "auto":
+            choices = self._choices()
+            if len(choices) > 1:
+                # WGC can be preferred ahead of an explicitly configured backend
+                # in corner overlay mode, and its constructor can succeed while
+                # the first real capture fails (e.g. "Failed to convert item to
+                # GraphicsCaptureItem" inside a child session).  Fall through to
+                # the remaining choices whenever one exists, not only for
+                # backend="auto", otherwise an explicit mss/dxcam configuration
+                # would be blocked by a broken WGC attempt.
                 # Release the failed backend (a resident WGC stream) before it is
                 # replaced, so no background capture session survives the fallback.
                 self._close_backend(self.backend)
                 self.backend = None
-                choices = self._choices()
                 start = choices.index(self.backend_name) + 1 if self.backend_name in choices else 0
                 for name in choices[start:]:
                     try:
                         self.backend = self._create_backend(name)
                         self.backend_name = name
                         frame = self.backend.capture(region, hwnd)
-                        self.last_error = "; ".join(errors)
+                        # A successful fallback means capture is healthy. Keep
+                        # the failed-backend detail out of last_error so the
+                        # UI/heartbeat does not keep showing a resolved WGC
+                        # error after frames are already coming from MSS.
+                        self.last_error = None
                         return self._remember(frame, hwnd)
                     except Exception as fallback_error:
                         self._close_backend(self.backend)
@@ -128,3 +139,4 @@ class CaptureManager:
                 raise RuntimeError("all capture backends failed: " + self.last_error) from primary_error
             self.last_error = errors[0]
             raise
+

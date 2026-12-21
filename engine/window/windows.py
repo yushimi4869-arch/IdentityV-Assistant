@@ -24,6 +24,9 @@ _window_enum_proc = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(
 class WindowsWindowManager(WindowManager):
     """Win32 implementation using only visible top-level windows."""
 
+    # Assistant top-level windows share this title prefix (main window, live log).
+    _OWN_WINDOW_TITLES = ("Identity V Assistant",)
+
     def __init__(self, config: WindowConfig) -> None:
         self.config = config
         self._window: WindowInfo | None = None
@@ -301,6 +304,22 @@ class WindowsWindowManager(WindowManager):
         self._response_cache[hwnd] = (process_id, now, responding)
         return responding
 
+    def _window_title(self, hwnd: int) -> str:
+        user32 = self._user32
+        if not user32:
+            return ""
+        length = int(user32.GetWindowTextLengthW(hwnd) or 0)
+        buffer = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buffer, len(buffer))
+        return buffer.value
+
+    def _is_own_window(self, hwnd: int) -> bool:
+        try:
+            title = self._window_title(hwnd)
+        except Exception:
+            return False
+        return any(title.startswith(prefix) for prefix in self._OWN_WINDOW_TITLES)
+
     def bring_to_front(self) -> None:
         """Restore and activate the game window, with the standard Win32 fallbacks.
 
@@ -321,26 +340,68 @@ class WindowsWindowManager(WindowManager):
             return
 
         foreground = user32.GetForegroundWindow()
-        current_thread = (
-            int(self._kernel32.GetCurrentThreadId()) if self._kernel32 else 0
-        )
-        foreground_thread = 0
-        if foreground:
-            foreground_thread = int(
-                user32.GetWindowThreadProcessId(foreground, None) or 0
-            )
-        attached = False
-        if current_thread and foreground_thread and current_thread != foreground_thread:
-            attached = bool(
-                user32.AttachThreadInput(current_thread, foreground_thread, True)
-            )
+        minimized_own: list[int] = []
         try:
-            if user32.SetForegroundWindow(hwnd):
-                return
+            if foreground and foreground != hwnd:
+                # A child-session shell may leave several console/terminal windows
+                # stacked above the game.  Minimize the foreground blockers in a
+                # short loop instead of only the first one; SetForegroundWindow is
+                # refused while any of them owns the foreground lock.
+                #
+                # D006: the assistant's own window is put aside only once and is
+                # restored without activation right afterwards.  Leaving it
+                # minimized pushed its rect to (-32000, -32000) and broke every
+                # UIA rectangle the shell matched by screen coordinates.
+                restore_own = bool(
+                    getattr(getattr(self, "config", None), "focus_restore_own_windows", True)
+                )
+                for _ in range(8):
+                    own = restore_own and self._is_own_window(foreground)
+                    try:
+                        user32.ShowWindow(foreground, 6)  # SW_MINIMIZE
+                    except Exception:
+                        break
+                    if own:
+                        minimized_own.append(foreground)
+                        break
+                    foreground = user32.GetForegroundWindow()
+                    if not foreground or foreground == hwnd:
+                        break
+                self._restore_own_windows(minimized_own)
+                if user32.SetForegroundWindow(hwnd):
+                    return
+            current_thread = (
+                int(self._kernel32.GetCurrentThreadId()) if self._kernel32 else 0
+            )
+            foreground_thread = 0
+            if foreground:
+                foreground_thread = int(
+                    user32.GetWindowThreadProcessId(foreground, None) or 0
+                )
+            attached = False
+            if current_thread and foreground_thread and current_thread != foreground_thread:
+                attached = bool(
+                    user32.AttachThreadInput(current_thread, foreground_thread, True)
+                )
+            try:
+                if user32.SetForegroundWindow(hwnd):
+                    return
+            finally:
+                if attached:
+                    user32.AttachThreadInput(current_thread, foreground_thread, False)
+            user32.SwitchToThisWindow(hwnd, True)
         finally:
-            if attached:
-                user32.AttachThreadInput(current_thread, foreground_thread, False)
-        user32.SwitchToThisWindow(hwnd, True)
+            self._restore_own_windows(minimized_own)
+
+    def _restore_own_windows(self, hwnds: list[int]) -> None:
+        if not hwnds or not self._user32:
+            return
+        for hwnd in hwnds:
+            try:
+                self._user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+            except Exception:
+                pass
+        hwnds.clear()
 
     def apply_automation_style(self, always_on_top: bool | None = None) -> bool:
         hwnd = self.current_hwnd()
@@ -360,4 +421,5 @@ class WindowsWindowManager(WindowManager):
 
     def get_dpi_scale(self) -> float:
         return self._dpi_scale(self._window.hwnd) if self._window else 1.0
+
 

@@ -21,6 +21,7 @@ import os
 import time
 
 import config
+from .motion import trigger_run_toggle
 
 # ★ 201209 三层避障（Batch 3A · D006 可回退）：3D 地板/障碍物几何打分。
 #   模块级安全 import：只依赖 cv2/numpy（Batch 1 已交付），失败时降级为 None，
@@ -28,11 +29,13 @@ import config
 try:
     from core.obstacle_vision import (analyze_free_space,
                                       compute_map_open_direction,
+                                      detect_low_obstacle,
                                       measure_step_motion,
                                       yaw_delta_deg)
 except Exception:                                # noqa: BLE001
     analyze_free_space = None
     compute_map_open_direction = None
+    detect_low_obstacle = None
     measure_step_motion = None
     yaw_delta_deg = None
 
@@ -56,7 +59,7 @@ EVAC_HANDOFF = "EVAC_HANDOFF"
 FALLBACK_COOLDOWN = "FALLBACK_COOLDOWN"
 
 # ---------- PC 出口门 → 室外返程 → Submit 闭环（2026-11-29 Step5/P4） ----------
-# 主人确认的真机流程：exit 门处按 F 出楼 → 开图核验已到室外 → 沿 y=508 直线走到
+# 用户确认的真机流程：exit 门处按 F 出楼 → 开图核验已到室外 → 沿 y=508 直线走到
 # 最左侧准备房间 → 玩家圆形标记消失 → 关图交 Submit。⚠️ 准备房间打开地图时
 # **同样是室外图**，唯一区别是「玩家圆形标记消失」，必须用 player 判据。
 EXIT_DOOR = "EXIT_DOOR"
@@ -76,6 +79,9 @@ EVAC_NATIVE = "EVAC_NATIVE"
 CHEST_NATIVE = "CHEST_NATIVE"
 # 准备房间「封缄柜」OCR 容错关键字（实拍 OCR 常把 4 字或 3 字缩读成「封柜」/「封缄柜」）
 SAFEBOX_OCR_KEYS = ("封缄柜", "封柜", "封线柜", "缄柜")
+# ★ 2026-12-08 b38：浮标被屏幕左缘裁掉时 OCR 只剩单字「箱」/「柜」。
+#   只在 cx 很小（默认 80px）时作为兜底，仍必须命中紧邻右侧 F 徽章。
+SAFEBOX_OCR_PARTIAL_KEYS = ("箱", "柜")
 
 
 def _ctx_frame(ctx):
@@ -100,16 +106,52 @@ def _press_key(ctx, key="f"):
     ctx.inp.key_tap(str(key), hold_ms=90)
 
 
-def _hold_keys(ctx, keys, sec):
-    """按住 WASD `sec` 秒后**必松键**（动作执行器内部使用）。"""
+def _hold_keys(ctx, keys, sec, release=True):
+    """按住 WASD `sec` 秒；`release=True` 时**必松键**（默认，与旧版完全一致）。
+
+    ★ 2026-12-07 b35 P0-1（D006 可回退）：`release=False` 供「行进间持续按住」——
+      正常睡满后**不松键**（下一拍继续 move 换向/续拍），位移不中断；
+      但异常/中断（`ok_exit=False`）一律 `finally` 松键，绝不粘键。
+    """
     keys = [str(k).lower() for k in (keys or [])]
     fwd = 1 if "w" in keys else (-1 if "s" in keys else 0)
     stf = 1 if "d" in keys else (-1 if "a" in keys else 0)
     m = _motion(ctx)
+    ok_exit = False
     try:
         if fwd or stf:
             m.move(forward=fwd, strafe=stf)
         deadline = time.monotonic() + max(0.0, float(sec))
+        while time.monotonic() < deadline:
+            time.sleep(min(0.03, max(0.0, deadline - time.monotonic())))
+        ok_exit = True
+    finally:
+        if release or not ok_exit:
+            try:
+                m.stop()
+            except Exception:
+                pass
+
+
+def _jump_move_keys(ctx, keys, sec):
+    """b36 P0-1：低矮障碍跳跃越障——按住方向键的同时按 Space 跳跃，结束必松键。"""
+    keys = [str(k).lower() for k in (keys or [])]
+    fwd = 1 if "w" in keys else (-1 if "s" in keys else 0)
+    stf = 1 if "d" in keys else (-1 if "a" in keys else 0)
+    m = _motion(ctx)
+    total = max(0.0, float(sec))
+    ramp = min(0.06, total * 0.25)
+    try:
+        if fwd or stf:
+            m.move(forward=fwd, strafe=stf)
+        if ramp > 0.0:
+            time.sleep(ramp)
+        inp = getattr(ctx, "inp", None)
+        tap = getattr(inp, "key_tap", None)
+        if callable(tap):
+            tap("space", hold_ms=90)
+        rem = max(0.0, total - ramp)
+        deadline = time.monotonic() + rem
         while time.monotonic() < deadline:
             time.sleep(min(0.03, max(0.0, deadline - time.monotonic())))
     finally:
@@ -290,6 +332,26 @@ class GlobalRouteController:
             c.get("fight_open_door_settle_sec",
                   _fight_cfg.get("fight_open_door_settle_sec", 0.45)) or 0.0))
         self._fight_door_opened_at = 0.0
+        # ★ 2026-12-16 b39（D006 可回退）：打怪放弃贴脸硬抑制 + 大地图红标零命中抑制。
+        self.fight_giveup_block_close_enabled = bool(
+            c.get("fight_giveup_block_close_enabled",
+                  _fight_cfg.get("fight_giveup_block_close_enabled", True)))
+        self.fight_giveup_close_suppress_sec = max(0.0, float(
+            c.get("fight_giveup_close_suppress_sec",
+                  _fight_cfg.get("fight_giveup_close_suppress_sec", 18.0)) or 0.0))
+        self.map_threat_nohit_suppress_enabled = bool(
+            c.get("map_threat_nohit_suppress_enabled",
+                  _fight_cfg.get("map_threat_nohit_suppress_enabled", True)))
+        self.map_threat_nohit_cd_sec = max(0.0, float(
+            c.get("map_threat_nohit_cd_sec",
+                  _fight_cfg.get("map_threat_nohit_cd_sec", 15.0)) or 0.0))
+        self._last_hp_val = None
+        self._fight_giveup_streak = 0
+        self._fight_last_giveup_at = 0.0
+        self._fight_hard_suppress_until = 0.0
+        self._fight_hp_at_giveup = None
+        self._map_threat_nohit_xy = None
+        self._map_threat_nohit_until = 0.0
         # EntryNode 已经用真机标定出的 walker，需要继承；否则每次 set_goal 都从
         # 单键重新反解，遇到门/墙时容易把方向解反（本轮真机截图即此症状之一）。
         self._entry_walker_attached = False
@@ -310,6 +372,11 @@ class GlobalRouteController:
             c.get("fullview_min_floor_ratio", 0.02) or 0.0)
         self.fullview_guard_max_retries = max(
             0, int(c.get("fullview_guard_max_retries", 2) or 0))
+        # ★ 2026-12-07 b34（D006 可回退）：NAV_WALK `view=unknown` 的有界重试上限。
+        #   旧行为每拍关图→NAV_OPEN 无限重开；<=0 逐字节旧行为（同 config 注释）。
+        self.fullview_unknown_max_retries = max(
+            0, int(c.get("fullview_unknown_max_retries", 2) or 0))
+        self._fullview_unknown_retries = 0
         # ★ 2026-12-03 fix_210532 批次2（D006 可回退：indoor_entry_advance_enabled=False
         #   且 fullview_initial_min_floor_ratio=0 ⇒ 旧行为）：
         #   绿0 刚进楼「预走预转」+ 初始大厅雾豁免空图重开。
@@ -521,6 +588,8 @@ class GlobalRouteController:
             c.get("chest_quota_hunt_min_remain_sec", 240.0) or 0.0)
         self.chest_quota_hunt_budget_sec = float(
             c.get("chest_quota_hunt_budget_sec", 90.0) or 0.0)
+        self.chest_quota_hunt_abundant_extend_sec = max(
+            0.0, float(c.get("chest_quota_hunt_abundant_extend_sec", 90.0) or 0.0))
         self.chest_quota_hunt_max_rooms = int(
             c.get("chest_quota_hunt_max_rooms", 4) or 0)
         # ★ 2026-12-05 fix012126（补猎图标优先 · D006 可回退）：
@@ -655,6 +724,16 @@ class GlobalRouteController:
                 1, int(c.get("calib_breakout_max", 3)))
         except (TypeError, ValueError):
             self.calib_breakout_max = 3
+        # ★ 2026-12-13 P1（D006 可回退）：脱困手段扩展开关。见 `config.GLOBAL_ROUTE`
+        #   同名注释：斜向滑墙（s+a / s+d）与 180° 掉头长走各一个开关，False 即旧两手。
+        self.calib_breakout_diag_enabled = bool(
+            c.get("calib_breakout_diag_enabled", True))
+        self.calib_breakout_uturn_enabled = bool(
+            c.get("calib_breakout_uturn_enabled", True))
+        self.calib_deadlock_esc_enabled = bool(
+            c.get("calib_deadlock_esc_enabled", True))
+        self.calib_deadlock_esc_max = max(
+            0, int(c.get("calib_deadlock_esc_max", 2) or 0))
         self._calib_dead = None
         #   ② 粗定位（全览屏幕先验）参与卡死链的危险动作：位置误差可达 30~40px，
         #      20:12:14 据此在 (311,511) 注入「家具圆」r14，实际玩家在 (351,508)，
@@ -710,6 +789,17 @@ class GlobalRouteController:
         self.stuck_3d_door_check_after_step_enabled = bool(
             True if c.get("stuck_3d_door_check_after_step_enabled", True) is None
             else c.get("stuck_3d_door_check_after_step_enabled", True))
+        # ★ 2026-12-20 b49（D006 可回退）：同点连环卡死 → 关图盲扫八向（地图实测位移）。
+        self.stuck_blind_sweep_enabled = bool(
+            c.get("stuck_blind_sweep_enabled", True))
+        self.stuck_blind_sweep_hold_sec = float(
+            c.get("stuck_blind_sweep_hold_sec", 0.9) or 0.0)
+        self.stuck_blind_sweep_min_px = float(
+            c.get("stuck_blind_sweep_min_px", 8.0) or 0.0)
+        self.stuck_blind_sweep_cooldown_sec = float(
+            c.get("stuck_blind_sweep_cooldown_sec", 25.0) or 0.0)
+        self._blind_sweep = None
+        self._blind_sweep_done_at = 0.0
         self.door_gate_press_entry = bool(c.get("door_gate_press_entry", True))
         self.door_entry_gate_y_min = float(
             c.get("door_entry_gate_y_min", 460.0) or 0.0)
@@ -813,11 +903,23 @@ class GlobalRouteController:
         self.same_spot_turn_escape_enabled = bool(
             c.get("same_spot_turn_escape_enabled", True))
         self.door_phase_timeout_sec = float(c.get("door_phase_timeout_sec", 6.0) or 0.0)
+        # ★ 2026-12-07 b34（D006 可回退）：逼近门前先原地转向面对门
+        #   （详见 config.GLOBAL_ROUTE 同段注释）；False = 逐字节旧 vec_w 选键。
+        self.door_face_before_approach_enabled = bool(
+            c.get("door_face_before_approach_enabled", True))
+        self.door_face_min_deg = float(c.get("door_face_min_deg", 35.0) or 0.0)
+        self._door_face_done = False
+        self._door_faced = False
+        self._door_face_deg = 0.0
         # ★ 2026-12-05 idv_b13_stability（D006 可回退）：门扫视独立预算 / 同门连续超时冷却。
         #   door_sweep_budget_sec=0 → 硬超时仍只按 door_phase_timeout_sec（旧行为）；
         #   door_timeout_block_ttl_sec=0 或 count=0 → 不额外长冷却（旧 20s TTL）。
         self.door_sweep_budget_sec = float(
             c.get("door_sweep_budget_sec", 12.0) or 0.0)
+        # ★ 2026-12-07 b34（D006 可回退）：扫视预算用新鲜 `self.clock()` 起算/记日志
+        #   （详见 config 同段注释）；False = tick 入口 `now`（旧行为）。
+        self.door_sweep_clock_fresh_enabled = bool(
+            c.get("door_sweep_clock_fresh_enabled", True))
         self.door_timeout_block_count = max(
             0, int(c.get("door_timeout_block_count", 2) or 0))
         self.door_timeout_block_ttl_sec = float(
@@ -879,6 +981,33 @@ class GlobalRouteController:
         self.locate_fail_nudge_sec = float(
             c.get("locate_fail_nudge_sec", 0.45) or 0.0)
         self._locate_cooldown_streak = 0
+        # ★★★ 2026-12-13 P0（D006 可回退）：`open_map_failed` 专用恢复链 ★★★
+        #   见 `config.GLOBAL_ROUTE` 同名注释：按连续开图失败次数分级清 UI / 换开图方式 /
+        #   降级盲走。总闸 False ⇒ 逐字节旧行为（只走通用退避）。
+        self.open_map_recovery_enabled = bool(
+            c.get("open_map_recovery_enabled", True))
+        self.view_unknown_loop_recovery_enabled = bool(
+            c.get("view_unknown_loop_recovery_enabled", True))
+        self.open_map_recovery_clear_ui_enabled = bool(
+            c.get("open_map_recovery_clear_ui_enabled", True))
+        self.open_map_recovery_alt_method_enabled = bool(
+            c.get("open_map_recovery_alt_method_enabled", True))
+        self.open_map_recovery_blind_walk_enabled = bool(
+            c.get("open_map_recovery_blind_walk_enabled", True))
+        self.open_map_recovery_guard_sec = max(
+            0.0, float(c.get("open_map_recovery_guard_sec", 0.60) or 0.0))
+        self.open_map_recovery_alt_turn_deg = float(
+            c.get("open_map_recovery_alt_turn_deg", 25.0) or 0.0)
+        self.open_map_recovery_alt_hold_ms = max(
+            0, int(c.get("open_map_recovery_alt_hold_ms", 180) or 0))
+        self.open_map_recovery_blind_sec = max(
+            0.0, float(c.get("open_map_recovery_blind_sec", 0.85) or 0.0))
+        self.open_map_recovery_blind_steps = max(
+            1, int(c.get("open_map_recovery_blind_steps", 3) or 3))
+        # 运行态：连续 `open_map_failed` 次数 / 盲走轮换下标（reset() 清零）。
+        self._open_map_fail_streak = 0
+        self._open_map_blind_idx = 0
+        self._open_map_blind_used = 0
         self._run_speeds = []
         self._run_walk_since = None
         self._run_walk_last_at = None
@@ -1184,6 +1313,14 @@ class GlobalRouteController:
             c.get("exit_safebox_retry_nudge_sec", 0.55) or 0.0)
         self.exit_safebox_retry_pitch_deg = float(
             c.get("exit_safebox_retry_pitch_deg", -10.0) or 0.0)
+        self.exit_safebox_pitch_cap_enabled = bool(
+            c.get("exit_safebox_pitch_cap_enabled", True))
+        self.exit_safebox_aim_recheck_max = max(
+            0, int(c.get("exit_safebox_aim_recheck_max", 2) or 0))
+        # ★ 2026-12-08 b38（D006）：准备房浮标贴左缘被裁时只识别单字「箱/柜」，
+        #   仍要求紧邻 F 徽章；<=0 关闭，逐字节旧行为。
+        self.exit_safebox_partial_label_cx_px = float(
+            c.get("exit_safebox_partial_label_cx_px", 80.0) or 0.0)
         self._safebox_ocr = None
         self._safebox_badge_reader = None
         self._safebox_probe = None
@@ -1226,6 +1363,89 @@ class GlobalRouteController:
             c.get("live_snap_interval_sec", 10.0) or 0.0)
         self.live_snap_max_files = max(
             0, int(c.get("live_snap_max_files", 120) or 0))
+        # ---------- ★ 2026-12-07 b35 实战寻路速度优化包（四项 · 全部 D006 可回退） ----------
+        #   ① 室内/室外「行进间持续按住」：false/0.0 = 旧停走脉冲；
+        #   ② 远距中间路点步长下限 + 偏心短 stub 免夹角误杀：0.0 = 旧 step_min_sec/旧 break；
+        #   ③ 室外返程净西侧进度 + 横向死区：False/0.0 = 旧欧氏累计与 8px/24px；
+        #   ④ 定位退避清 _approx_prior_count：False = 旧连吃两轮 6s 死等。
+        self.nav_walk_continuous_enabled = bool(
+            c.get("nav_walk_continuous_enabled", True))
+        self.nav_walk_continuous_slice_sec = float(
+            c.get("nav_walk_continuous_slice_sec", 0.22) or 0.0)
+        self.nav_walk_continuous_near_goal_px = float(
+            c.get("nav_walk_continuous_near_goal_px", 42.0) or 0.0)
+        # ★ 2026-12-08 b38（D006）：纯单键、远离终点且直道无换向时放宽持续切片；
+        #   <=0 关闭，逐字节回退 0.22s 切片。
+        self.nav_walk_continuous_straight_slice_sec = float(
+            c.get("nav_walk_continuous_straight_slice_sec", 0.30) or 0.0)
+        self.adaptive_step_lead_stub_px = float(
+            c.get("adaptive_step_lead_stub_px", 20.0) or 0.0)
+        self.adaptive_step_mid_min_sec = float(
+            c.get("adaptive_step_mid_min_sec", 0.50) or 0.0)
+        self.wp_los_pass_advance_enabled = bool(
+            c.get("wp_los_pass_advance_enabled", True))
+        self.exit_outdoor_net_x_progress_enabled = bool(
+            c.get("exit_outdoor_net_x_progress_enabled", True))
+        self.exit_outdoor_dy_dead_px = float(
+            c.get("exit_outdoor_dy_dead_px", 18.0) or 0.0)
+        self.exit_outdoor_continuous_enabled = bool(
+            c.get("exit_outdoor_continuous_enabled", True))
+        self.approx_prior_reset_on_cooldown_enabled = bool(
+            c.get("approx_prior_reset_on_cooldown_enabled", True))
+        # ---------- ★ 2026-12-07 b36 跳跃避障 + 贴脸紫箱脚印 + 走路态标定 + 室外防早关 ----------
+        self.stuck_jump_escape_enabled = bool(
+            c.get("stuck_jump_escape_enabled", True))
+        self.stuck_jump_max_attempts = max(
+            0, int(c.get("stuck_jump_max_attempts", 3) or 0))
+        self.stuck_jump_hold_sec = float(
+            c.get("stuck_jump_hold_sec", 0.55) or 0.0)
+        self.door_stuck_jump_enabled = bool(
+            c.get("door_stuck_jump_enabled", True))
+        self.chest_q_fail_native_nav_enabled = bool(
+            c.get("chest_q_fail_native_nav_enabled", True))
+        self.calib_walk_fallback_min_px = max(
+            0.0, float(c.get("calib_walk_fallback_min_px", 5.5) or 0.0))
+        self.outdoor_run_icon_check_enabled = bool(
+            c.get("outdoor_run_icon_check_enabled", True))
+        self.exit_outdoor_extra_max_steps = max(
+            1, int(c.get("exit_outdoor_extra_max_steps", 14) or 14))
+        # ★ 2026-12-20 b47（D006 可回退）：室外返程无地标屏幕坐标模式「卡死 → 直角三角形绕行」。
+        #   实测 journal_20261220_184330.log：出楼后屏幕 1368→1189 被圣诞树挡住，w 62 拍零位移。
+        self.exit_outdoor_detour_enabled = bool(
+            c.get("exit_outdoor_detour_enabled", True))
+        self.exit_outdoor_detour_stuck_n = max(
+            1, int(c.get("exit_outdoor_detour_stuck_n", 2) or 2))
+        self.exit_outdoor_detour_lift_px = float(
+            c.get("exit_outdoor_detour_lift_px", 170.0) or 0.0)
+        self.exit_outdoor_detour_span_px = float(
+            c.get("exit_outdoor_detour_span_px", 280.0) or 0.0)
+        self.exit_outdoor_detour_tol_px = float(
+            c.get("exit_outdoor_detour_tol_px", 20.0) or 0.0)
+        self.exit_outdoor_detour_max_ticks = max(
+            4, int(c.get("exit_outdoor_detour_max_ticks", 36) or 36))
+        self.exit_outdoor_detour_step_sec = float(
+            c.get("exit_outdoor_detour_step_sec", 0.6) or 0.0)
+        # ★ 2026-12-20 b48（D006 可回退）：横穿被挡时若已西移 ≥ bypass_px → 直接回落（不再抬升）；
+        #   抬升目标屏幕 y 下限 min_y，防被带到地图上沿（玩家圆点被裁掉 → 误判「已在准备房间」）。
+        self.exit_outdoor_detour_bypass_px = float(
+            c.get("exit_outdoor_detour_bypass_px", 120.0) or 0.0)
+        self.exit_outdoor_detour_min_y = float(
+            c.get("exit_outdoor_detour_min_y", 230.0) or 0.0)
+        # ★ 2026-12-16 b39（全部 D006 可回退）：99% 稳定与满目标剩余配置读取。
+        self.exit_safebox_loot_keep_trying_enabled = bool(
+            c.get("exit_safebox_loot_keep_trying_enabled", True))
+        self.exit_safebox_loot_min_bag = float(
+            c.get("exit_safebox_loot_min_bag", 1000.0) or 0.0)
+        self.exit_safebox_loot_rearm_sec = max(
+            0.0, float(c.get("exit_safebox_loot_rearm_sec", 10.0) or 0.0))
+        self.evac_stuck_keep_obstacles_first_round_enabled = bool(
+            c.get("evac_stuck_keep_obstacles_first_round_enabled", True))
+        self.west_room_wall_rects = tuple(
+            c.get("west_room_wall_rects", ((89, 320, 92, 360),)) or ())
+        self.chest_confirm_bag_glitch_tol = max(
+            0.0, float(c.get("chest_confirm_bag_glitch_tol", 100.0) or 0.0))
+        self.chest_low_delta_keep_hunt_eligible_enabled = bool(
+            c.get("chest_low_delta_keep_hunt_eligible_enabled", True))
 
         self.reset()
 
@@ -1247,8 +1467,11 @@ class GlobalRouteController:
             #   默认 `MapGraph.load()` 与历史离线钉子不变）；False → 空元组旧掩码。
             _clear = (self.exit_door_clear_rects
                       if self.exit_door_center_align_enabled else ())
-            self._graph = MapGraph.load(cfg={"rail_block_rects": _rects,
-                                             "static_clear_rects": _clear})
+            self._graph = MapGraph.load(cfg={
+                "rail_block_rects": _rects,
+                "static_clear_rects": _clear,
+                "west_room_wall_rects": self.west_room_wall_rects,
+            })
         return self._graph
 
     @property
@@ -1463,12 +1686,17 @@ class GlobalRouteController:
         self._door_slide_rounds = 0
         self._door_slide_extra = 0
         self._door_slide_flip = 0
+        self._door_jump_tried = False
         self._door_pressed = False
         self._door_blind_pressed = False
         self._door_prompt_seen = None
         self._door_source = None
         self._door_swept = False
         self._door_sweep_left = 0
+        # ★ 2026-12-07 b34（D006 可回退）：逼近前转向面对门运行态随新局清零。
+        self._door_face_done = False
+        self._door_faced = False
+        self._door_face_deg = 0.0
         self._need_recalib = False
         self._stall_count = 0
         self._prev_obs_xy = None
@@ -1489,6 +1717,9 @@ class GlobalRouteController:
         self._same_spot_skip_count = 0
         # ★ 215651：一次性强制带转角逃生标志跨局清零（防旧局遗留改新局 3D 逃生）。
         self._escape_force_turn_once = False
+        # ★ 2026-12-20 b49：盲扫脱困状态/冷却跨局清零。
+        self._blind_sweep = None
+        self._blind_sweep_done_at = 0.0
         self._chest_scan_at = 0.0
         self._move_state = None
         self._run_speeds = []
@@ -1497,6 +1728,12 @@ class GlobalRouteController:
         self._run_retry_at = 0.0
         self._last_nav_hold_sec = 0.0
         self._last_nav_step_at = 0.0
+        # ★ 2026-12-07 b35 P0-1（D006 可回退）：行进间持续按住账本跨局清零。
+        #   `_nav_holding=True` 表示当前 WASD 仍按着（尚未松键）；任何异常分支
+        #   必须经 `_release_nav_hold()` 幂等松键，绝不跨相位/跨局粘键。
+        self._nav_holding = False
+        self._nav_held_keys = ()
+        self._nav_hold_last_t = 0.0
         self._stable_move_state = None
         self._inventory_last_at = 0.0
         self._inventory_last_desc = ""
@@ -1519,6 +1756,13 @@ class GlobalRouteController:
         self._fight_radar_hits = 0
         # ★ 2026-12-03（201113 打怪前开门）：新局清零打怪前开门冷却时间戳。
         self._fight_door_opened_at = 0.0
+        self._last_hp_val = None
+        self._fight_giveup_streak = 0
+        self._fight_last_giveup_at = 0.0
+        self._fight_hard_suppress_until = 0.0
+        self._fight_hp_at_giveup = None
+        self._map_threat_nohit_xy = None
+        self._map_threat_nohit_until = 0.0
         self._map_threat_triggered = None
         self._map_threat_fought = False
         self._map_threat_false_until = 0.0
@@ -1585,6 +1829,8 @@ class GlobalRouteController:
         self._fullview_refresh_retries = 0
         # ★ 2026-12-05 idv_b14_mapview_alignment（A）：开图复核仍 myloc 的有界重切次数。
         self._fullview_switch_retries = 0
+        # ★ 2026-12-07 b34（D006 可回退）：`view=unknown` 无限重开的有界计数随局清零。
+        self._fullview_unknown_retries = 0
         # 原生「导航至出口」跟随运行态（EVAC_NATIVE）。
         self._evac_native_t0 = 0.0
         self._evac_native_signal_lost_at = 0.0
@@ -1594,6 +1840,7 @@ class GlobalRouteController:
         # 紫箱「原生导航」跟随运行态（CHEST_NATIVE）—— 跨局必须清零，防旧尝试记录
         # 把新局的紫箱永久压掉（D006：enabled=False 时这些字段仅留默认值）。
         self._chest_native_tried = set()
+        self._chest_q_fail_native_pending = False
         self._chest_native_t0 = 0.0
         self._chest_native_signal_lost_at = 0.0
         # ★ 2026-12-03 fix_210532 批次2：低头俯角 / 原地寻链拍数 / 绿0 预走预转消费位。
@@ -1630,12 +1877,16 @@ class GlobalRouteController:
         self._exit_outdoor_stuck = 0
         self._exit_outdoor_traveled = 0.0
         self._exit_outdoor_start_y = None
+        # ★ 2026-12-07 b35 P0-3（D006 可回退）：返程起点 base x（净西进度基准）。
+        self._exit_outdoor_start_x = None
         self._exit_calib_stage = 0
         self._exit_calib_base = None
         self._exit_vec_w = None
         self._exit_vec_d = None
         # ★ 2026-12-04 210844：新一轮返程允许再次重断言奔跑态（单局仍只一次）。
         self._outdoor_run_reasserted = False
+        self._outdoor_run_verified_running = False
+        self._outdoor_run_post_calib_checked = False
         self._exit_submit_t0 = 0.0
         self._exit_submit_rechecks = 0
         self._exit_confirm_t0 = 0.0
@@ -1652,6 +1903,26 @@ class GlobalRouteController:
         self._safebox_last_f_t = 0.0
         # ★ 2026-12-04 fix_140751：封缄柜「扫满 8 拍」重试轮计数（reset 清零，防跨局）。
         self._safebox_retries = 0
+        self._safebox_pitch_applied = 0.0
+        self._safebox_aim_sign = 0.0
+        self._safebox_aim_recheck = 0
+        self._safebox_loot_cycle = 0
+        self._safebox_loot_rearm_t = 0.0
+        # ★ 2026-12-20 b47：室外返程无地标「卡死 → 直角三角形绕行」运行态。
+        self._od_detour_reset()
+
+    def _od_detour_reset(self):
+        """b47：清空室外返程绕行状态（_clear_exit_state / 重入 EXIT_OUTDOOR_WALK 共用）。"""
+        self._od_detour_state = ""          # "" | "lift" | "cross" | "drop"
+        self._od_detour_origin = None       # 卡点屏幕坐标 (x, y)
+        self._od_detour_dir = -1.0          # -1 = 屏幕上方（y 减小）；+1 = 下方
+        self._od_detour_goal_y = 0.0        # 抬升目标屏幕 y
+        self._od_detour_goal_x = 0.0        # 横穿目标屏幕 x（回落被挡会继续向西 -80）
+        self._od_detour_last_pos = None     # 上一拍屏幕坐标（量位移）
+        self._od_detour_stuck = 0           # "" 态连续零位移拍数
+        self._od_detour_stall_n = 0         # 绕行各阶段连续零位移拍数
+        self._od_detour_ticks = 0           # 本轮绕行已走拍数
+        self._od_detour_flips = 0           # 抬升撞墙翻向次数（≤1）
 
     @property
     def map_open(self):
@@ -1703,6 +1974,10 @@ class GlobalRouteController:
         self._last_nav_hold_sec = 0.0
         # ★ 2026-12-04 Step6 P0：跨局/重开清零连续定位失败脱盲计数。
         self._locate_cooldown_streak = 0
+        # ★ 2026-12-13 P0：跨局/重开清零开图失败恢复链的连续计数与盲走下标。
+        self._open_map_fail_streak = 0
+        self._open_map_blind_idx = 0
+        self._open_map_blind_used = 0
 
     def request_evac(self, reason="threshold"):
         """由 Explore 调用：切撤离，下一拍先 A* 到 exit。"""
@@ -1721,6 +1996,12 @@ class GlobalRouteController:
             self._q_pitch_aim_steps = 0
             # ★ 2026-12-04 Step6 P0：撤离是新一段流程，连续定位失败脱盲计数清零。
             self._locate_cooldown_streak = 0
+            # ★ 2026-12-07 b34（D006 可回退）：撤离是新一段流程，`view=unknown`
+            #   无限重开计数与门前面向运行态一并清零，防探索段残留带进出口段。
+            self._fullview_unknown_retries = 0
+            self._door_face_done = False
+            self._door_faced = False
+            self._door_face_deg = 0.0
             # ★ 2026-12-03（201113 打怪前开门）：撤离是新一段流程，开门冷却时间戳清零。
             self._fight_door_opened_at = 0.0
             self._q_pitch_offset_deg = 0.0
@@ -1749,6 +2030,12 @@ class GlobalRouteController:
             # ★ 2026-12-03 164903：撤离是新一段流程，空挥样本/放弃抑制窗清零。
             self._fight_hit_radii = []
             self._fight_giveup_until = 0.0
+            self._fight_giveup_streak = 0
+            self._fight_last_giveup_at = 0.0
+            self._fight_hard_suppress_until = 0.0
+            self._fight_hp_at_giveup = None
+            self._map_threat_nohit_xy = None
+            self._map_threat_nohit_until = 0.0
             # ★ 2026-12-03 175228：撤离是新一段流程，大地图红标盲挥计数清零。
             self._fight_map_red_hits = 0
             # ★ 2026-12-06 b29 P0-2：撤离是新一段流程，大地图红标方位角清零。
@@ -1760,6 +2047,7 @@ class GlobalRouteController:
             self._door_slide_rounds = 0
             self._door_slide_extra = 0
             self._door_slide_flip = 0
+            self._door_jump_tried = False
             # ★ 2026-11-29：撤离是新一段流程，出口门/室外返程运行态全部重来。
             self._clear_exit_state()
             # ★ 2026-11-30：每次切撤离给一次全新的原生「导航至出口」尝试机会。
@@ -1845,6 +2133,8 @@ class GlobalRouteController:
 
     def on_state_exit(self, ctx):
         """离开 Explore 时只做安全清零：WASD 全松、记录“下次必须重开图”。"""
+        # ★ 2026-12-07 b35（D006 可回退）：先幂等松掉持续按住，再走旧全松。
+        self._release_nav_hold(ctx)
         try:
             ctx.motion.stop()
         except Exception:
@@ -2095,7 +2385,47 @@ class GlobalRouteController:
         self._force_reopen_next = False
         return True
 
+    def _release_nav_hold(self, ctx):
+        """★ 2026-12-07 b35 P0-1（D006 可回退）：幂等松键（仅按住时动 motion）。
+
+        只在 `_nav_holding=True` 时调一次 `motion.stop()` 并清账本；未按住时零调用、
+        零副作用。所有相位出口/异常分支都必须经过它，绝不把 WASD 粘到下一相位。
+        """
+        if not bool(getattr(self, "_nav_holding", False)):
+            return False
+        try:
+            _motion(ctx).stop()
+        except Exception:                            # noqa: BLE001
+            pass
+        self._nav_holding = False
+        self._nav_held_keys = ()
+        self._nav_hold_last_t = 0.0
+        return True
+
+    def _call_hold_keys(self, act, ctx, label, motion_ready, keys, dur, *,
+                        continuous=False):
+        """★ 2026-12-07 b35 P0-1（D006 可回退）：统一 WASD 下发入口。
+
+        · `continuous=False`：严格 3 位置参调 `act(..., _hold_keys, ctx, keys, dur)`，
+          与旧版逐字节等价（100% 兼容既有单测桩）。
+        · `continuous=True`：附加 `release=False`（不松键）；老桩不支持 `**kwargs`
+          抛 `TypeError` 时自动回退旧调用，并返回 `held=False`（绝不假装按住）。
+        返回 `(ok, held)`：`held=True` 表示按键确实仍按着（调用方置 `_nav_holding`）。
+        """
+        if not continuous:
+            ok = act(ctx, label, motion_ready, _hold_keys, ctx, keys, dur)
+            return bool(ok), False
+        try:
+            ok = act(ctx, label, motion_ready, _hold_keys, ctx, keys, dur,
+                     release=False)
+        except TypeError:
+            ok = act(ctx, label, motion_ready, _hold_keys, ctx, keys, dur)
+            return bool(ok), False
+        return bool(ok), True
+
     def _close_map(self, ctx, act):
+        # ★ 2026-12-07 b35：关图前先松掉持续按住的 WASD（幂等，不粘键）。
+        self._release_nav_hold(ctx)
         if self._close_map_fn is not None:
             ok = bool(self._close_map_fn(ctx, act))
         else:
@@ -2119,6 +2449,8 @@ class GlobalRouteController:
         """
         sent = False
         key = "g"
+        # ★ 2026-12-07 b35：强制关图同样是「离开按住态」的硬出口，先幂等松键。
+        self._release_nav_hold(ctx)
         try:
             from core import nav as _nav
             key = str(getattr(_nav.brain(), "open_key", "g") or "g")
@@ -2302,6 +2634,7 @@ class GlobalRouteController:
                if isinstance(hr, dict) and hr.get("found") is True else None)
         if isinstance(val, bool) or not isinstance(val, (int, float)):
             return False
+        self._last_hp_val = int(val)
         thresh = int(hcfg.get("hp_threshold", 50) or 50)
         if int(val) > thresh:
             return False
@@ -2349,6 +2682,7 @@ class GlobalRouteController:
                           else None)
                     if not isinstance(v2, bool) and isinstance(v2, (int, float)):
                         val2 = int(v2)
+                        self._last_hp_val = int(val2)
             except Exception:                    # noqa: BLE001
                 val2 = None
             # ★ 2026-12-03 190633：读右下角 E 技能冷却（与 Explore 共享）—— 关图按 E 后
@@ -2441,6 +2775,11 @@ class GlobalRouteController:
         # ★ 2026-12-03 154123：真机 `Explore` 的 READY 含 "heal": True（低血点按 E）；
         #   单测显式传 {"heal": False} 时仍严格 fail-closed（绝不越过闸门按 E）。
         ready.setdefault("heal", True)
+        # ★ 2026-12-07 b35 P0-1（D006 可回退）：只有 NAV_WALK / EXIT_OUTDOOR_WALK 两个
+        #   行走相位允许「持续按住」；其余任何相位（开图/开门/Q/战斗/Submit/退避…）
+        #   进入本拍先幂等松键，绝不让 WASD 粘着做别的动作。
+        if self.phase not in (NAV_WALK, EXIT_OUTDOOR_WALK):
+            self._release_nav_hold(ctx)
         self._attach_entry_walker(ctx)
         # ★ 184617：Q 交接紫箱后背包价值已增 → 本拍先确认开箱（防同箱再烧配额）。
         self._sync_chest_handoff_looted(ctx, percept)
@@ -2476,7 +2815,11 @@ class GlobalRouteController:
             self.phase = NAV_OPEN
             self._need_goal = True
             self.fail_counts["locate"] = 0
-            # ★ 2026-12-04 Step6 P0（D006：locate_fail_nudge_enabled=False 即旧行为）：
+            # ★ 2026-12-07 b35 P0-4（D006 可回退）：退避醒来必须清粗定位连续计数，
+            #   否则醒来首帧再命中 screen_prior 会立刻撞上旧计数（3 次上限）连炸
+            #   3 次再睡 6s（131430#R2 / 160805#R3 进楼迷雾白等 20s 的根因）。
+            if self.approx_prior_reset_on_cooldown_enabled:
+                self._approx_prior_count = 0
             #   连续退避后仍原地不动 ⇒ 关图小步脱盲（轮换 w/d/s/a），挪离门线/遮挡
             #   再开图。104517.log：18 轮原地死循环的根因就是位置卡在门线桥接处
             #   读不到金盘、只退避不挪窝。
@@ -2523,6 +2866,8 @@ class GlobalRouteController:
         #   ⚠️ 撤离出楼/室外返程/Submit 等待期不打断：这里丢相位会把撤离进度清零。
         if self.phase not in _EXIT_PHASES and \
                 self._maybe_fight(ctx, now, act, ready, percept):
+            # ★ 2026-12-07 b35：开图 NAV_WALK 遇怪 → 先松持续按住的 WASD 再迎战。
+            self._release_nav_hold(ctx)
             return True, None
 
         # ---------------------------------------------------------- NAV_OPEN
@@ -2569,9 +2914,15 @@ class GlobalRouteController:
                     return True, None
                 if self._open_map(ctx, act, ready):
                     self.phase = NAV_OPEN_WAIT
+                    # ★ 2026-12-13 P0：真正开图成功 ⇒ 开图失败连续计数作废。
+                    self._open_map_fail_streak = 0
                 else:
                     self.fail_counts["locate"] += 1
-                    self._after_locate_failure(now, "open_map_failed")
+                    # ★ 2026-12-13 P0：带上 ctx/act/ready，`open_map_failed` 才能走
+                    #   专用恢复链（清 UI / 换开图方式 / 降级盲走）。其它 reason 不传，
+                    #   行为逐字节不变。
+                    self._after_locate_failure(now, "open_map_failed",
+                                               ctx=ctx, act=act, ready=ready)
                 return True, None
 
         if self.phase == NAV_OPEN_WAIT:
@@ -2652,10 +3003,14 @@ class GlobalRouteController:
 
         # ---------------------------------------------------------- NAV_WALK
         if self.phase == NAV_WALK:
+            # ★ 2026-12-07 b35 P0-1（D006 可回退）：两个行走相位里允许上一拍把 WASD
+            #   「持续按住」穿过本拍的 `_locate`（消掉 0.26~0.34s/步的停走脉冲）；
+            #   但凡本拍不再下发 WASD 的出口，都必须先 `_release_nav_hold()` 幂等松键。
             # ★ 2026-12-05 idv_b14_mapview_alignment（B · D006 可回退）：
             #   屏幕先验粗定位后，下一拍先关图→重开→切全览→重新 align，
             #   不让粗坐标继续长步走（复用既有 `_open_map` 全览点击/复核流程）。
             if self._force_reopen_next:
+                self._release_nav_hold(ctx)
                 self._force_reopen_next = False
                 if self._map_open and not self._close_map(ctx, act):
                     self._last_nav_hold_sec = 0.0
@@ -2667,14 +3022,39 @@ class GlobalRouteController:
                 return True, None
             # ★ 2026-12-03 154123（D006 可回退）：开图左上角血量 <= 阈值 → 先关图按 E 回血再重开图。
             if self._maybe_heal_from_map(ctx, now, act, ready):
+                self._release_nav_hold(ctx)
+                self._last_nav_hold_sec = 0.0
                 return True, None
             obs = self._locate(ctx)
             if not obs.get("ok"):
+                # 定位失败：本拍不发 WASD（navigator 只会 hold_stop），先松持续键。
+                self._release_nav_hold(ctx)
                 # ★ 2026-12-05 idv_b14_mapview_alignment（A）：视图不是全览
                 #   ⇒ 本拍不定位、不走路、不算定位失败；关图后下一拍按既有
                 #   NAV_OPEN → `_open_map`（点全览并复核）重新进入全览。
                 if (self.locate_require_fullview
                         and str(obs.get("reason")) == "view_not_fullview"):
+                    # ★ 2026-12-07 b34（D006 可回退）：`view=unknown` 有界重试，
+                    #   防全览纹理一直读不出时在「关图→重开图」无限循环烧时间。
+                    #   1..N 次只关图重开、不记定位失败；第 N+1 次起关图 +
+                    #   计 1 次定位失败（连续 3 次交 FALLBACK_COOLDOWN）。
+                    #   `myloc/myloc_pin` 或 N<=0 保持旧无限重开（逐字节旧行为）。
+                    _view = str(obs.get("view") or "")
+                    if (_view == "unknown"
+                            and self.fullview_unknown_max_retries > 0):
+                        self._fullview_unknown_retries += 1
+                        if (self._fullview_unknown_retries
+                                > self.fullview_unknown_max_retries):
+                            if self._map_open:
+                                self._close_map(ctx, act)
+                            self._map_open = False
+                            self.phase = NAV_OPEN
+                            self._last_nav_hold_sec = 0.0
+                            self.fail_counts["locate"] += 1
+                            self._after_locate_failure(
+                                now, "view_unknown_loop",
+                                ctx=ctx, act=act, ready=ready)
+                            return True, None
                     if self._map_open and not self._close_map(ctx, act):
                         self._last_nav_hold_sec = 0.0
                         return True, None
@@ -2695,6 +3075,18 @@ class GlobalRouteController:
             self._locate_cooldown_streak = 0
             self._last_obs = obs
             self._observe_motion(ctx, obs, now)
+            # ★ 2026-12-07 b36 P0-2（D006 可回退）：图上紫箱贴脸 Q 空扫未见箱（如隔屏风）→
+            #   重开全览定位后立即点击地图紫箱图标 + 低头跟蓝脚印绕障碍，不再原地空扫 3 轮。
+            if (self._chest_q_fail_native_pending
+                    and self.chest_q_fail_native_nav_enabled
+                    and self._is_map_chest_target()):
+                self._chest_q_fail_native_pending = False
+                self._release_nav_hold(ctx)
+                _q_tid = str((self._target or {}).get("id", ""))
+                if (_q_tid not in self._chest_native_tried
+                        and self._begin_chest_native(
+                            ctx, now, obs, act, ready, reason="q_empty")):
+                    return True, None
             # ★ 2026-11-25 真机：雕像目标跑了 178s 还没到，整局被一个目标拖死。
             #   单目标超时后跳下一个（0=关闭，D006）；不把“方向反了/门卡住”无限放大。
             # 绿3.5 航点即便全局 target_timeout_sec=0 也必须自带硬超时防困。
@@ -2707,11 +3099,16 @@ class GlobalRouteController:
                     # ★ b31 P0-1：本目标刚开始计时 ⇒ 迎战顺延累计清零。
                     self._target_fight_paused_sec = 0.0
                 elif now - self._target_t0 >= self._target_timeout_sec():
+                    self._release_nav_hold(ctx)
+                    self._last_nav_hold_sec = 0.0
                     return self._skip_target(now, "target_timeout", ctx=ctx,
                                              act=act, ready=ready,
                                              percept=percept)
             # 室内长期走路 → 补右键切奔跑（run6 用户实况）。动作在门相位之外做。
-            self._maybe_refresh_run(ctx, now, act, ready)
+            if self._maybe_refresh_run(ctx, now, act, ready):
+                self._release_nav_hold(ctx)
+                self._last_nav_hold_sec = 0.0
+                return True, None
 
             # ★ 2026-11-25/11-29：全览首帧 + 开图行进期每隔 chest_scan_interval_sec 重扫紫箱，
             #   确保点亮迷雾瞬间及时截获紫箱（D006：chest_scan_interval_sec=0.0 仅首帧扫一次）。
@@ -2731,6 +3128,8 @@ class GlobalRouteController:
                 self._chest_scan_at = now
             if self._need_goal:
                 if not self._set_goal(obs):
+                    self._release_nav_hold(ctx)
+                    self._last_nav_hold_sec = 0.0
                     return self._target_failed(now, "plan", ctx=ctx, act=act,
                                                ready=ready, percept=percept)
                 self._need_goal = False
@@ -2742,6 +3141,8 @@ class GlobalRouteController:
                 self._stuck_awaiting_first_step = True
                 # ★ 143153 B1：目标切换首拍先做右转预转向（本拍不 step）。
                 if self._maybe_pre_turn(ctx, now, act, ready, obs):
+                    self._release_nav_hold(ctx)
+                    self._last_nav_hold_sec = 0.0
                     return True, None
 
             # ★ 主动开门：门在路线前方 / 连续两拍被门挡住时，先把「关图按 F」
@@ -2751,6 +3152,7 @@ class GlobalRouteController:
             if (self.door_scan_enabled and not self._green35_active
                     and self._maybe_begin_door(ctx, act, obs, now)):
                 # 动作已转交开门/扫视，本拍按键时长不可再计入移动速度。
+                self._release_nav_hold(ctx)
                 self._last_nav_hold_sec = 0.0
                 return True, None
 
@@ -2762,18 +3164,22 @@ class GlobalRouteController:
             stuck_res = self._maybe_replan_stuck(ctx, now, obs, act, ready,
                                                 percept=percept)
             if isinstance(stuck_res, tuple):
+                self._release_nav_hold(ctx)
                 self._last_nav_hold_sec = 0.0
                 return stuck_res
             if stuck_res:
+                self._release_nav_hold(ctx)
                 self._last_nav_hold_sec = 0.0
                 return True, None
 
             res = self._navigator_step(obs)
             status = (res or {}).get("status")
             if status == "arrived":
+                self._release_nav_hold(ctx)
                 self._phase_after_arrival(ctx, act, ready, percept)
                 return True, None
             if status == "failed":
+                self._release_nav_hold(ctx)
                 self.fail_counts["walk"] += 1
                 # 室内门卡死：靠近门节点 → 关图检查门，交 Loot 开门
                 if (not self._green35_active and self._near_door(obs)
@@ -2788,31 +3194,74 @@ class GlobalRouteController:
                                            percept=percept)
 
             keys = list((res or {}).get("keys") or [])
-            if keys:
-                self.fail_counts["walk"] = 0
-                # ★ 2026-11-29：近距自适应步长（标定拍保持完整 step_sec）。
-                dur = self._adaptive_step_sec(res)
-                # ★ 2026-12-05 idv_b16_probe_approx（① · D006 可回退）：
-                #   标定探针压到 calib_probe_sec（默认 0.60s），不再吃满 step_sec。
-                dur = cap_calib_probe_sec(
-                    dur, (res or {}).get("reason"), self.calib_probe_sec)
-                # ★ 2026-12-05 idv_b14_mapview_alignment（B）：粗定位兜底后的
-                #   本拍/下一拍实际按键时长上限（不是只改计划）。
-                dur = self._apply_approx_step_cap(dur)
-                wp_no, wp_total, dist_goal = self._nav_step_meta()
-                ok = act(ctx,
-                         "全局路线：WASD %s %.2fs @(%.0f,%.0f) wp=%d/%d dist=%.0fpx"
-                         % ("+".join(keys), dur, float(obs["x"]), float(obs["y"]),
-                            wp_no, wp_total, dist_goal),
-                         ready.get("motion", False), _hold_keys, ctx, keys, dur)
-                if not ok:
-                    return True, None
-                # ★ 2026-12-04 Step6 提速①：记录本拍真实按键时长，供下一拍 `_observe_motion`
-                #   用「位移/按键时长」算速（D006 回退时无人读取，保持旧墙钟口径）。
-                self._last_nav_hold_sec = float(dur)
-                self._last_nav_step_at = float(now)
-                # ★ b25（D006）：真正发出一次 WASD 步进 ⇒ 卡死看门狗恢复正常计时。
-                self._stuck_awaiting_first_step = False
+            if not keys:
+                # 标定/等地图稳定等 hold_stop 拍：不持键，先松掉上一拍持续键。
+                self._release_nav_hold(ctx)
+                return True, None
+            self.fail_counts["walk"] = 0
+            # ★ 2026-11-29：近距自适应步长（标定拍保持完整 step_sec）。
+            dur = self._adaptive_step_sec(res)
+            # ★ 2026-12-05 idv_b16_probe_approx（① · D006 可回退）：
+            #   标定探针压到 calib_probe_sec（默认 0.60s），不再吃满 step_sec。
+            dur = cap_calib_probe_sec(
+                dur, (res or {}).get("reason"), self.calib_probe_sec)
+            # ★ 2026-12-05 idv_b14_mapview_alignment（B）：粗定位兜底后的
+            #   本拍/下一拍实际按键时长上限（不是只改计划）。
+            dur = self._apply_approx_step_cap(dur)
+            wp_no, wp_total, dist_goal = self._nav_step_meta()
+            # ★ 2026-12-07 b35 P0-1（D006 可回退）：室内行进间持续按住。
+            #   只在「正常 moving + 非粗定位 + 无粗定位短步配额 + 距终点 > 42px +
+            #   终局 goal 仍在」时启用；否则退回旧精确停走脉冲（先松再走）。
+            use_continuous = bool(
+                self.nav_walk_continuous_enabled
+                and self.nav_walk_continuous_slice_sec > 0
+                and status == "moving"
+                and not obs_is_approx(obs)
+                and int(getattr(self, "_approx_step_cap_ticks", 0)) <= 0
+                and math.isfinite(dist_goal)
+                and dist_goal > self.nav_walk_continuous_near_goal_px
+                and getattr(getattr(self, "_navigator", None),
+                            "goal_xy", None) is not None)
+            if use_continuous:
+                # ★ 2026-12-08 b38（D006 可回退）：纯单键、距终点仍远时视为直道，
+                #   把持续切片从 0.22s 放宽到 0.30s；换向/近终点仍用 0.22s 保精度。
+                _slice = float(self.nav_walk_continuous_slice_sec)
+                _straight = float(self.nav_walk_continuous_straight_slice_sec)
+                if (_straight > 0.0
+                        and len(keys) == 1
+                        and str(keys[0]).lower() in ("w", "a", "d")
+                        and math.isfinite(dist_goal)
+                        and dist_goal > max(120.0,
+                                            self.nav_walk_continuous_near_goal_px * 2.0)):
+                    _slice = max(_slice, _straight)
+                dur = min(float(dur), _slice)
+            else:
+                self._release_nav_hold(ctx)
+            label = ("全局路线：WASD %s %.2fs @(%.0f,%.0f) wp=%d/%d dist=%.0fpx"
+                     % ("+".join(keys), dur, float(obs["x"]), float(obs["y"]),
+                        wp_no, wp_total, dist_goal))
+            if use_continuous:
+                label += "（持续）"
+            ok, held = self._call_hold_keys(
+                act, ctx, label, ready.get("motion", False), keys, dur,
+                continuous=use_continuous)
+            if not ok:
+                self._release_nav_hold(ctx)
+                return True, None
+            # ★ 2026-12-04 Step6 提速①：记录本拍真实按键时长，供下一拍 `_observe_motion`
+            #   用「位移/按键时长」算速（D006 回退时无人读取，保持旧墙钟口径）。
+            self._last_nav_hold_sec = float(dur)
+            self._last_nav_step_at = float(now)
+            # ★ b25（D006）：真正发出一次 WASD 步进 ⇒ 卡死看门狗恢复正常计时。
+            self._stuck_awaiting_first_step = False
+            if held:
+                self._nav_holding = True
+                self._nav_held_keys = tuple(keys)
+                self._nav_hold_last_t = float(now)
+            else:
+                self._nav_holding = False
+                self._nav_held_keys = ()
+                self._nav_hold_last_t = 0.0
             return True, None
 
         # --------------------------------------------------------- NAV_CLOSE
@@ -2954,6 +3403,31 @@ class GlobalRouteController:
                     return True, "Submit"
                 if settle.get("found"):
                     return True, "Settle"
+                if (self.exit_safebox_loot_keep_trying_enabled
+                        and self._prep_room_confirmed
+                        and self._prep_has_loot(ctx, percept)):
+                    gap = max(0.5, float(self.exit_safebox_loot_rearm_sec or 10.0))
+                    if self._safebox_loot_rearm_t <= 0.0:
+                        self._safebox_loot_rearm_t = float(now)
+                    elif (now - self._safebox_loot_rearm_t) >= gap:
+                        self._safebox_loot_cycle = int(
+                            getattr(self, "_safebox_loot_cycle", 0)) + 1
+                        dirs = (["s"], ["a"], ["d"], ["w", "a"], ["w", "d"])
+                        keys = dirs[(self._safebox_loot_cycle - 1) % len(dirs)]
+                        rd = dict(ready or {})
+                        act(ctx, "全局路线：准备房有产出重寻封缄柜(%s)"
+                            % "+".join(keys),
+                            bool(rd.get("motion", False)),
+                            _hold_keys, ctx, keys, 0.65)
+                        self._exit_submit_stuck_done = False
+                        self._exit_submit_rechecks = 0
+                        self._safebox_loot_rearm_t = float(now)
+                        self._begin_exit_submit_wait(
+                            ctx, now, prep_room_confirmed=True)
+                        if self.log:
+                            self.log("[GlobalRoute] 准备房仍有产出(cycle=%d) "
+                                     "→ 移步(%s)重寻封缄柜"
+                                     % (self._safebox_loot_cycle, "+".join(keys)))
                 return True, None
             if self._evac_handoff_ready:
                 # 已把 MapNav 交出去；若 Explore 又回到这里，直接退 Extract
@@ -3233,6 +3707,9 @@ class GlobalRouteController:
                 self._screen_fallback_count = 0
                 self._approx_prior_count = 0
                 self._need_fullview = False
+                # ★ 2026-12-07 b34（D006 可回退）：成功定位 ⇒ `view=unknown`
+                #   有界重开计数断链清零（下一段全览读不出时才重新累计）。
+                self._fullview_unknown_retries = 0
                 if screen_prior is None:
                     self._prior_xy = (float(obs["x"]), float(obs["y"]))
                 out = dict(obs or {"ok": False, "reason": "no_obs"})
@@ -3290,6 +3767,8 @@ class GlobalRouteController:
                            "prior_match": True, "failure_streak": 0}
                     if self.locate_require_fullview:
                         out["map_view"] = "fullview"
+                    # ★ 2026-12-07 b34：粗定位成功同样断链清零 unknown 重开计数。
+                    self._fullview_unknown_retries = 0
                     return out
                 if self.log:
                     self.log("[GlobalRoute] 屏幕先验兜底已达上限 %d 次，仍交回退避"
@@ -3517,6 +3996,21 @@ class GlobalRouteController:
             except Exception:                        # noqa: BLE001
                 req_clear = 0.0
         los = getattr(getattr(nav, "graph", None), "line_of_sight", None)
+
+        def _los_clear(a, b):
+            """★ b35：偏心短 stub 免夹角误杀用的净空视线（与前瞻循环同款 fail-closed）。"""
+            if not callable(los):
+                return True
+            try:
+                return bool(los(a, b, min_clearance_px=req_clear))
+            except TypeError:
+                try:
+                    return bool(los(a, b))
+                except Exception:                # noqa: BLE001
+                    return False
+            except Exception:                    # noqa: BLE001
+                return False
+
         limit = max(float(self.step_slowdown_px),
                     float(self.straight_step_min_dist_px))
         d_ahead = float("inf")
@@ -3530,10 +4024,23 @@ class GlobalRouteController:
             seg_first = None
             seg_prev = None
             sx, sy = p_cur[0] - x, p_cur[1] - y
-            if math.hypot(sx, sy) >= 1.0:
-                d_ahead += math.hypot(sx, sy)
-                seg_first = (sx, sy)
-                seg_prev = (sx, sy)
+            lead_dist = math.hypot(sx, sy)
+            # ★ 2026-12-07 b35 P0-2（D006 可回退）：玩家已贴到中间路点 < lead_stub_px、
+            #   但还有 5~8px 横向偏心 ⇒ 旧逻辑把这根偏心短向量写入 seg_first，前瞻
+            #   第一段 30° 夹角就 break，步长被压到 0.28s 碎步。
+            #   只要从玩家当前位置到 wps[idx+1] 净空可见，就不把偏心 stub 定基准方向，
+            #   改由 wps[idx]→wps[idx+1] 定基准（不穿墙由 LOS 兜底）。
+            stub_exempt = False
+            if (self.adaptive_step_lead_stub_px > 0
+                    and idx + 1 < n and 0.0 < lead_dist
+                    < self.adaptive_step_lead_stub_px):
+                stub_exempt = _los_clear(
+                    (x, y), (float(wps[idx + 1][0]), float(wps[idx + 1][1])))
+            if lead_dist >= 1.0:
+                d_ahead += lead_dist
+                if not stub_exempt:
+                    seg_first = (sx, sy)
+                    seg_prev = (sx, sy)
             k = idx
             while k + 1 < n and d_ahead < limit:
                 p_nxt = (float(wps[k + 1][0]), float(wps[k + 1][1]))
@@ -3571,13 +4078,24 @@ class GlobalRouteController:
                 k += 1
         d = d_ahead
         goal = tuple(getattr(nav, "goal_xy", None) or ())
+        goal_dist = float("inf")
         if goal:
-            d = min(d, math.hypot(float(goal[0]) - x, float(goal[1]) - y))
+            goal_dist = math.hypot(float(goal[0]) - x, float(goal[1]) - y)
+            d = min(d, goal_dist)
         if not math.isfinite(d):
             return dur
         if d < self.step_slowdown_px:
             scaled = self.step_sec * (d / max(1.0, self.step_slowdown_px))
-            return max(self.step_min_sec, min(self.step_sec, scaled))
+            # ★ 2026-12-07 b35 P0-2（D006 可回退）：远距（终点仍 > step_slowdown_px）
+            #   的非末路点保底 `adaptive_step_mid_min_sec`（默认 0.50s），不再让中间
+            #   路点与终局共用 0.28s 碎步；靠近终点/末路点仍严格保留旧 step_min_sec。
+            floor = float(self.step_min_sec)
+            if (self.adaptive_step_mid_min_sec > self.step_min_sec
+                    and bool(wps) and idx < len(wps) - 1
+                    and goal_dist > self.step_slowdown_px):
+                floor = min(float(self.step_sec),
+                            float(self.adaptive_step_mid_min_sec))
+            return max(floor, min(self.step_sec, scaled))
         if (looked_ahead >= 1
                 and self.straight_step_sec > self.step_sec
                 and d >= self.straight_step_min_dist_px):
@@ -3923,6 +4441,10 @@ class GlobalRouteController:
         返回：False = 没卡死；True = 本拍已占用（脱困动作）；tuple = 撤离交接
         （`_skip_target` 在撤离期会给 `(True, "MapNav"/"Extract")`）。
         """
+        # ★ 2026-12-20 b49（D006 可回退）：盲扫脱困进行中（`_blind_sweep` 非空）⇒
+        #   本拍只做「上一向位移实测 → 成功退出 / 发下一向」，绝不走旧卡死判定。
+        if self._blind_sweep is not None:
+            return self._blind_sweep_after_step(ctx, now, obs, act, ready)
         if self.stuck_replan_sec <= 0 or not self._target:
             return False
         # ★ 194501（D006）：未变窗/重规划上限取有效值（全局温和提速 → 撤离时间压）。
@@ -4171,6 +4693,13 @@ class GlobalRouteController:
                     and self.same_spot_turn_escape_enabled):
                 esc_reason = "same_spot_turn"
                 deep_retreat = False
+            # ★ 2026-12-20 b49（D006 可回退）：升级脱困前先做「盲扫八向 + 地图实测」——
+            #   旧 STUCK_3D_ESCAPE 前探只靠光流判 moved，小口袋里假阳性（回 NAV 仍同点）。
+            #   冷却期/开关关 ⇒ 跳过，逐字节走下面的旧 `_begin_stuck_3d_escape`。
+            if (self._blind_sweep_allowed(now)
+                    and self._begin_blind_sweep(ctx, now, obs, act, ready,
+                                                esc_reason, tid)):
+                return True
             if self._begin_stuck_3d_escape(ctx, now, obs, act, ready,
                                            ux, uy, esc_reason,
                                            deep_retreat=deep_retreat):
@@ -4295,6 +4824,159 @@ class GlobalRouteController:
         self._target_t0 = 0.0
         return True
 
+    # ------------------------------------------------- BLIND_SWEEP（b49 · 20261220）
+    def _blind_sweep_order(self):
+        """8 向按键顺序：后退/左右横移优先（贴墙时前方必堵），再斜后、前向。"""
+        return (("s",), ("a",), ("d",), ("s", "a"), ("s", "d"),
+                ("w",), ("w", "a"), ("w", "d"))
+
+    def _blind_sweep_allowed(self, now):
+        """盲扫脱困总闸 + 冷却闸（D006：`stuck_blind_sweep_enabled=False` ⇒ 恒 False）。"""
+        if not (self.stuck_blind_sweep_enabled
+                and self.stuck_blind_sweep_hold_sec > 0
+                and self.stuck_blind_sweep_min_px > 0):
+            return False
+        cd = float(self.stuck_blind_sweep_cooldown_sec or 0.0)
+        if cd > 0 and self._blind_sweep_done_at > 0:
+            try:
+                if (float(now) - float(self._blind_sweep_done_at)) < cd:
+                    return False
+            except (TypeError, ValueError):
+                pass
+        return True
+
+    def _begin_blind_sweep(self, ctx, now, obs, act, ready, esc_reason, tid):
+        """★ 2026-12-20 b49：进入「盲扫八向 + 地图实测位移」脱困。
+
+        与 `STUCK_3D_ESCAPE` 的区别：不靠光流判 moved（小口袋里假阳性），
+        每按住一个方向 hold_sec 后**直接用 NAV_WALK 下一拍 `_locate` 读到的地图坐标记账**，
+        位移 ≥ min_px 才算脱困（全程地图保持开着，不关图不重开图）。
+        返回 True = 已进入（第一向已发出）；False = 未进入。
+        """
+        if not (self._blind_sweep_enabled_guard(ctx, act)):
+            return False
+        try:
+            xy = (float(obs["x"]), float(obs["y"]))
+        except (TypeError, KeyError, ValueError):
+            return False
+        self._blind_sweep = {
+            "origin": xy,
+            "i": 0,
+            "order": [tuple(k) for k in self._blind_sweep_order()],
+            "tried": [],
+            "pending": None,
+            "reason": str(esc_reason or ""),
+            "target": tid,
+            "t0": float(now),
+        }
+        if self.log:
+            self.log("[GlobalRoute] %s 卡死升级（%s）→ 改走**盲扫脱困**：8 向 × %.2fs，"
+                     "每向按地图坐标实测位移（≥%.0fpx 才算脱困）origin=(%.1f,%.1f)"
+                     % (tid, esc_reason, self.stuck_blind_sweep_hold_sec,
+                        self.stuck_blind_sweep_min_px, xy[0], xy[1]))
+        self._save_live_snap(ctx, "blind_sweep_start", now, force=True)
+        if self._blind_sweep_issue(ctx, now, act, ready):
+            return True
+        self._blind_sweep = None
+        return False
+
+    def _blind_sweep_enabled_guard(self, ctx, act):
+        return bool(self.stuck_blind_sweep_enabled
+                    and self.stuck_blind_sweep_hold_sec > 0
+                    and self.stuck_blind_sweep_min_px > 0
+                    and ctx is not None and callable(act))
+
+    def _blind_sweep_issue(self, ctx, now, act, ready):
+        """按住第 i 个方向 hold_sec；地图保持开着，下一拍 NAV_WALK 的 `_locate` 读坐标验收。"""
+        sw = self._blind_sweep
+        if not isinstance(sw, dict):
+            return False
+        order = sw.get("order") or []
+        i = int(sw.get("i", 0))
+        if i >= len(order):
+            return False
+        keys = list(order[i])
+        hold = float(self.stuck_blind_sweep_hold_sec)
+        ok = bool(act(ctx, "全局路线：盲扫脱困 %s %.2fs（第 %d/%d 向）"
+                      % ("+".join(keys), hold, i + 1, len(order)),
+                      bool((ready or {}).get("motion", False)),
+                      _hold_keys, ctx, keys, hold))
+        sw["i"] = i + 1
+        sw["pending"] = keys
+        sw["pending_ok"] = ok
+        # 只看位移、不做别的：把卡死计时基线刷回 origin，避免盲扫途中被旧判定打断。
+        self._stuck_anchor = sw["origin"]
+        self._stuck_since = float(now)
+        self._stuck_box_hist = []
+        return True
+
+    def _blind_sweep_after_step(self, ctx, now, obs, act, ready):
+        """盲扫进行中：每拍 `_locate` 读到坐标后先验上一向的实测位移，
+        再决定成功退出 / 试下一向 / 8 向全失败收尾（全程地图保持开着，不关图重开）。
+
+        返回 True = 本拍已占用（成功退出 或 已发下一向 / 已收尾）。
+        """
+        sw = self._blind_sweep
+        if not isinstance(sw, dict):
+            return False
+        try:
+            xy = (float(obs["x"]), float(obs["y"]))
+        except (TypeError, KeyError, ValueError):
+            return False
+        ox, oy = sw["origin"]
+        moved = math.hypot(xy[0] - ox, xy[1] - oy)
+        pending = sw.get("pending")
+        if pending:
+            sw["pending"] = None
+            try:
+                sw["tried"].append(("+".join(pending), round(moved, 1)))
+            except Exception:                        # noqa: BLE001
+                pass
+            if moved >= float(self.stuck_blind_sweep_min_px):
+                tid = sw.get("target", "?")
+                if self.log:
+                    self.log("[GlobalRoute] 盲扫脱困成功：%s 位移 %.1fpx（≥%.0fpx，方向 %s，"
+                             "origin=(%.1f,%.1f) → now=(%.1f,%.1f)）→ 清卡死计数、重规划原目标"
+                             % (tid, moved, self.stuck_blind_sweep_min_px,
+                                "+".join(pending), ox, oy, xy[0], xy[1]))
+                self._blind_sweep = None
+                self._blind_sweep_done_at = float(now)
+                self._stuck_replans = 0
+                self._stuck_origin = None
+                self._stuck_anchor = xy
+                self._stuck_since = float(now)
+                self._stuck_box_hist = []
+                self._stuck_awaiting_first_step = True
+                self._last_stuck_skip_xy = None
+                self._same_spot_skip_count = 0
+                self._narrow_guard_escalate = False
+                self._need_goal = True
+                self._target_t0 = 0.0
+                return True
+        if self._blind_sweep_issue(ctx, now, act, ready):
+            return True
+        # 8 向全试完仍无有效位移 → 结束盲扫，交回原 STUCK_3D_ESCAPE 链路。
+        tried = sw.get("tried") or []
+        if self.log:
+            self.log("[GlobalRoute] 盲扫脱困结束：8 向 × %.2fs 均无有效位移（%s）→ 交回原 "
+                     "STUCK_3D_ESCAPE 链路"
+                     % (self.stuck_blind_sweep_hold_sec,
+                        "、".join("%s %.1fpx" % (d, m) for d, m in tried) or "无读数"))
+        self._blind_sweep = None
+        self._blind_sweep_done_at = float(now)
+        self._stuck_anchor = xy
+        self._stuck_since = float(now)
+        self._stuck_box_hist = []
+        # 别让「replans 已超上限」在盲扫失败后直接弃锚点：压回触发线以下，
+        # 让下一轮卡死先走旧的 STUCK_3D_ESCAPE（冷却期内不会再进盲扫）。
+        try:
+            self._stuck_replans = max(
+                0, min(int(self._stuck_replans),
+                       max(1, int(self.stuck_3d_trigger_replan) - 1)))
+        except (TypeError, ValueError):
+            pass
+        return True
+
     # ------------------------------------------------- STUCK_3D_ESCAPE（201209）
     def _begin_stuck_3d_escape(self, ctx, now, obs, act, ready, ux, uy,
                                reason, deep_retreat=False):
@@ -4338,6 +5020,18 @@ class GlobalRouteController:
         except (TypeError, KeyError, ValueError):
             xy = None
         map_turn_deg = 0.0
+        route_turn_deg = 0.0
+        walker = getattr(nav, "walker", None) if nav is not None else None
+        vec_w = getattr(walker, "vec_w", None) if walker is not None else None
+        if xy is not None and yaw_delta_deg is not None and vec_w is not None:
+            try:
+                rxy = self._route_target_xy(obs) or self._target_xy()
+                if rxy is not None:
+                    rv = (float(rxy[0]) - xy[0], float(rxy[1]) - xy[1])
+                    if math.hypot(rv[0], rv[1]) > 1e-6:
+                        route_turn_deg = float(yaw_delta_deg(vec_w, rv))
+            except Exception:                        # noqa: BLE001
+                route_turn_deg = 0.0
         if force_turn or turn_escape:
             # 交替口径沿用现有 _stuck_side_flip 奇偶（+90 / -90 轮换）。
             map_turn_deg = (90.0 if (int(getattr(self, "_stuck_side_flip", 0))
@@ -4346,8 +5040,6 @@ class GlobalRouteController:
         elif xy is not None and compute_map_open_direction is not None \
                 and yaw_delta_deg is not None:
             try:
-                walker = getattr(nav, "walker", None) if nav is not None else None
-                vec_w = getattr(walker, "vec_w", None) if walker is not None else None
                 res = compute_map_open_direction(
                     getattr(self, "graph", None), xy,
                     blocked_dir=(ux, uy) if ux is not None else None)
@@ -4366,6 +5058,11 @@ class GlobalRouteController:
             "uy": uy,
             "map_turn_deg": float(map_turn_deg),
             "map_turn_applied": False,
+            "route_turn_deg": float(route_turn_deg),
+            "route_aligned": False,
+            "jumps_done": 0,
+            "jump_moved_steps": 0,
+            "jump_exhausted": False,
             "extra_yaw_deg": 0.0,
             "stage": "orient",
             "probes_done": 0,
@@ -4432,8 +5129,21 @@ class GlobalRouteController:
                      "（室内门·未开）→ 下一拍继续 3D 脱困")
         return True
 
+    def _check_low_obstacle(self, ctx):
+        """b36 P0-1：安全调用低矮障碍判别（支持单测注入 `_low_obstacle_fn`）。"""
+        fn = getattr(self, "_low_obstacle_fn", None) or detect_low_obstacle
+        if not callable(fn):
+            return {"valid": False, "is_low_obstacle": False}
+        try:
+            res = fn(_ctx_frame(ctx))
+            return res if isinstance(res, dict) else {"valid": False, "is_low_obstacle": False}
+        except Exception as e:                       # noqa: BLE001
+            if self.log:
+                self.log("[GlobalRoute] 低矮障碍判别异常：%r" % (e,))
+            return {"valid": False, "is_low_obstacle": False}
+
     def _tick_stuck_3d_escape(self, ctx, now, act, ready, percept):
-        """`STUCK_3D_ESCAPE` 单拍：orient（调视角/找扇区） → step（W+光流验证）。"""
+        """`STUCK_3D_ESCAPE` 单拍：orient / jump（低矮障碍跳跃越障） / step（W+光流验证）。"""
         ready = dict(ready or {})
         st = self._stuck_3d_state
         if not isinstance(st, dict):
@@ -4447,6 +5157,79 @@ class GlobalRouteController:
 
         # 顺手开门：只认「室内门·未开」；绝不对 gate 误按（会把人放出楼/关回去）。
         if self._try_stuck_3d_door(ctx, now, act, ready, percept, st):
+            return True, None
+
+        # ★ 2026-12-07 b36 P0-1（D006 可回退）：进入 orient 首检低矮障碍 → 直接沿全局路线方向+Space 跳越。
+        if (st.get("stage") == "orient"
+                and self.stuck_jump_escape_enabled
+                and self.stuck_jump_max_attempts > 0
+                and int(st.get("jumps_done", 0)) < self.stuck_jump_max_attempts
+                and not st.get("jump_exhausted")):
+            lo = self._check_low_obstacle(ctx)
+            if lo.get("valid") and lo.get("is_low_obstacle"):
+                if not st.get("route_aligned"):
+                    st["route_aligned"] = True
+                    rdeg = float(st.get("route_turn_deg") or 0.0)
+                    if abs(rdeg) >= 15.0:
+                        act(ctx, "全局路线：低矮障碍面朝全局路线 %.0f°" % rdeg,
+                            ready.get("motion", False),
+                            _motion(ctx).turn_deg, rdeg)
+                        self.mark_camera_turned("stuck_3d_escape")
+                        self._grab_frame(ctx)
+                st["stage"] = "jump"
+                if self.log:
+                    self.log("[GlobalRoute] STUCK_3D_ESCAPE 识别低矮障碍"
+                             "（low=%.2f open=%.2f）→ 沿全局路线方向跳跃越障"
+                             % (float(lo.get("lower_blocked", 0.0)),
+                                float(lo.get("upper_open", 0.0))))
+
+        if st.get("stage") == "jump":
+            attempt = int(st.get("jumps_done", 0))
+            if (not self.stuck_jump_escape_enabled
+                    or attempt >= self.stuck_jump_max_attempts):
+                st["jump_exhausted"] = True
+                st["stage"] = "orient"
+                return True, None
+            jump_keys = (["w"], ["w", "a"], ["w", "d"])[attempt % 3]
+            pre = _ctx_frame(ctx)
+            try:
+                pre = pre.copy() if hasattr(pre, "copy") else pre
+            except Exception:                        # noqa: BLE001
+                pass
+            act(ctx, "全局路线：低矮障碍跳跃越障 %s+space（%d/%d）"
+                % ("+".join(jump_keys), attempt + 1, self.stuck_jump_max_attempts),
+                ready.get("motion", False),
+                _jump_move_keys, ctx, jump_keys, self.stuck_jump_hold_sec)
+            self._grab_frame(ctx)
+            st["jumps_done"] = attempt + 1
+            motion = {}
+            if measure_step_motion is not None:
+                try:
+                    motion = measure_step_motion(
+                        pre, _ctx_frame(ctx),
+                        min_flow_px=self.stuck_3d_min_flow_px) or {}
+                except Exception:                    # noqa: BLE001
+                    motion = {}
+            if (self.stuck_3d_door_check_after_step_enabled
+                    and motion.get("valid")
+                    and self._try_stuck_3d_door(ctx, now, act, ready, None, st,
+                                                refresh=True)):
+                self._finish_stuck_3d_escape("door_opened")
+                return True, None
+            lo_after = self._check_low_obstacle(ctx)
+            still_low = bool(
+                lo_after.get("valid") and lo_after.get("is_low_obstacle"))
+            if motion.get("valid") and motion.get("moved"):
+                st["jump_moved_steps"] = int(st.get("jump_moved_steps", 0)) + 1
+                if not still_low or int(st["jumps_done"]) >= self.stuck_jump_max_attempts:
+                    self._finish_stuck_3d_escape("jump_escaped")
+                return True, None
+            if not motion.get("valid"):
+                self._finish_stuck_3d_escape("jump_no_frame")
+                return True, None
+            if int(st["jumps_done"]) >= self.stuck_jump_max_attempts:
+                st["jump_exhausted"] = True
+                st["stage"] = "orient"
             return True, None
 
         if st.get("stage") == "orient":
@@ -4551,7 +5334,17 @@ class GlobalRouteController:
             if not motion.get("valid"):
                 self._finish_stuck_3d_escape("step_no_frame")
                 return True, None
-            # valid but not moved（按键空转）：探测用尽则收尾，否则换角度再试。
+            # valid but not moved（按键空转）：先查低矮障碍可否跳跃越过；否则换角度再试。
+            if (self.stuck_jump_escape_enabled
+                    and self.stuck_jump_max_attempts > 0
+                    and not st.get("jump_exhausted")
+                    and int(st.get("jumps_done", 0)) < self.stuck_jump_max_attempts):
+                lo_step = self._check_low_obstacle(ctx)
+                if lo_step.get("valid") and lo_step.get("is_low_obstacle"):
+                    st["stage"] = "jump"
+                    if self.log:
+                        self.log("[GlobalRoute] STUCK_3D_ESCAPE 前探受阻且前方为低矮障碍 → 切跳跃越障")
+                    return True, None
             if int(st["probes_done"]) >= self.stuck_3d_max_probes:
                 self._finish_stuck_3d_escape("max_probes")
                 return True, None
@@ -4577,10 +5370,206 @@ class GlobalRouteController:
             self.log("[GlobalRoute] STUCK_3D_ESCAPE 结束（%s）→ 重开图继续原目标"
                      % reason)
 
-    def _after_locate_failure(self, now, reason=""):
+    def _recovery_esc_key(self):
+        """清 UI 用的 esc 键名：优先跟随 `nav.brain()`（`close_key_fallback`）。"""
+        try:
+            from core import nav as _nav
+            return str(getattr(_nav.brain(), "esc_key", "esc") or "esc")
+        except Exception:                            # noqa: BLE001
+            return "esc"
+
+    def _open_map_blind_key(self):
+        """降级盲走的下一拍按键：按 w/d/s/a 轮换（跨次保留下标，不来回顶同一堵墙）。"""
+        keys = ("w", "d", "s", "a")
+        key = keys[int(self._open_map_blind_idx) % len(keys)]
+        self._open_map_blind_idx = int(self._open_map_blind_idx) + 1
+        return key
+
+    def _open_map_recovery(self, ctx, now, act, ready):
+        """★★★ 2026-12-13 P0（D006 可回退）：`open_map_failed` 专用恢复链 ★★★
+
+        背景（`2026-12-13.jsonl` 11:12:43~45，当日 63 局 57 成 6 败全部同一条链）：
+        `STUCK_3D_ESCAPE` 收尾 → NAV_OPEN 连按 3 次 G 全部「0.8s 内没等到地图闸」→
+        `定位失败 #1/#2/#3：open_map_failed` → **只按次数退避** 6s → 醒来同一姿势
+        再开图 → 再失败，整局在 40px 带内打转，背包 0，结算判「迷失」。
+
+        「按 G 无效」的真实成因不是「等得不够久」，而是：
+          ① **残留界面吞键**（设置页/背包/结算弹窗/死亡镜头盖住画面 ⇒ G 被吃）；
+          ② **图其实开着、只是模板闸读不出**（幂等开图会直接放行，但 `_map_open`
+             缓存是 False，后续相位按「没开」处理，来回空转）。
+        这两类都不是「退避」能治的 ⇒ 按连续失败次数分级处置：
+
+        | 次数 | 动作 | 开关 |
+        |---|---|---|
+        | 1 | 清 UI：图开着先闭环关图（关不掉按 esc_key）→ 点一次安全光标位 | `open_map_recovery_clear_ui_enabled` |
+        | 2 | 等 `guard_sec` 地图闸窗口 → 转 `alt_turn_deg` 后**长按** G（换开图方式） | `open_map_recovery_alt_method_enabled` |
+        | 3+ | 降级**不依赖开图**：确认图已关 → 轮换 w/d/s/a 盲走 `blind_sec`，日志明写「已降级」 | `open_map_recovery_blind_walk_enabled` |
+
+        ⚠️ 所有输入都走 `act()` 权限闸（不新造底层输入）；`time.sleep` 只用于等闸窗口。
+        ⚠️ 盲走前**必须**确认地图已关 —— 关不掉就跳过本拍（绝不在全览图上按住 WASD 拖动）。
+        返回 dict 说明本拍做了什么（测试断言用）；未做任何事返回 `{}`。
+        """
+        self._open_map_fail_streak = int(self._open_map_fail_streak) + 1
+        n = int(self._open_map_fail_streak)
+        rd = dict(ready or {})
+        done = {}
+        # 盲走轮换下标跨次保留：连着降级时换方向，不来回顶同一堵墙。
+        # ---- 3 次及以上：降级盲走（不依赖开图）----
+        # 降级盲走有上限（`blind_steps`），用完就不再自己挪，只报日志等退避/兜底。
+        if (n >= 3 and self.open_map_recovery_blind_walk_enabled
+                and self.open_map_recovery_blind_sec > 0
+                and int(self._open_map_blind_used)
+                < int(self.open_map_recovery_blind_steps)):
+            if self._map_open:
+                try:
+                    closed = bool(self._close_map(ctx, act))
+                except Exception:                    # noqa: BLE001
+                    closed = False
+                if not closed:
+                    if self.log:
+                        self.log("[GlobalRoute] 开图失败已降级盲走，但地图关不掉"
+                                 " → 本拍跳过盲走（绝不在全览图上按 WASD）")
+                    return done
+            key = self._open_map_blind_key()
+            label = ("全局路线：开图失败降级盲走 %s %.2fs（第 %d 次开图失败，"
+                     "已不依赖开图）" % (key, self.open_map_recovery_blind_sec, n))
+            ok = bool(act(ctx, label, rd.get("motion", False), _hold_keys, ctx,
+                          [key], self.open_map_recovery_blind_sec))
+            if ok:
+                self._open_map_blind_used = int(self._open_map_blind_used) + 1
+                self.mark_camera_turned("open_map_recovery_blind")
+                self._need_goal = True
+                self._target_t0 = 0.0
+                self.phase = NAV_OPEN
+                done["blind"] = key
+            if self.log:
+                self.log("[GlobalRoute] 开图失败恢复：第 %d 次 → 已降级**不依赖开图**"
+                         "的盲走 %s %.2fs（%s，本局已用 %d/%d 步）"
+                         % (n, key, self.open_map_recovery_blind_sec,
+                            "已执行" if ok else "动作未放行",
+                            int(self._open_map_blind_used),
+                            int(self.open_map_recovery_blind_steps)))
+            return done
+        if n >= 3:
+            # 降级盲走预算用完（或该开关关闭）：不再自己挪窝，交通用退避/Explore 兜底，
+            # 但**明确打一行**说明本局已降级到极限，便于真机复跑判读。
+            if self.log:
+                self.log("[GlobalRoute] 开图失败恢复：第 %d 次，降级盲走预算已用尽"
+                         "（%d/%d）→ 本拍只退避，不再自行挪窝"
+                         % (n, int(self._open_map_blind_used),
+                            int(self.open_map_recovery_blind_steps)))
+            return done
+        # ---- 第 2 次：等闸窗口 + 换一种开图方式（长按 G，先转镜头）----
+        if n == 2 and self.open_map_recovery_alt_method_enabled:
+            if self.open_map_recovery_guard_sec > 0:
+                time.sleep(self.open_map_recovery_guard_sec)
+            deg = float(self.open_map_recovery_alt_turn_deg)
+            if abs(deg) >= 1.0:
+                try:
+                    act(ctx, "全局路线：开图失败换法预转镜头 %+.0f°" % deg,
+                        rd.get("motion", False), _motion(ctx).turn_deg, deg)
+                    self.mark_camera_turned("open_map_recovery_alt")
+                except Exception:                    # noqa: BLE001
+                    pass
+            key = "g"
+            try:
+                from core import nav as _nav
+                key = str(getattr(_nav.brain(), "open_key", "g") or "g")
+            except Exception:                        # noqa: BLE001
+                key = "g"
+            hold_ms = int(self.open_map_recovery_alt_hold_ms)
+            try:
+                act(ctx, "全局路线：开图失败换法长按开图(%s %dms)" % (key, hold_ms),
+                    rd.get("nav_map", False), ctx.inp.key_tap, key,
+                    hold_ms=hold_ms)
+                done["alt_hold"] = hold_ms
+            except Exception as e:                   # noqa: BLE001
+                if self.log:
+                    self.log("[GlobalRoute] 换法长按开图异常：%r" % (e,))
+            # 长按若真的把图打开了，当场认账，别让下一拍再点按一次（那会把图关掉）。
+            opened = False
+            try:
+                from core import nav as _nav
+                opened = _nav.map_is_open(ctx) is True
+            except Exception:                        # noqa: BLE001
+                opened = False
+            if opened:
+                self._map_open = True
+                self._needs_reopen = False
+                self._opened_at = self.clock()
+                self.phase = NAV_OPEN_WAIT
+                done["opened"] = True
+                self._open_map_fail_streak = 0
+                if self.log:
+                    self.log("[GlobalRoute] 开图失败恢复：换法（转 %+.0f° + 长按 %s "
+                             "%dms）后地图闸已开 → 直接进 NAV_OPEN_WAIT"
+                             % (deg, key, hold_ms))
+            elif self.log:
+                self.log("[GlobalRoute] 开图失败恢复：第 2 次 → 等闸 %.2fs 后换法"
+                         "（转 %+.0f° + 长按 %s %dms），图仍未开"
+                         % (self.open_map_recovery_guard_sec, deg, key, hold_ms))
+            return done
+        # ---- 第 1 次（或换法开关关闭时）：清 UI ----
+        if self.open_map_recovery_clear_ui_enabled:
+            closed = None
+            if self._map_open:
+                try:
+                    closed = bool(self._close_map(ctx, act))
+                except Exception:                    # noqa: BLE001
+                    closed = False
+            if closed is False:
+                # 闭环关不掉 ⇒ 再按一次 esc（残留界面最常见的出口）。
+                esc = self._recovery_esc_key()
+                try:
+                    act(ctx, "全局路线：开图失败清 UI 按 %s" % esc,
+                        rd.get("nav_map", False), ctx.inp.key_tap, esc)
+                    done["esc"] = esc
+                except Exception:                    # noqa: BLE001
+                    pass
+            # 点一次屏幕空白（安全光标位，`_open_map` 收尾也是这个点）：
+            # 用来顶掉「点任意区域继续」这类透明遮罩，绝不在关键按钮上盲点。
+            try:
+                x, y = self.cursor_safe_xy
+                act(ctx, "全局路线：开图失败清 UI 点空白 (%d,%d)" % (int(x), int(y)),
+                    rd.get("nav_map", False), ctx.inp.tap, x, y,
+                    hold_ms=60, human=False)
+                done["blank_tap"] = (x, y)
+            except Exception as e:                   # noqa: BLE001
+                if self.log:
+                    self.log("[GlobalRoute] 清 UI 点空白异常：%r" % (e,))
+            if self.log:
+                self.log("[GlobalRoute] 开图失败恢复：第 %d 次 → 清 UI"
+                         "（图开着=%s，闭环关图=%s，esc=%s，点空白=%s）"
+                         % (n, self._map_open, closed,
+                            done.get("esc"), done.get("blank_tap")))
+        return done
+
+    def _after_locate_failure(self, now, reason="", *, ctx=None, act=None,
+                              ready=None):
         if self.log:
             self.log("[GlobalRoute] 定位失败 #%d：%s"
                      % (int(self.fail_counts.get("locate", 0)), reason or "unknown"))
+        # ★ 2026-12-13 P0（D006 可回退）：`open_map_failed` **专用恢复链**。
+        #   通用退避只按次数等一会儿，而「按 G 无效」多半是残留界面吞键或图其实已开，
+        #   等完回来同一个姿势必然再失败（12-13 六局失败的同一闭环）。这里按连续
+        #   失败次数分级处置，且**照旧**往下走通用退避逻辑，不改变原有兜底。
+        if self.open_map_recovery_enabled:
+            is_open_fail = (
+                str(reason) == "open_map_failed"
+                or (self.view_unknown_loop_recovery_enabled
+                    and str(reason) == "view_unknown_loop")
+            )
+            if is_open_fail and act is not None:
+                try:
+                    self._open_map_recovery(ctx, now, act, ready or {})
+                except Exception as e:               # noqa: BLE001
+                    if self.log:
+                        self.log("[GlobalRoute] 开图失败恢复链异常：%r" % (e,))
+            elif not is_open_fail:
+                # ★ 别的定位错误说明 G 是有效的（图确实开出来了），连续计数作废。
+                #   这里**不要求** act/ctx —— `_after_locate_failure` 的其它调用点
+                #   本来就不带动作，若一并放过会让 streak 跨相位无限累积。
+                self._open_map_fail_streak = 0
         if self.fail_counts["locate"] >= 3:
             self.phase = FALLBACK_COOLDOWN
             self._fallback_until = now + self.locate_fallback_sec
@@ -4588,6 +5577,10 @@ class GlobalRouteController:
             self._locate_cooldown_streak += 1
             self.fail_counts["locate"] = 0
             self._screen_fallback_count = 0
+            # ★ 2026-12-07 b35 P0-4（D006 可回退）：进入退避同时清粗定位连续计数，
+            #   防止退避结束后首帧立刻再撞上限连吃二次 6s 死等。
+            if self.approx_prior_reset_on_cooldown_enabled:
+                self._approx_prior_count = 0
             if self.log:
                 self.log("[GlobalRoute] 连续定位失败 3 次 → 退避 %.1fs，交 Explore 兜底"
                          % self.locate_fallback_sec)
@@ -4753,7 +5746,72 @@ class GlobalRouteController:
             except Exception as e:                    # noqa: BLE001
                 if self.log:
                     self.log("[GlobalRoute] 标定死锁脱困关图异常：%r" % (e,))
-        if r % 2 == 1:
+        # ★ 2026-12-16 b39（D006 可回退）：Loot 漏按 ESC 时角色会被交互锁死在原地；
+        #   若真帧仍有「取消 ESC」提示（r>=1）或已连续标定死锁 r>=2，先按 ESC 解冻并防误开设置页。
+        if (self.calib_deadlock_esc_enabled
+                and reason == "calibration_failed"
+                and int(st.get("esc_tries", 0)) < int(self.calib_deadlock_esc_max)
+                and ctx is not None and callable(act)):
+            has_cancel_esc = False
+            try:
+                import numpy as _np
+                from core import hud as _hud
+                _f = _ctx_frame(ctx)
+                if isinstance(_f, _np.ndarray) and _f.size > 0:
+                    has_cancel_esc = _hud.pickup_has_cancel_esc(
+                        _hud.PickupReader().read(_f))
+            except Exception:                        # noqa: BLE001
+                has_cancel_esc = False
+            if has_cancel_esc or r >= 2:
+                ok_esc = act(ctx, "全局路线：标定死锁按ESC解冻(%s)" % tid,
+                             bool(rd.get("interact", False)),
+                             ctx.inp.key_tap, "esc")
+                if ok_esc:
+                    st["esc_tries"] = int(st.get("esc_tries", 0)) + 1
+                    try:
+                        import numpy as _np
+                        from core import hud as _hud
+                        if self.settle_sec > 0:
+                            time.sleep(min(0.25, self.settle_sec))
+                        self._grab_frame(ctx)
+                        _f2 = _ctx_frame(ctx)
+                        if isinstance(_f2, _np.ndarray) and _f2.size > 0:
+                            sr = _hud.SettingsPageReader().read(_f2)
+                            if isinstance(sr, dict) and sr.get("found"):
+                                act(ctx, "全局路线：误触ESC打开设置页→再按ESC关闭",
+                                    bool(rd.get("interact", False)),
+                                    ctx.inp.key_tap, "esc")
+                    except Exception:                # noqa: BLE001
+                        pass
+        # ★ 2026-12-13 P1（D006 可回退）：脱困手段扩展，但 **r=1 / r=2 逐字节不变**。
+        #   r=1 长后退 s（旧）｜r=2 转身 ±90° + 前移 w（旧）
+        #   r=3 斜向滑墙 s+a / s+d（新，`calib_breakout_diag_enabled`，关=旧长后退）
+        #   r>=4 180° 掉头长走 w（新，`calib_breakout_uturn_enabled`，关=旧转身前移）
+        use_diag = (r == 3 and self.calib_breakout_diag_enabled)
+        use_uturn = (r >= 4 and self.calib_breakout_uturn_enabled)
+        if use_diag:
+            # 墙角贴死时直线动不了，斜向能顺墙滑开。左/右按死点 x 交替，同一局连撞换边。
+            try:
+                _spot = st.get("spot") or ()
+                side = "a" if (int(float(_spot[0])) % 2 == 0) else "d"
+            except (TypeError, IndexError, ValueError):
+                side = "a"
+            keys = ["s", side]
+            act(ctx, "全局路线：标定死锁斜向滑墙 %s %.1fs（%s）"
+                % ("+".join(keys), dur, tid),
+                rd.get("motion", False), _hold_keys, ctx, keys, dur)
+            self.mark_camera_turned("calib_deadlock_diag")
+            how = "斜向滑墙 %s %.1fs" % ("+".join(keys), dur)
+        elif use_uturn:
+            # 死点被塞在死角/回字形里时只有掉头才能离开；先转身再长走，不面朝墙推。
+            deg = 180.0
+            act(ctx, "全局路线：标定死锁掉头 %+.0f°（%s）" % (deg, tid),
+                rd.get("motion", False), _motion(ctx).turn_deg, deg)
+            act(ctx, "全局路线：标定死锁掉头长走 %.1fs（%s）" % (dur, tid),
+                rd.get("motion", False), _hold_keys, ctx, ["w"], dur)
+            self.mark_camera_turned("calib_deadlock_uturn")
+            how = "掉头 %+.0f° + 长走 w %.1fs" % (deg, dur)
+        elif r % 2 == 1:
             # 奇数轮：长后退（脱离贴墙/贴门框的死点；比 0.35s 探针长 3.4 倍）
             act(ctx, "全局路线：标定死锁长后退 %.1fs（%s）" % (dur, tid),
                 rd.get("motion", False), _hold_keys, ctx, ["s"], dur)
@@ -4802,9 +5860,15 @@ class GlobalRouteController:
         self._need_goal = True
         if self.pc_exit_return_enabled and self.evac_pc_no_legacy_handoff:
             nav = getattr(self, "_navigator", None)
-            if nav is not None and hasattr(nav, "dynamic_blocked"):
-                nav.dynamic_blocked = []
             r_idx = int(self._evac_stuck_rounds)
+            if nav is not None and hasattr(nav, "dynamic_blocked"):
+                if (self.evac_stuck_keep_obstacles_first_round_enabled
+                        and r_idx == 1):
+                    nav.dynamic_blocked = (
+                        list(nav.dynamic_blocked[-2:])
+                        if nav.dynamic_blocked else [])
+                else:
+                    nav.dynamic_blocked = []
             dur = max(0.0, float(self.stuck_side_step_sec))
             rd = dict(ready or {})
             if ctx is not None and callable(act):
@@ -4888,7 +5952,7 @@ class GlobalRouteController:
         return True, "Extract"
 
     # ==================== PC 出口门 → 室外返程 → Submit ====================
-    # 主人 2026-11-29 确认的真机闭环：
+    # 用户 2026-11-29 确认的真机闭环：
     #   exit 门按 F 出楼 → 开图独立核验（无「导航至出口」+ 有玩家圆形标记）→
     #   沿 y=508 直线走回最左侧准备房间（x 1270→660）→ 圆形标记消失 → 关图 → Submit。
     # ⚠️ 准备房间开图**同样是室外图**，唯一区别是 player=None；绝不能只凭无按钮盲走。
@@ -4913,7 +5977,10 @@ class GlobalRouteController:
         self._exit_submit_t0 = float(now)
         self.phase = EXIT_SUBMIT_WAIT
         # ★ 2026-12-04 fix_140751：进入 Submit 等待即从零重试轮开始（防跨段计数）。
+        # ★ 2026-12-17 Wave 2C：不清 _safebox_pitch_applied（跨 cycle 累计仰角封顶），仅清本轮对准记忆。
         self._safebox_retries = 0
+        self._safebox_aim_sign = 0.0
+        self._safebox_aim_recheck = 0
         if prep_room_confirmed:
             self._prep_room_confirmed = True
             self._prep_safebox_done = False
@@ -4961,7 +6028,17 @@ class GlobalRouteController:
             for it in (items or []):
                 t = str(it.get("text") or "").replace(" ", "")
                 cy = float(it.get("cy") or 0.0)
-                if 120.0 <= cy <= 920.0 and any(k in t for k in SAFEBOX_OCR_KEYS):
+                if not (120.0 <= cy <= 920.0):
+                    continue
+                if any(k in t for k in SAFEBOX_OCR_KEYS):
+                    hit = it
+                    break
+                # ★ b38：屏幕左缘裁字兜底。只认**恰好**「箱/柜」单字，
+                #   排除完整的「修缮箱/木箱」等；cx 阈值可 D006 关闭。
+                if (self.exit_safebox_partial_label_cx_px > 0.0
+                        and t in SAFEBOX_OCR_PARTIAL_KEYS
+                        and float(it.get("cx") or 0.0)
+                        <= self.exit_safebox_partial_label_cx_px):
                     hit = it
                     break
             if hit is None:
@@ -4990,6 +6067,15 @@ class GlobalRouteController:
             if self.log:
                 self.log("[GlobalRoute] 准备房间「封缄柜」读取异常：%r" % (e,))
             return empty
+
+    def _prep_has_loot(self, ctx, percept=None):
+        """准备房间是否确有待提交战利品（背包实值或峰值达到门槛）。"""
+        min_bag = float(self.exit_safebox_loot_min_bag or 0.0)
+        if min_bag <= 0.0:
+            return True
+        bag = self._read_bag_value(ctx, percept, allow_perceive=True)
+        peak = float(getattr(self, "_bag_peak", 0) or 0)
+        return max(float(bag or 0), peak) >= min_bag
 
     def _step_prep_safebox(self, ctx, now, act, ready, percept=None):
         """已确认在准备房间但 Submit 尚未弹出：扫视找「封缄柜」→ 对准走近 → 按 F。
@@ -5076,8 +6162,14 @@ class GlobalRouteController:
                 act(ctx, "全局路线：对准封缄柜（dx=%+.0fpx / %+.1f°）" % (dx, deg),
                     ready.get("motion", False), _motion(ctx).turn_deg, deg)
                 self.mark_camera_turned("safebox_aim")
+                if self.exit_safebox_aim_recheck_max > 0:
+                    self._safebox_aim_sign = -1.0 if deg < 0.0 else 1.0
+                    self._safebox_aim_recheck = int(self.exit_safebox_aim_recheck_max)
+                    if self.settle_sec > 0:
+                        time.sleep(min(0.25, max(0.12, self.settle_sec)))
                 self._exit_submit_t0 = float(now)
                 return None
+            self._safebox_aim_recheck = 0
             if self._safebox_steps < self.exit_safebox_approach_steps:
                 self._safebox_steps += 1
                 act(ctx, "全局路线：走向封缄柜 step %d/%d"
@@ -5089,6 +6181,28 @@ class GlobalRouteController:
             if self.log:
                 self.log("[GlobalRoute] 已走向「封缄柜」%d 步仍未现 F 徽章 → 停手等待 Submit"
                          % self._safebox_steps)
+            return None
+
+        if (self.exit_safebox_aim_recheck_max > 0
+                and self._safebox_aim_recheck > 0):
+            # ★ 2026-12-17 Wave 2C：对准封缄柜转向后短暂失焦先稳帧复查，不下一拍立刻 +45° 转离；
+            #   第 2 次起沿原转向同向微调 +18°/-18°，再无果才恢复扫视。
+            is_first_miss = (
+                self._safebox_aim_recheck == int(self.exit_safebox_aim_recheck_max)
+            )
+            self._safebox_aim_recheck -= 1
+            self._exit_submit_t0 = float(now)
+            if is_first_miss:
+                if self.settle_sec > 0:
+                    time.sleep(min(0.20, max(0.08, self.settle_sec)))
+                self._grab_frame(ctx)
+                if self.log:
+                    self.log("[GlobalRoute] 对准封缄柜后首帧未见 → 稳帧复查")
+                return None
+            deg = 18.0 * (self._safebox_aim_sign if self._safebox_aim_sign != 0.0 else 1.0)
+            act(ctx, "全局路线：封缄柜失焦微调 %+.0f°" % deg,
+                ready.get("motion", False), _motion(ctx).turn_deg, deg)
+            self.mark_camera_turned("safebox_aim_recheck")
             return None
 
         if self._safebox_sweeps < self.exit_safebox_sweep_max:
@@ -5112,10 +6226,19 @@ class GlobalRouteController:
                     and self.exit_safebox_retry_pitch_deg != 0.0):
                 pitch = getattr(_motion(ctx), "pitch_deg", None)
                 if callable(pitch):
+                    p0 = float(self.exit_safebox_retry_pitch_deg)
+                    if self.exit_safebox_pitch_cap_enabled:
+                        if abs(self._safebox_pitch_applied) < 1e-3:
+                            p_delta = p0
+                            self._safebox_pitch_applied = p0
+                        else:
+                            p_delta = -float(self._safebox_pitch_applied)
+                            self._safebox_pitch_applied = 0.0
+                    else:
+                        p_delta = p0
                     act(ctx, "全局路线：准备房间封缄柜重试轻抬镜头 %+.0f°"
-                        % self.exit_safebox_retry_pitch_deg,
-                        ready.get("motion", False), pitch,
-                        self.exit_safebox_retry_pitch_deg)
+                        % p_delta,
+                        ready.get("motion", False), pitch, p_delta)
             keys = ["w", "d"] if self._safebox_retries == 1 else ["w"]
             act(ctx, "全局路线：准备房间封缄柜重试移步 %d/%d %s %.2fs"
                 % (self._safebox_retries, self.exit_safebox_retry_max,
@@ -5258,8 +6381,8 @@ class GlobalRouteController:
                      % (delta, reason or "exit", ok))
         return bool(ok)
 
-    def _begin_chest_native(self, ctx, now, obs, act, ready):
-        """紫箱卡死兜底：点地图上紫箱自带的「导航」→ 移开光标 → 关图 → CHEST_NATIVE。
+    def _begin_chest_native(self, ctx, now, obs, act, ready, reason="stuck"):
+        """紫箱兜底：点地图上紫箱自带的「导航」→ 移开光标 → 关图 → CHEST_NATIVE。
 
         返回 False = 坐标不可用 / 点击被闸拦 / 关图失败 —— 调用方无缝落回
         STUCK_3D_ESCAPE（旧三层避障）。D006 回退：chest_native_nav_enabled=False
@@ -5315,8 +6438,12 @@ class GlobalRouteController:
                         self.chest_native_pitch_down_deg)
                 self._grab_frame(ctx)
         if self.log:
-            self.log("[GlobalRoute] %s 卡死 %d 次 → 点宝箱原生导航(%d,%d) → 关图跟指引"
-                     % (tid, self._stuck_replans, sxy[0], sxy[1]))
+            if reason == "q_empty":
+                self.log("[GlobalRoute] %s 贴脸 Q 扫未见箱 → 点宝箱原生导航(%d,%d) → 关图低头跟脚印"
+                         % (tid, sxy[0], sxy[1]))
+            else:
+                self.log("[GlobalRoute] %s 卡死 %d 次 → 点宝箱原生导航(%d,%d) → 关图跟指引"
+                         % (tid, self._stuck_replans, sxy[0], sxy[1]))
         self._save_live_snap(ctx, "chest_native_start", now, force=True)
         return True
 
@@ -5849,11 +6976,14 @@ class GlobalRouteController:
         self._exit_outdoor_stuck = 0
         self._exit_outdoor_traveled = 0.0
         center = (player or {}).get("center")
+        self._exit_outdoor_start_x = float(center[0]) if center else None
         self._exit_outdoor_start_y = float(center[1]) if center else None
         self._exit_calib_stage = 0
         self._exit_calib_base = None
         self._exit_vec_w = None
         self._exit_vec_d = None
+        # ★ 2026-12-20 b47：新一轮室外返程，绕行状态清零。
+        self._od_detour_reset()
         from core.node_nav import MapWalker
         self._exit_walker = MapWalker(cfg={"sidestep_sec": 0.0}, log=self.log)
 
@@ -5878,6 +7008,28 @@ class GlobalRouteController:
         if settle.get("found"):
             return True, "Settle"
         if not self._map_open:
+            # ★ 2026-12-07 b36 P0-5a（D006 可回退）：开室外图前先读左下角跑步图标——
+            #   地图未开时图标可见且切奔跑不会被地图吞掉；已暖黄(奔跑)则记已确认防反切，
+            #   灰蓝(走路)则趁关图态立即补切奔跑（211644#R1 开图期右键被吞致返程全走路）。
+            if (self.outdoor_run_icon_check_enabled
+                    and self.outdoor_run_reassert_enabled
+                    and not self._outdoor_run_reasserted
+                    and not self._outdoor_run_verified_running):
+                _fr = _ctx_frame(ctx)
+                if _fr is not None or self._run_icon_reader is not None:
+                    try:
+                        _icon = self.run_icon_reader.read(_fr)
+                    except Exception:                # noqa: BLE001
+                        _icon = None
+                    if isinstance(_icon, dict) and _icon.get("present") is True:
+                        if _icon.get("running") is True:
+                            self._outdoor_run_verified_running = True
+                            if self.log:
+                                self.log("[GlobalRoute] 室外确认开图前：跑步图标=暖黄(奔跑中)"
+                                         " → 标记已奔跑，免盲点右键")
+                        elif _icon.get("running") is False:
+                            self._maybe_reassert_outdoor_run(ctx, now, act, ready)
+                            self._grab_frame(ctx)
             if not self._open_map_bare(ctx, act, ready):
                 if now - self._exit_confirm_t0 >= self.exit_door_timeout_sec:
                     return self._exit_indoor_retry(
@@ -5966,12 +7118,27 @@ class GlobalRouteController:
             return False
         if self._outdoor_run_reasserted:
             return False
-        self._outdoor_run_reasserted = True
-        fn = getattr(getattr(ctx, "inp", None), "right_click", None)
-        if not callable(fn):
+        if (self.outdoor_run_icon_check_enabled
+                and self._outdoor_run_verified_running):
+            self._outdoor_run_reasserted = True
             return False
-        ok = act(ctx, "[GlobalRoute] 室外返程重断言奔跑态",
-                 (ready or {}).get("motion", True), fn)
+        self._outdoor_run_reasserted = True
+        # ★ 2026-12-07 b33（统一可配置奔跑切换键 · D006 可回退）：
+        #   True = 按 RUN_ON_ENTRY["key"] 解析（键盘键走 key_tap / 鼠标键走
+        #   right_click|mouse_click）；False = 逐字节旧行为（硬编码 right_click）。
+        rcfg = getattr(config, "RUN_ON_ENTRY", None) or {}
+        if bool(rcfg.get("run_key_unified_enabled", True)):
+            ok, available = trigger_run_toggle(
+                ctx, act, (ready or {}).get("motion", True),
+                "[GlobalRoute] 室外返程重断言奔跑态", rcfg=rcfg, with_xy=False)
+            if not available:
+                return False
+        else:
+            fn = getattr(getattr(ctx, "inp", None), "right_click", None)
+            if not callable(fn):
+                return False
+            ok = act(ctx, "[GlobalRoute] 室外返程重断言奔跑态",
+                     (ready or {}).get("motion", True), fn)
         if ok:
             try:
                 ctx.run_armed = True
@@ -5985,6 +7152,154 @@ class GlobalRouteController:
             self.log("[GlobalRoute] 室外返程重断言奔跑态（右键一次，结果=%s）"
                      % ("成功" if ok else "失败/被闸门拦"))
         return bool(ok)
+
+    def _od_detour_move_stalled(self, pos):
+        """b47：绕行各阶段的「零位移拍数」计数（连续 stall≥2 拍才算被挡）。"""
+        lp = self._od_detour_last_pos
+        self._od_detour_last_pos = (float(pos[0]), float(pos[1]))
+        if lp is None:
+            return False
+        if math.hypot(float(pos[0]) - lp[0], float(pos[1]) - lp[1]) < 5.0:
+            self._od_detour_stall_n += 1
+        else:
+            self._od_detour_stall_n = 0
+        return self._od_detour_stall_n >= 2
+
+    def _od_detour_update(self, pos):
+        """b47：室外返程（无地标屏幕坐标）卡死 → 「直角三角形」绕障状态机。
+
+        2026-12-20 实测（journal_20261220_184330.log 18:53:25~18:54:55）：出楼后一路
+        `w` 沿屏幕 x 1368→1189 被圣诞树 + 礼物堆挡住，w 62 拍零位移直到 90s 超时；
+        旧 `_exit_outdoor_stuck` 纠偏只在 is_base（地标）模式生效，而无地标保底
+        分支没有任何绕障。本方法在无地标分支每拍调用（D006: detour_enabled=False 不调用）：
+          · ""      → 量每拍位移，连续 stuck_n 拍 <5px → 触发绕行；
+          · "lift"  → 垂直抬升（先向上；连续 2 拍不动 → 翻向下重试一次）到 goal_y；
+          · "cross" → 沿原方向（西）横穿 span_px；被挡时：已向西跨过 bypass_px（撞到的是左墙、
+            树已绕过）→ 直接转 drop 回落；否则继续抬升 80px；
+          · "drop"  → 回落出发 y=start_y（中线）；到位后结束绕行交还直走逻辑。
+        b48 补充：抬升目标 y 不低于 exit_outdoor_detour_min_y（防抬到地图上沿把玩家圆点裁掉）。
+        返回 (dx, dy, tag) = 本拍按绕行走；None = 未触发 / 已结束 → 走原逻辑。
+        """
+        x, y = float(pos[0]), float(pos[1])
+        st = self._od_detour_state
+        if not st:
+            lp = self._od_detour_last_pos
+            self._od_detour_last_pos = (x, y)
+            if lp is not None and math.hypot(x - lp[0], y - lp[1]) < 5.0:
+                self._od_detour_stuck += 1
+            else:
+                self._od_detour_stuck = 0
+            if self._od_detour_stuck < self.exit_outdoor_detour_stuck_n:
+                return None
+            self._od_detour_state = st = "lift"
+            self._od_detour_origin = (x, y)
+            self._od_detour_dir = -1.0
+            self._od_detour_goal_y = y - self.exit_outdoor_detour_lift_px
+            if self.exit_outdoor_detour_min_y > 0:
+                self._od_detour_goal_y = max(self._od_detour_goal_y,
+                                             self.exit_outdoor_detour_min_y)
+            self._od_detour_goal_x = x - self.exit_outdoor_detour_span_px
+            self._od_detour_ticks = 0
+            self._od_detour_flips = 0
+            self._od_detour_stall_n = 0
+            self._od_detour_stuck = 0
+            self._od_detour_last_pos = None
+            if self.log:
+                self.log("[GlobalRoute] 室外返程卡滞（屏幕 @(%.0f,%.0f)）→ b47 直角三角形绕行："
+                         "先向上抬升 %.0fpx" % (x, y, self.exit_outdoor_detour_lift_px))
+        self._od_detour_ticks += 1
+        if self._od_detour_ticks > self.exit_outdoor_detour_max_ticks:
+            if self.log:
+                self.log("[GlobalRoute] b47 绕行拍数耗尽（%d 拍）→ 停绕，回原直走逻辑"
+                         % self._od_detour_ticks)
+            self._od_detour_state = ""
+            self._od_detour_last_pos = (x, y)
+            self._od_detour_stuck = 0
+            return None
+        ox, oy = self._od_detour_origin or (x, y)
+        lift = self.exit_outdoor_detour_lift_px
+        tol = self.exit_outdoor_detour_tol_px
+        for _ in range(3):
+            if st == "lift":
+                dy = self._od_detour_goal_y - y
+                if abs(dy) <= 12.0:
+                    self._od_detour_state = st = "cross"
+                    self._od_detour_stall_n = 0
+                    continue
+                if self._od_detour_move_stalled((x, y)):
+                    if self._od_detour_flips < 1:
+                        self._od_detour_flips += 1
+                        self._od_detour_dir = -self._od_detour_dir
+                        self._od_detour_goal_y = oy + self._od_detour_dir * lift
+                        self._od_detour_stall_n = 0
+                        if self.log:
+                            self.log("[GlobalRoute] b47 绕行抬升被挡 → 反向向%s抬升到 y≈%.0f"
+                                     % ("上" if self._od_detour_dir < 0 else "下",
+                                        self._od_detour_goal_y))
+                        dy = self._od_detour_goal_y - y
+                    else:
+                        if self.log:
+                            self.log("[GlobalRoute] b47 绕行抬升两向都被挡 → 停绕，回原直走逻辑")
+                        self._od_detour_state = ""
+                        self._od_detour_last_pos = (x, y)
+                        self._od_detour_stuck = 0
+                        return None
+                return 0.0, dy, "b47绕行·抬升"
+            if st == "cross":
+                if x <= self._od_detour_goal_x:
+                    self._od_detour_state = st = "drop"
+                    self._od_detour_stall_n = 0
+                    continue
+                if self._od_detour_move_stalled((x, y)):
+                    if (self.exit_outdoor_detour_bypass_px > 0
+                            and (ox - x) >= self.exit_outdoor_detour_bypass_px):
+                        # ★ b48：已向西跨过 bypass_px（撞到的是左侧围墙，树已绕过去）
+                        #   → 不再往上抬（b47 第 3 局抬到 y≈160 被地图上沿裁掉玩家圆点），
+                        #   直接转「回落」回中线。
+                        self._od_detour_state = st = "drop"
+                        self._od_detour_stall_n = 0
+                        if self.log:
+                            self.log("[GlobalRoute] b47 绕行横穿被挡（已西移 %.0fpx ≥ %.0f）"
+                                     "→ 已绕过挡路物，直接回落" % (ox - x,
+                                                            self.exit_outdoor_detour_bypass_px))
+                        continue
+                    self._od_detour_goal_y += self._od_detour_dir * 80.0
+                    if (self.exit_outdoor_detour_min_y > 0
+                            and self._od_detour_dir < 0):
+                        self._od_detour_goal_y = max(self._od_detour_goal_y,
+                                                     self.exit_outdoor_detour_min_y)
+                    self._od_detour_state = st = "lift"
+                    self._od_detour_stall_n = 0
+                    if self.log:
+                        self.log("[GlobalRoute] b47 绕行横穿被挡 → 继续抬升到 y≈%.0f"
+                                 % self._od_detour_goal_y)
+                    return 0.0, self._od_detour_goal_y - y, "b47绕行·抬升"
+                return -30.0, 0.0, "b47绕行·横穿"
+            if st == "drop":
+                ty = (float(self._exit_outdoor_start_y)
+                      if self._exit_outdoor_start_y is not None else oy)
+                dy = ty - y
+                if abs(dy) <= tol:
+                    if self.log:
+                        self.log("[GlobalRoute] b47 绕行完成（屏幕 @(%.0f,%.0f)）→ 恢复直走返程"
+                                 % (x, y))
+                    self._od_detour_state = ""
+                    self._od_detour_last_pos = (x, y)
+                    self._od_detour_stuck = 0
+                    return None
+                if self._od_detour_move_stalled((x, y)):
+                    # ★ 回落时又撞到树的西缘（实测树区在屏幕 x≈959 处仍占到 y≈486）→
+                    # 继续向西横穿 80px 再回落。
+                    self._od_detour_goal_x -= 80.0
+                    self._od_detour_state = st = "cross"
+                    self._od_detour_stall_n = 0
+                    if self.log:
+                        self.log("[GlobalRoute] b47 绕行回落被挡（@(%.0f,%.0f)）→ 继续向西横穿到 x≈%.0f"
+                                 % (x, y, self._od_detour_goal_x))
+                    return -30.0, 0.0, "b47绕行·横穿"
+                return -30.0, dy, "b47绕行·回落"
+            break
+        return None
 
     def _tick_exit_outdoor_walk(self, ctx, now, act, ready, percept):
         """EXIT_OUTDOOR_WALK：保持地图打开，沿 y=508 直线走回最左侧准备房间。"""
@@ -6006,6 +7321,7 @@ class GlobalRouteController:
             return True, None
         # ★ 2026-12-04 210844（D006）：返程标定前先重断言奔跑态（单局仅一次）。
         if self._maybe_reassert_outdoor_run(ctx, now, act, ready):
+            self._release_nav_hold(ctx)
             return True, None
 
         frame, map_data, panel = self._read_exit_frame(ctx)
@@ -6020,6 +7336,7 @@ class GlobalRouteController:
             self.phase = NAV_OPEN
             return True, None
         if not map_data.get("found"):
+            self._release_nav_hold(ctx)
             self._exit_outdoor_lost += 1
             if self._exit_outdoor_lost > 3:
                 if self.log:
@@ -6031,6 +7348,7 @@ class GlobalRouteController:
 
         player = map_data.get("player")
         if player is None:
+            self._release_nav_hold(ctx)
             # 准备房间也显示室外图，唯一区别就是玩家圆形标记消失。
             # 有地标才按 base x / 最末路点判左侧接近区；无地标保底时只认"已走完大半程"，
             # 否则一进室外就读丢标记会被误判成已进准备房间。
@@ -6041,9 +7359,15 @@ class GlobalRouteController:
                         and self._exit_wp_idx
                         >= len(self.exit_outdoor_waypoints) - 1))
             else:
+                if (self.exit_outdoor_net_x_progress_enabled
+                        and self._exit_outdoor_start_x is not None
+                        and self._exit_outdoor_last_screen is not None):
+                    prog = max(0.0, float(self._exit_outdoor_start_x)
+                               - float(self._exit_outdoor_last_screen[0]))
+                else:
+                    prog = float(self._exit_outdoor_traveled)
                 left_zone = (
-                    self._exit_outdoor_traveled
-                    >= max(0.0, self._exit_route_len() - 60.0))
+                    prog >= max(0.0, self._exit_route_len() - 60.0))
             if left_zone:
                 self._exit_outdoor_gone += 1
                 if self._exit_outdoor_gone >= max(2, self.exit_outdoor_gone_confirm):
@@ -6092,6 +7416,7 @@ class GlobalRouteController:
 
         pos, is_base = self._exit_map_pos(frame, map_data, player)
         if pos is None:
+            self._release_nav_hold(ctx)
             self._exit_outdoor_lost += 1
             return True, None
         if is_base:
@@ -6099,6 +7424,8 @@ class GlobalRouteController:
                     or pos[0] < self._exit_outdoor_min_x:
                 self._exit_outdoor_min_x = float(pos[0])
         else:
+            if self._exit_outdoor_start_x is None:
+                self._exit_outdoor_start_x = float(pos[0])
             if self._exit_outdoor_last_screen is not None:
                 self._exit_outdoor_traveled += math.hypot(
                     pos[0] - self._exit_outdoor_last_screen[0],
@@ -6107,6 +7434,7 @@ class GlobalRouteController:
 
         # ---- 单轮 w(0.6s)/d(0.6s) 方向自校准（标定拍不前进，只量位移）----
         if self._exit_calib_stage < 3:
+            self._release_nav_hold(ctx)
             if self._exit_calib_stage == 0:
                 self._exit_calib_base = pos
                 act(ctx, "全局路线：室外返程标定 W 0.6s",
@@ -6141,10 +7469,37 @@ class GlobalRouteController:
                              % (note, vw, vd))
             self._exit_calib_stage = 3
             self._exit_outdoor_last_base = pos
+            # ★ 2026-12-07 b36 P0-5a（D006 可回退）：若标定实测仍为走路步幅（<20px/0.6s），
+            #   单次关图读图标切奔跑再重开图，避免 700px 室外返程翻倍耗时。
+            if (self.outdoor_run_icon_check_enabled
+                    and self.outdoor_run_reassert_enabled
+                    and not self._outdoor_run_post_calib_checked
+                    and self._exit_vec_w is not None
+                    and math.hypot(*self._exit_vec_w) < 20.0):
+                self._outdoor_run_post_calib_checked = True
+                if self._close_map(ctx, act):
+                    self._grab_frame(ctx)
+                    _skip_toggle = False
+                    _fr = _ctx_frame(ctx)
+                    if _fr is not None or self._run_icon_reader is not None:
+                        try:
+                            _ic = self.run_icon_reader.read(_fr)
+                        except Exception:            # noqa: BLE001
+                            _ic = None
+                        if isinstance(_ic, dict) and _ic.get("present") is True \
+                                and _ic.get("running") is True:
+                            _skip_toggle = True
+                    if not _skip_toggle:
+                        self._outdoor_run_reasserted = False
+                        self._outdoor_run_verified_running = False
+                        self._maybe_reassert_outdoor_run(ctx, now, act, ready)
+                    self._exit_pin = None
+                    self._open_map_bare(ctx, act, ready)
             return True, None
 
         # ---- 沿路点向左侧（x 1270→660）走 ----
         wps = self.exit_outdoor_waypoints
+        od_detour = None
         if is_base and wps:
             # 地标曾短暂丢失、之后恢复：按当前 base x 跳过已经走过的右侧路点，
             # 不回头重走（否则一次读丢就会把整段返程倒退）。
@@ -6163,29 +7518,43 @@ class GlobalRouteController:
                         tx, ty = wps[self._exit_wp_idx]
                         dx, dy = tx - pos[0], ty - pos[1]
             else:
-                # 到达最后一点圆形标记仍在：按 ex=-60, ey=508.5-py 续推最多 6 步
+                # 到达最后一点圆形标记仍在：按 ex=-60, ey=508.5-py 续推最多 exit_outdoor_extra_max_steps 步
                 dx, dy = -60.0, 508.5 - pos[1]
                 self._exit_outdoor_extra += 1
-                if self._exit_outdoor_extra > 6:
+                if self._exit_outdoor_extra > self.exit_outdoor_extra_max_steps:
                     if self.log:
-                        self.log("[GlobalRoute] 室外返程最后一点续推 6 步仍未进门 → "
-                                 "关图交 Submit 等待（有限降级）")
+                        self.log("[GlobalRoute] 室外返程最后一点续推 %d 步仍未进门 → "
+                                 "关图交 Submit 等待（有限降级）"
+                                 % self.exit_outdoor_extra_max_steps)
                     self._close_map(ctx, act)
                     self._begin_exit_submit_wait(ctx, now)
                     return True, None
         else:
             # 无地标保底：用同一张打开地图的屏幕位移保底推进（不卡死）。
             # ⚠️ 不覆盖 `_exit_wp_idx`：地标恢复后还能从正确路点续走。
-            dx = -30.0
-            dy = ((self._exit_outdoor_start_y - pos[1])
-                  if self._exit_outdoor_start_y is not None else 0.0)
-            if self._exit_outdoor_traveled >= max(0.0, self._exit_route_len() - 20.0):
-                dx = -60.0
-                self._exit_outdoor_extra += 1
-                if self._exit_outdoor_extra > 6:
-                    self._close_map(ctx, act)
-                    self._begin_exit_submit_wait(ctx, now)
-                    return True, None
+            # ★ 2026-12-20 b47（D006 可回退）：卡死 → 直角三角形绕行（抬升→横穿→回落）。
+            if self.exit_outdoor_detour_enabled:
+                od_detour = self._od_detour_update(pos)
+            if od_detour is not None:
+                dx, dy, _od_tag = od_detour
+            else:
+                dx = -30.0
+                dy = ((self._exit_outdoor_start_y - pos[1])
+                      if self._exit_outdoor_start_y is not None else 0.0)
+                # ★ 2026-12-07 b35 P0-3（D006 可回退）：无地标按净向西位移计进度，
+                #   避免 Z 字折返虚增欧氏路程导致 x=1041 过早降速、x=784 提前关图干等 12s。
+                if (self.exit_outdoor_net_x_progress_enabled
+                        and self._exit_outdoor_start_x is not None):
+                    od_progress = max(0.0, float(self._exit_outdoor_start_x) - float(pos[0]))
+                else:
+                    od_progress = float(self._exit_outdoor_traveled)
+                if od_progress >= max(0.0, self._exit_route_len() - 20.0):
+                    dx = -60.0
+                    self._exit_outdoor_extra += 1
+                    if self._exit_outdoor_extra > self.exit_outdoor_extra_max_steps:
+                        self._close_map(ctx, act)
+                        self._begin_exit_submit_wait(ctx, now)
+                        return True, None
 
         # 连续卡滞（位移 < 5px）→ 向 y=508.5 中线纠偏，防顶墙空转。
         if is_base:
@@ -6200,28 +7569,69 @@ class GlobalRouteController:
                     self._exit_outdoor_stuck = 0
             self._exit_outdoor_last_base = pos
 
-        keys = self._exit_walk_keys(dx, dy)
+        # ★ 2026-12-07 b35 P0-3（D006 可回退）：室外返程横向死区防 Z 字过冲——
+        #   |dy| <= exit_outdoor_dy_dead_px 时屏蔽横向分量纯西直走；> 死区时降为
+        #   精细步长一拍拉回中线（不再在 8<|dy|<24 区间发 1.2s 斜键反向过冲 33px）。
+        dy_dead = float(self.exit_outdoor_dy_dead_px or 0.0)
+        if od_detour is not None:
+            eff_dy = dy          # b47 绕行：dy 是绕行目标差，不吃直走死区
+        else:
+            eff_dy = 0.0 if (dy_dead > 0.0 and abs(dy) <= dy_dead) else dy
+        keys = self._exit_walk_keys(dx, eff_dy)
+        if not keys and eff_dy != dy:
+            keys = self._exit_walk_keys(dx, dy)
         if not keys:
             # 已经在到达半径内：本拍只记账，下一拍推进下一个路点。
+            self._release_nav_hold(ctx)
             return True, None
         # ★ 2026-12-04 Step6 提速③（撤离去干等）：室外开阔直道用长巡航步长，
         #   左侧近门区/末路点/大幅 y 纠偏仍回精细步长（标定拍仍固定 0.6s 不变）。
+        if (not is_base and self.exit_outdoor_net_x_progress_enabled
+                and self._exit_outdoor_start_x is not None):
+            od_near_prog = max(0.0, float(self._exit_outdoor_start_x) - float(pos[0]))
+        else:
+            od_near_prog = float(self._exit_outdoor_traveled)
+        dy_needs_fine = (abs(dy) > dy_dead) if dy_dead > 0.0 else (abs(dy) >= 24.0)
         near = ((is_base and pos[0] <= self.exit_outdoor_room_x_max)
                 or (bool(wps) and self._exit_wp_idx >= len(wps) - 1)
                 or (not is_base
-                    and self._exit_outdoor_traveled
+                    and od_near_prog
                     >= max(0.0, self._exit_route_len() - 180.0))
-                or abs(dy) >= 24.0)
+                or dy_needs_fine)
+        if od_detour is not None:
+            near = True      # b47 绕行：强制精细步长（0.6s），不走 1.2s 持续巡航
         step_sec = (self.exit_outdoor_near_step_sec if near
                     else self.exit_outdoor_step_sec)
+        if od_detour is not None and self.exit_outdoor_detour_step_sec > 0:
+            step_sec = self.exit_outdoor_detour_step_sec
         if step_sec <= 0:
             step_sec = 0.6
-        act(ctx,
-            "全局路线：室外返程 WASD %s %.2fs @(%.0f,%.0f) wp=%d/%d d=%.0fpx"
-            % ("+".join(keys), step_sec, pos[0], pos[1],
-               min(self._exit_wp_idx + 1, len(wps)), len(wps),
-               math.hypot(dx, dy)),
-            ready.get("motion", False), _hold_keys, ctx, keys, step_sec)
+        use_od_cont = bool(
+            self.exit_outdoor_continuous_enabled
+            and not near
+            and self._exit_calib_stage >= 3)
+        if not use_od_cont:
+            self._release_nav_hold(ctx)
+        _od_prefix = (" " + _od_tag) if od_detour is not None else ""
+        od_label = ("全局路线：室外返程%s WASD %s %.2fs @(%.0f,%.0f) wp=%d/%d d=%.0fpx"
+                    % (_od_prefix, "+".join(keys), step_sec, pos[0], pos[1],
+                       min(self._exit_wp_idx + 1, len(wps)), len(wps),
+                       math.hypot(dx, dy)))
+        if use_od_cont:
+            od_label += "（持续）"
+        ok, held = self._call_hold_keys(
+            act, ctx, od_label, ready.get("motion", False), keys, step_sec,
+            continuous=use_od_cont)
+        if ok and held:
+            self._nav_holding = True
+            self._nav_held_keys = tuple(keys)
+            self._nav_hold_last_t = float(now)
+        elif not ok:
+            self._release_nav_hold(ctx)
+        else:
+            self._nav_holding = False
+            self._nav_held_keys = ()
+            self._nav_hold_last_t = 0.0
         self._exit_outdoor_steps += 1
         self._exit_wp_idx = min(self._exit_wp_idx, len(wps))
         return True, None
@@ -6289,6 +7699,8 @@ class GlobalRouteController:
                         self._exit_outdoor_extra = 0
                         self._exit_outdoor_gone = 0
                         self._exit_outdoor_lost = 0
+                        # ★ 2026-12-20 b47：重入返程，绕行状态清零重新量。
+                        self._od_detour_reset()
                     self.phase = EXIT_OUTDOOR_WALK
                     self._save_live_snap(ctx, "exit_outdoor_walk", now, force=True)
                     return True, None
@@ -6320,6 +7732,7 @@ class GlobalRouteController:
                         self._exit_submit_t0 = float(now)
                         return True, None
                     self._exit_submit_stuck_done = True
+                    self._safebox_loot_rearm_t = float(now)
                     self._evac_handoff_ready = False
                     self.phase = EVAC_HANDOFF
                     if self.log:
@@ -6901,9 +8314,14 @@ class GlobalRouteController:
         if not self._hunt_active:
             return False
         t_now = float(self.clock() if now is None else now)
-        over_budget = bool(
-            self.chest_quota_hunt_budget_sec > 0
-            and (t_now - self._hunt_t0) >= self.chest_quota_hunt_budget_sec)
+        eff_budget = float(self.chest_quota_hunt_budget_sec)
+        if (eff_budget > 0
+                and self.chest_quota_hunt_abundant_extend_sec > 0
+                and self._raid_deadline_at is not None
+                and (float(self._raid_deadline_at) - t_now)
+                >= float(self.chest_quota_hunt_min_remain_sec)):
+            eff_budget += float(self.chest_quota_hunt_abundant_extend_sec)
+        over_budget = bool(eff_budget > 0 and (t_now - self._hunt_t0) >= eff_budget)
         low_remain = bool(
             self._raid_deadline_at is not None
             and (float(self._raid_deadline_at) - t_now) < 150.0)
@@ -7021,15 +8439,22 @@ class GlobalRouteController:
             self._need_goal = True
             self._target = dict(tgt)
             self._target_spec = tid
+            if (self.chest_q_fail_native_nav_enabled
+                    and self.chest_native_nav_enabled
+                    and tid not in self._chest_native_tried):
+                self._chest_q_fail_native_pending = True
             # P0（181057.log）：关图 Q 后重试不能设 NAV_WALK，否则 align:map_not_open
             # 连 3 次退避 6s。D006 关闭时保留旧行为。
             self.phase = (NAV_OPEN if (
                 self.chest_unlooted_reopen_map_enabled and not self._map_open)
                 else NAV_WALK)
             if self.log:
-                self.log("[GlobalRoute] 紫箱 %s 未开箱 → 不记visited，重插队重试 %d/%d"
-                         % (tid, self._chest_retry[tid], self.chest_q_fail_retry_max))
+                self.log("[GlobalRoute] 紫箱 %s 未开箱 → 不记visited，重插队重试 %d/%d%s"
+                         % (tid, self._chest_retry[tid], self.chest_q_fail_retry_max,
+                            "（重开图后直转紫箱脚印导航）"
+                            if self._chest_q_fail_native_pending else ""))
             return
+        self._chest_q_fail_native_pending = False
         if xy is not None:
             self._visited.append(xy)
             # ★ 2026-12-01 lead（210342 问题② · D006）：q_loot_mark_looted_enabled=False 时
@@ -7505,6 +8930,28 @@ class GlobalRouteController:
         # 步长按 4px 估（奔跑 0.18s≈4.5px、走路≈2px），上限 24 步/6s 硬超时。
         dist = math.hypot(float(target_xy[0]) - float(obs["x"]),
                           float(target_xy[1]) - float(obs["y"]))
+        # ★ 2026-12-07 b34（D006 可回退）：逼近门前先转向面对门（详见 config 注释）。
+        #   只读**已存在**的 navigator（`getattr(self, "_navigator", None)`），绝不
+        #   触发 `navigator` property 的 lazy 实例化——门相位不应在无图环境抢建
+        #   GlobalNavigator，也保证离线旧用例零副作用。
+        self._door_face_done = False
+        self._door_faced = False
+        self._door_face_deg = 0.0
+        if (self.door_face_before_approach_enabled
+                and yaw_delta_deg is not None and dist > 1e-6):
+            nav = getattr(self, "_navigator", None)
+            walker = getattr(nav, "walker", None) if nav is not None else None
+            vec_w = (getattr(walker, "vec_w", None)
+                     if walker is not None else None)
+            try:
+                _vx, _vy = float(vec_w[0]), float(vec_w[1])
+            except (TypeError, ValueError, IndexError):
+                _vx = _vy = None
+            if _vx is not None and math.hypot(_vx, _vy) > 1e-6:
+                self._door_face_deg = float(yaw_delta_deg(
+                    (_vx, _vy),
+                    (float(target_xy[0]) - float(obs["x"]),
+                     float(target_xy[1]) - float(obs["y"]))))
         if self.door_approach_step_px > 0.0:
             need = int(math.ceil(dist / self.door_approach_step_px))
         else:
@@ -7518,6 +8965,7 @@ class GlobalRouteController:
         self._door_slide_rounds = 0
         self._door_slide_extra = 0
         self._door_slide_flip = 0
+        self._door_jump_tried = False
         # ★ 每一扇门都必须用**全新的边沿状态**：InteractPolicy 的 `_door_armed`
         #   在按过一次后会一直保持 False，直到“门提示消失”才重新武装。真机 run6
         #   第一扇门按完后提示没有在等待窗内消失 → 第二/三扇门被旧状态判成
@@ -7569,6 +9017,11 @@ class GlobalRouteController:
         self._door_blind_pressed = False
         self._door_target_canvas = None
         self._door_from_xy = None
+        # ★ 2026-12-07 b34（D006 可回退）：门前面向运行态随相位结束清零，
+        #   下一扇门必须重新按新门方向计算转角。
+        self._door_face_done = False
+        self._door_faced = False
+        self._door_face_deg = 0.0
         # 扫视过 360° 会改变镜头朝向；回到导航时必须重新 set_goal/标定，
         # 不能把“朝向没变”的旧缓存继续用。
         # ★ 2026-11-28 缺陷 3：未扫视直接按 F 开门时镜头没动 —— 这里**不得**调用
@@ -7707,6 +9160,67 @@ class GlobalRouteController:
                 return True
         return False
 
+    def _door_low_obstacle_jump(self, ctx, act, now, ready, base_xy):
+        """b36 P0-1b（D006 可回退）：门前低矮家具阻挡且侧滑无效时朝门跳越障碍。"""
+        if not self.door_stuck_jump_enabled or self._door_jump_tried:
+            return False
+        if self._door_target_canvas is None or base_xy is None:
+            return False
+        lo = self._check_low_obstacle(ctx)
+        if not (lo.get("valid") and lo.get("is_low_obstacle")):
+            return False
+        try:
+            bx, by = float(base_xy[0]), float(base_xy[1])
+            tx = float(self._door_target_canvas[0])
+            ty = float(self._door_target_canvas[1])
+        except (TypeError, ValueError, IndexError):
+            return False
+        self._door_jump_tried = True
+        base_dist = math.hypot(tx - bx, ty - by)
+        keys = (["w"] if self._door_faced
+                else (self._door_keys(tx - bx, ty - by) or ["w"]))
+        max_j = min(2, max(1, int(self.stuck_jump_max_attempts or 2)))
+        for idx in range(max_j):
+            act(ctx, "全局路线：门前低矮障碍跳跃 %s+space（%d/%d）"
+                % ("+".join(keys), idx + 1, max_j),
+                ready.get("motion", False),
+                _jump_move_keys, ctx, keys, self.stuck_jump_hold_sec)
+            self._grab_frame(ctx)
+            door = self._door_prompt(ctx, None) or {}
+            if door.get("present") and door.get("kind") == "indoor_shut":
+                self._door_steps_left = 0
+                if self.log:
+                    self.log("[GlobalRoute] 门前低矮障碍跳跃后见开门提示 → 立即准备按 F")
+                return True
+        vdist = None
+        px = py = None
+        if self._open_map(ctx, act, ready):
+            vobs = self._locate(ctx)
+            if vobs.get("ok"):
+                try:
+                    px, py = float(vobs["x"]), float(vobs["y"])
+                    vdist = math.hypot(tx - px, ty - py)
+                except (TypeError, KeyError, ValueError):
+                    vdist = None
+            self._close_map(ctx, act)
+            self._grab_frame(ctx)
+        if vdist is not None and (
+                vdist <= self.door_interact_px
+                or (base_dist - vdist) >= self.door_verify_progress_px):
+            self._door_from_xy = (px, py)
+            need = (int(math.ceil(vdist / self.door_approach_step_px))
+                    if self.door_approach_step_px > 0.0
+                    else self.door_approach_steps)
+            self._door_steps_left = max(
+                1, min(int(self.door_approach_max_steps), need))
+            self._door_stage = "approach"
+            self._door_verify_last_dist = vdist
+            if self.log:
+                self.log("[GlobalRoute] 门前低矮障碍跳跃成功：距门 %.1f→%.1fpx → 继续逼近"
+                         % (base_dist, vdist))
+            return True
+        return False
+
     def _tick_door_open(self, ctx, now, act, ready, percept):
         ready = dict(ready or {})
         ready.setdefault("motion", True)
@@ -7828,11 +9342,49 @@ class GlobalRouteController:
             self._door_next_at = now + self.door_prompt_wait_sec
             return True, None
 
+        # ★ 2026-12-07 b34（D006 可回退）：逼近前先原地转向面对门。
+        #   门在身后/侧后时旧 `_door_keys` 按转向前 vec_w 会选 s/a/d 背向门走，
+        #   逼近 10~20 步也进不了交互窗。这里只转一次：成功则 `_door_faced=True`，
+        #   后续逼近固定发 w 正面走进门；失败/开关关 = 逐字节旧选键。
+        if (self.door_face_before_approach_enabled
+                and not self._door_face_done
+                and self._door_stage == "approach"
+                and abs(self._door_face_deg) >= self.door_face_min_deg):
+            self._door_face_done = True
+            try:
+                turn_fn = _motion(ctx).turn_deg
+            except Exception:                        # noqa: BLE001
+                turn_fn = None
+            if callable(turn_fn):
+                ok = act(ctx, "全局路线：面向门转向 %+.0f°" % self._door_face_deg,
+                         ready.get("motion", False), turn_fn,
+                         self._door_face_deg)
+                if ok:
+                    self._door_faced = True
+                    self._door_swept = True
+                    try:
+                        grab = getattr(ctx, "grab", None)
+                        if callable(grab):
+                            grab()
+                    except Exception:                # noqa: BLE001
+                        pass
+                    _t_now = (float(self.clock())
+                              if self.door_sweep_clock_fresh_enabled
+                              else float(now))
+                    self._door_next_at = _t_now + self.door_sweep_settle_sec
+                    if self.log:
+                        self.log("[GlobalRoute] 门逼近前先面向门转向"
+                                 " %+.1f° → 改用 w 正面逼近"
+                                 % self._door_face_deg)
+                    return True, None
+
         # 没有提示 → 朝门再走一小步（短步，防 1.05s 主步冲过门框）。
         if self._door_steps_left > 0 and self._door_from_xy and self._door_target_canvas:
             dx = self._door_target_canvas[0] - self._door_from_xy[0]
             dy = self._door_target_canvas[1] - self._door_from_xy[1]
-            keys = self._door_keys(dx, dy)
+            # ★ 2026-12-07 b34（D006 可回退）：已转向正面朝门 → 直接 w 直行；
+            #   否则沿用旧 `_door_keys`（转向前 vec_w）。
+            keys = ["w"] if self._door_faced else self._door_keys(dx, dy)
             if keys:
                 ok = act(ctx, "全局路线：逼近门 %s %.2fs" % ("+".join(keys),
                                                           self.door_approach_step_sec),
@@ -7923,6 +9475,10 @@ class GlobalRouteController:
                 if improved:
                     self._door_next_at = now + self.door_prompt_wait_sec
                     return True, None
+                if self._door_low_obstacle_jump(
+                        ctx, act, now, ready, _verify_xy):
+                    self._door_next_at = now + self.door_prompt_wait_sec
+                    return True, None
                 if self.log:
                     self.log("[GlobalRoute] 门逼近侧滑脱角：两侧均无改善 → 进扫视")
 
@@ -7933,8 +9489,13 @@ class GlobalRouteController:
             self._door_stage = "sweep"
             self._door_sweep_left = max(0, int(self.door_sweep_views))
             # ★ 2026-12-05 idv_b13_stability：进入 sweep 这一刻起独立计预算。
+            # ★ 2026-12-07 b34（D006 可回退）：同拍内同步复核/侧滑可能已跑 ~9s，
+            #   tick 入口 `now` 过期会偷走预算；True 用 `self.clock()` 现读起算。
             if self.door_sweep_budget_sec > 0:
-                self._door_sweep_deadline = now + self.door_sweep_budget_sec
+                _sweep_now = (float(self.clock())
+                              if self.door_sweep_clock_fresh_enabled
+                              else float(now))
+                self._door_sweep_deadline = _sweep_now + self.door_sweep_budget_sec
             if self.log:
                 self.log("[GlobalRoute] 门相位 %s：无提示，开始原地扫视 %d×%.0f°%s"
                          % (self._door_source, self._door_sweep_left,
@@ -7977,8 +9538,13 @@ class GlobalRouteController:
                     _sweep_budget = ""
                     if (self.door_sweep_budget_sec > 0
                             and self._door_sweep_deadline > 0):
+                        # ★ 2026-12-07 b34（D006 可回退）：日志剩余预算同口径用
+                        #   新鲜时钟；False = tick 入口 `now`（旧行为）。
+                        _log_now = (float(self.clock())
+                                    if self.door_sweep_clock_fresh_enabled
+                                    else float(now))
                         _sweep_budget = "，预算剩 %.1fs" % max(
-                            0.0, self._door_sweep_deadline - now)
+                            0.0, self._door_sweep_deadline - _log_now)
                     self.log("[GlobalRoute] 门相位扫视：剩 %d 次，等提示%s"
                              % (self._door_sweep_left, _sweep_budget))
                 return True, None
@@ -8134,6 +9700,7 @@ class GlobalRouteController:
         fought = bool(getattr(self, "_map_threat_fought", False))
         close_px = self.p4_map_red_close_px
         gave_up_logged = False
+        cur_t = self.clock() if now is None else float(now)
         # ★ 2026-11-30 agent-6（改动B · D006）：仅当 triggered dist>贴身阈（确为隔墙
         #   误报）才写抑制；dist≤阈（贴身）不写抑制、不误报「威胁解除」——贴身红标
         #   应由 pending 分支构造兜底威胁强出刀，而不是当隔墙误报清掉。
@@ -8142,7 +9709,6 @@ class GlobalRouteController:
                 and self.map_threat_false_cd_sec > 0
                 and trig_dist is not None
                 and (not self.p4_force_on_map_red or trig_dist > close_px)):
-            cur_t = self.clock() if now is None else float(now)
             xy, _dist = trig
             self._map_threat_false_xy = xy
             self._map_threat_false_until = cur_t + self.map_threat_false_cd_sec
@@ -8150,8 +9716,52 @@ class GlobalRouteController:
                 self.log("[GlobalRoute][打怪] 关图后小雷达无威胁"
                          "（疑似隔墙红标 %s dist=%.1f>%.0f）→ 抑制该红标 %.0fs"
                          % (xy, trig_dist, close_px, self.map_threat_false_cd_sec))
+        # ★ 2026-12-16 b39（D006 可回退）：因大地图红标入锁但全程零小雷达+零红标命中，
+        #   或硬抑制放弃时对该红标坐标写冷却抑制（含 <=22px，防贴身假红标死循环）。
+        if (self.map_threat_nohit_suppress_enabled
+                and self.map_threat_nohit_cd_sec > 0
+                and trig is not None
+                and int(getattr(self, "_fight_radar_hits", 0) or 0) == 0
+                and int(getattr(self, "_fight_map_red_hits", 0) or 0) == 0):
+            self._map_threat_nohit_xy = trig[0]
+            self._map_threat_nohit_until = cur_t + self.map_threat_nohit_cd_sec
+        if giveup:
+            last_g = float(getattr(self, "_fight_last_giveup_at", 0.0) or 0.0)
+            if last_g > 0.0 and (cur_t - last_g) <= 60.0:
+                self._fight_giveup_streak = int(
+                    getattr(self, "_fight_giveup_streak", 0)) + 1
+            else:
+                self._fight_giveup_streak = 1
+            self._fight_last_giveup_at = cur_t
+            _hr = list(getattr(self, "_fight_hit_radii", ()) or ())
+            const_r_6 = (
+                len(_hr) >= 6
+                and (max(_hr[-6:]) - min(_hr[-6:]))
+                <= max(4.0, float(self.fight_blocked_r_span or 0.0))
+            )
+            if (self.fight_giveup_block_close_enabled
+                    and self.fight_giveup_close_suppress_sec > 0
+                    and (self._fight_giveup_streak >= 2 or const_r_6)):
+                self._fight_hard_suppress_until = (
+                    cur_t + self.fight_giveup_close_suppress_sec)
+                self._fight_hp_at_giveup = self._last_hp_val
+                if (self.map_threat_nohit_suppress_enabled
+                        and self.map_threat_nohit_cd_sec > 0
+                        and trig is not None):
+                    self._map_threat_nohit_xy = trig[0]
+                    self._map_threat_nohit_until = (
+                        cur_t + self.map_threat_nohit_cd_sec)
+                if self.log:
+                    self.log("[GlobalRoute][打怪] 连续放弃/恒半径空挥(streak=%d,const=%s)"
+                             " → %.0fs 内硬抑制贴脸重入（血量未降不破）"
+                             % (self._fight_giveup_streak, const_r_6,
+                                self.fight_giveup_close_suppress_sec))
+        else:
+            self._fight_giveup_streak = 0
+            self._fight_last_giveup_at = 0.0
+            self._fight_hard_suppress_until = 0.0
+            self._fight_hp_at_giveup = None
         if giveup and self.fight_giveup_suppress_sec > 0:
-            cur_t = self.clock() if now is None else float(now)
             self._fight_giveup_until = cur_t + self.fight_giveup_suppress_sec
             gave_up_logged = True
             if self.log:
@@ -8294,6 +9904,13 @@ class GlobalRouteController:
             if (self.map_threat_false_cd_sec > 0 and fxy is not None
                     and cur_t < funtil and best_dist > 22.0
                     and math.hypot(best_xy[0] - fxy[0], best_xy[1] - fxy[1]) <= 60.0):
+                return None
+            nxy = getattr(self, "_map_threat_nohit_xy", None)
+            nuntil = float(getattr(self, "_map_threat_nohit_until", 0.0) or 0.0)
+            if (self.map_threat_nohit_suppress_enabled
+                    and self.map_threat_nohit_cd_sec > 0
+                    and nxy is not None and cur_t < nuntil
+                    and math.hypot(best_xy[0] - nxy[0], best_xy[1] - nxy[1]) <= 60.0):
                 return None
             out = {
                 "found": True,
@@ -8632,10 +10249,30 @@ class GlobalRouteController:
         #   迎战因超时/隔墙空挥放弃后 fight_giveup_suppress_sec 内抑制远距重入
         #   （≤0 相当于关闭），让 NAV_WALK/DOOR_OPEN 有机会走开或开门；真怪贴脸
         #   r≤fight_giveup_emergency_r_px 仍立即反击。0=旧行为（零冷却）。
-        suppressed = bool(self.fight_giveup_suppress_sec > 0
-                          and self._fight_giveup_until > 0
-                          and now < self._fight_giveup_until)
+        hp_dropped = (
+            self._last_hp_val is not None
+            and self._fight_hp_at_giveup is not None
+            and int(self._last_hp_val) < int(self._fight_hp_at_giveup)
+        )
+        if hp_dropped:
+            self._fight_hard_suppress_until = 0.0
+            self._fight_giveup_streak = 0
+        hard_sup = bool(
+            self.fight_giveup_block_close_enabled
+            and self.fight_giveup_close_suppress_sec > 0
+            and self._fight_hard_suppress_until > 0
+            and now < self._fight_hard_suppress_until
+            and not hp_dropped
+        )
+        suppressed = bool(
+            (self.fight_giveup_suppress_sec > 0
+             and self._fight_giveup_until > 0
+             and now < self._fight_giveup_until)
+            or hard_sup
+        )
         if suppressed:
+            if hard_sup:
+                return False
             if (isinstance(threats, dict) and radius is not None
                     and float(radius) <= self.fight_giveup_emergency_r_px):
                 # 真怪贴脸：穿透抑制窗立即迎战。
@@ -8865,12 +10502,19 @@ class GlobalRouteController:
             # ---- 按键时长口径：只统计真实按过 WASD 且位移可信的拍 ----
             # 碎步（hold 太短）、几乎没动（门/墙挡住）、跳变（>120px）、
             # 跨了地图开关等长间隔（dt 远超按键时长）一律不写速度、不改状态。
-            if (hold < self.move_state_min_hold_sec
+            # ★ 2026-12-07 b35 P0-1（D006 可回退）：上一拍若为「持续按住」，按键
+            #   一直按到本拍 `_locate` 之后才观测 ⇒ 真实移动时长取 max(hold, dt)，
+            #   防 0.50s 切片把 0.9s 的实际位移算成假超速（或反过来误低速）。
+            eff_hold = hold
+            if (bool(getattr(self, "_nav_holding", False)) and hold > 0.0
+                    and dt <= max(2.5, hold + 1.5)):
+                eff_hold = max(float(hold), float(dt))
+            if (eff_hold < self.move_state_min_hold_sec
                     or dist <= self.door_stall_px
                     or dist > 120.0
-                    or dt > max(3.5, hold + 2.5)):
+                    or dt > max(3.5, eff_hold + 2.5)):
                 return
-            speed = dist / hold
+            speed = dist / eff_hold
             walk_th = self.move_state_hold_walk_max_px_s
             run_th = self.move_state_hold_run_min_px_s
             state = self._move_state
@@ -8886,7 +10530,7 @@ class GlobalRouteController:
                     label = {"run": "奔跑", "walk": "走路",
                              "unknown": "未定"}.get(state, state)
                     self.log("[GlobalRoute] 移动态=%s（本拍 %.1fpx / 按键%.2fs = %.1fpx/s）"
-                             % (label, dist, hold, speed))
+                             % (label, dist, eff_hold, speed))
             # 单拍明确奔跑立即作废旧走路证据，防旧窗滞后把奔跑反切成走路。
             # ★ 2026-12-04 Step6 审阅修1：奔跑拍整体重置速度窗，只留本拍样本——
             #   否则 [13,13,25] 的中位仍 13.0 <= walk_th，下一段立刻把 _run_walk_since
@@ -9004,15 +10648,26 @@ class GlobalRouteController:
                 return False
             if now - self._run_walk_since < self.run_retry_after_walk_sec:
                 return False
-        fn = getattr(getattr(ctx, "inp", None), "right_click", None)
-        if not callable(fn):
-            return False
         walk_since = self._run_walk_since if self._run_walk_since is not None else now
         if icon_walking:
             label = "[GlobalRoute] 左下角跑步图标=灰蓝(走路中) → 补右键切奔跑"
         else:
             label = "[GlobalRoute] 走路稳定 %.1fs → 补右键切奔跑" % (now - walk_since)
-        ok = act(ctx, label, (ready or {}).get("motion", True), fn)
+        # ★ 2026-12-07 b33（统一可配置奔跑切换键 · D006 可回退）：
+        #   True = RUN_ON_ENTRY["key"] 解析（键盘/鼠标均可，零参调用签名不变）；
+        #   False = 逐字节旧行为（只认 inp.right_click）。
+        rcfg = getattr(config, "RUN_ON_ENTRY", None) or {}
+        if bool(rcfg.get("run_key_unified_enabled", True)):
+            ok, available = trigger_run_toggle(
+                ctx, act, (ready or {}).get("motion", True), label,
+                rcfg=rcfg, with_xy=False)
+            if not available:
+                return False
+        else:
+            fn = getattr(getattr(ctx, "inp", None), "right_click", None)
+            if not callable(fn):
+                return False
+            ok = act(ctx, label, (ready or {}).get("motion", True), fn)
         if ok:
             try:
                 ctx.run_armed = True
@@ -9097,22 +10752,40 @@ class GlobalRouteController:
                 self.log("[GlobalRoute] 开图期补右键：图标读不到(present=False)"
                          " → 落回速度证据")
         # ③ 补右键（中心坐标/按住时长复用 RUN_ON_ENTRY，与开局右键同源）。
-        fn = getattr(getattr(ctx, "inp", None), "right_click", None)
+        #   ★ 2026-12-07 b33（D006 可回退）：True = 按 RUN_ON_ENTRY["key"] 解析
+        #   （键盘键 key_tap / 中键侧键 mouse_click / 右键 right_click 均带坐标）；
+        #   False = 逐字节旧行为（硬编码 right_click）。
+        rcfg = getattr(config, "RUN_ON_ENTRY", None) or {}
         ok = False
-        if callable(fn):
-            rcfg = getattr(config, "RUN_ON_ENTRY", None) or {}
-            xy = tuple(rcfg.get("right_click_xy", (960, 540)) or (960, 540))
-            hold_ms = int(rcfg.get("right_click_hold_ms", 70) or 70)
-            ok = bool(act(ctx, "全局路线：开图期稳定走路 → 补右键切奔跑",
-                          (ready or {}).get("motion", True), fn,
-                          xy[0], xy[1], hold_ms=hold_ms))
-            if ok:
-                try:
-                    ctx.run_armed = True
-                except Exception:                # noqa: BLE001
-                    pass
-        elif self.log:
-            self.log("[GlobalRoute] 开图期补右键：当前输入层无右键 → 直接重开图")
+        if bool(rcfg.get("run_key_unified_enabled", True)):
+            _ok, available = trigger_run_toggle(
+                ctx, act, (ready or {}).get("motion", True),
+                "全局路线：开图期稳定走路 → 补右键切奔跑",
+                rcfg=rcfg, with_xy=True)
+            if available:
+                ok = bool(_ok)
+                if ok:
+                    try:
+                        ctx.run_armed = True
+                    except Exception:            # noqa: BLE001
+                        pass
+            elif self.log:
+                self.log("[GlobalRoute] 开图期补右键：当前输入层无右键 → 直接重开图")
+        else:
+            fn = getattr(getattr(ctx, "inp", None), "right_click", None)
+            if callable(fn):
+                xy = tuple(rcfg.get("right_click_xy", (960, 540)) or (960, 540))
+                hold_ms = int(rcfg.get("right_click_hold_ms", 70) or 70)
+                ok = bool(act(ctx, "全局路线：开图期稳定走路 → 补右键切奔跑",
+                              (ready or {}).get("motion", True), fn,
+                              xy[0], xy[1], hold_ms=hold_ms))
+                if ok:
+                    try:
+                        ctx.run_armed = True
+                    except Exception:        # noqa: BLE001
+                        pass
+            elif self.log:
+                self.log("[GlobalRoute] 开图期补右键：当前输入层无右键 → 直接重开图")
         # ④ 再开图（含全览钉位复核/安全光标位，恢复开图导航）。
         reopened = bool(self._open_map(ctx, act, ready))
         if self.log:
@@ -9171,7 +10844,15 @@ class GlobalRouteController:
         if xy is None:
             return
         x, y = float(xy[0]), float(xy[1])
-        delta = float(bag_after) - float(bag_before)
+        # ★ 2026-12-16 b39（D006 可回退）：开箱前水滴反光误读（0 < bag_before < tol）且
+        #   开箱后已达紫箱门槛 → 按真实基线 0 计算增量（保留 60→2000 木箱测试语义）。
+        eff_before = float(bag_before)
+        if (self.chest_confirm_bag_glitch_tol > 0.0
+                and 0.0 < eff_before < self.chest_confirm_bag_glitch_tol
+                and self.chest_confirm_min_purple_delta > 0.0
+                and float(bag_after) >= self.chest_confirm_min_purple_delta):
+            eff_before = 0.0
+        delta = float(bag_after) - eff_before
         # ★ 2026-12-04 215651（D006 可回退）：交接增量 ≥ 旧 min_delta 但低于紫箱下限
         #   → 疑绿3.5 内木箱/秘言箱（真紫箱实测 7000~20000），不占紫箱配额、不记交接
         #   基线生效；仍把该 xy 记 visited（防同坐标重试空转）。
@@ -9184,9 +10865,10 @@ class GlobalRouteController:
             self._pending_unlooted_chests = [
                 p for p in self._pending_unlooted_chests
                 if p is None or math.hypot(x - p[0], y - p[1]) > 1.0]
-            # ★ 2026-12-05 fix012126（D006）：开出的不是紫箱（木箱/秘言箱）→
-            #   名额槽按「未确认紫箱」归还；坐标记入已开箱集合，补猎不再重复。
-            if (self.chest_hunt_icon_first
+            # ★ 2026-12-05 fix012126 / b39（D006）：开出的不是紫箱（木箱/秘言箱）→
+            #   名额槽按「未确认紫箱」归还；b39 默认不再写进补猎排除集，防真紫箱近旁被拉黑。
+            if (not self.chest_low_delta_keep_hunt_eligible_enabled
+                    and self.chest_hunt_icon_first
                     and not any(p is not None
                                 and math.hypot(x - p[0], y - p[1])
                                 <= self.map_chest_dedup_px
@@ -9305,8 +10987,6 @@ class GlobalRouteController:
             if min(x1, x2) <= x <= max(x1, x2) and min(y1, y2) <= y <= max(y1, y2):
                 return True
         return False
-
-    # ----------------------------- fix012126 插队名额：按确认开箱消耗（D006）
     def _quota_confirmed_count(self):
         """名额「已消耗」口径：确认开箱数；开关关/无确认通道时 = 旧 `_purple_added`。"""
         if self._quota_active():

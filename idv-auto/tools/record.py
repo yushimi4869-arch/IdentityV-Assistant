@@ -1,4 +1,4 @@
-"""对局录制器：主人手动玩，本工具负责抓。
+"""对局录制器：用户手动玩，本工具负责抓。
 
 工作方式：
   - 按固定间隔抓帧（默认 0.8s），JPEG 存盘
@@ -8,7 +8,7 @@
     —— 路线规划阶段的硬需求：光有画面推不出"按了多久 W"，切不出航段。
     方向从**画面**里算（assist.cone_angle 视场锥），按键从**这里**拿，两者一合 = 完整航段。
   - 支持标记文件：外部创建 shots/<tag>/MARK（内容为文字）即写入一条 marks.jsonl 并删除该文件
-    → 主人/AI 可以说"现在是智者技能"，标记一下，事后就能按时间戳对齐
+    → 用户/AI 可以说"现在是智者技能"，标记一下，事后就能按时间戳对齐
 
 用法：
     python tools/record.py --tag newbie1 --minutes 20
@@ -327,7 +327,7 @@ def main():
                     sys.stdout.flush()
                 if args.stall_abort and waited > args.stall_abort:
                     print(f"[record] ✘ 停滞超过 {args.stall_abort:.0f}s → **停止录制**"
-                          f"（画面已丢，别再浪费主人这一局；按键已存 keys.jsonl）")
+                          f"（画面已丢，别再浪费用户这一局；按键已存 keys.jsonl）")
                     sys.stdout.flush()
                     break
                 time.sleep(0.05)

@@ -15,3 +15,4 @@ def read_template(path: Path):
     import numpy as np
 
     return cv2.imdecode(np.frombuffer(path.read_bytes(), dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+

@@ -1,41 +1,7 @@
-//! Bring the configured game window to the foreground before a task starts.
-//!
-//! The Python engine runs as a background child of the Tauri shell. Windows
-//! refuses `SetForegroundWindow` from a process that is not itself foreground,
-//! so the engine's own retries can never recover after the user clicks Start in
-//! the assistant. The shell, however, *is* foreground at that moment: focusing
-//! the game here (before the engine spawns) is both legal and race-free.
+//! Focus the game window before task start and inspect foreground/window state.
 
 use serde_json::Value;
 use tauri::AppHandle;
-
-pub(crate) const DEFAULT_FOCUS_GAME_ON_START: bool = true;
-
-/// `game_window.focus_game_on_start`, default true. The legacy `window` path is
-/// accepted so a hand-written config using the engine's section name still works.
-pub(crate) fn focus_game_on_start_enabled(settings: &Value) -> bool {
-    settings
-        .pointer("/game_window/focus_game_on_start")
-        .or_else(|| settings.pointer("/window/focus_game_on_start"))
-        .and_then(Value::as_bool)
-        .unwrap_or(DEFAULT_FOCUS_GAME_ON_START)
-}
-
-/// One candidate is eligible only when it matches the configured game window
-/// and does not belong to the assistant itself. This is deliberately pure so
-/// unit tests never touch a real foreground window.
-pub(crate) fn eligible_game_window(
-    settings: &Value,
-    process_name: &str,
-    title: &str,
-    class_name: &str,
-    process_id: u32,
-    own_process_id: u32,
-) -> bool {
-    process_id != 0
-        && process_id != own_process_id
-        && crate::journal_shortcut::matches_game(settings, process_name, title, class_name)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Candidate {
@@ -44,56 +10,107 @@ pub(crate) struct Candidate {
     pub area: i64,
 }
 
-/// Prefer a restored, larger window. Ties are resolved by enumeration order
-/// through `min_by_key`'s stable ordering.
+fn window_section(settings: &Value) -> Option<&serde_json::Map<String, Value>> {
+    settings
+        .get("game_window")
+        .or_else(|| settings.get("window"))
+        .and_then(Value::as_object)
+}
+
+pub(crate) fn focus_game_on_start_enabled(settings: &Value) -> bool {
+    window_section(settings)
+        .and_then(|section| section.get("focus_game_on_start"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+pub(crate) fn eligible_game_window(
+    settings: &Value,
+    process_name: &str,
+    title: &str,
+    class_name: &str,
+    process_id: u32,
+    own_process_id: u32,
+) -> bool {
+    if process_id == 0 || process_id == own_process_id {
+        return false;
+    }
+    let Some(section) = window_section(settings) else {
+        return false;
+    };
+    let names = section.get("process_names").and_then(Value::as_array);
+    if let Some(names) = names.filter(|items| !items.is_empty()) {
+        return names
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|name| name.eq_ignore_ascii_case(process_name));
+    }
+    let title_lower = title.to_lowercase();
+    let title_hit = section
+        .get("title_contains")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|part| !part.is_empty() && title_lower.contains(&part.to_lowercase()))
+        });
+    let class_hit = section
+        .get("class_names")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|name| !name.is_empty() && name.eq_ignore_ascii_case(class_name))
+        });
+    title_hit || class_hit
+}
+
 pub(crate) fn best_candidate_info(candidates: &[Candidate]) -> Option<Candidate> {
     candidates
         .iter()
-        .min_by_key(|candidate| (candidate.minimized, -candidate.area))
         .copied()
+        .max_by_key(|candidate| (!candidate.minimized, candidate.area))
 }
 
 pub(crate) fn best_candidate(candidates: &[Candidate]) -> Option<isize> {
     best_candidate_info(candidates).map(|candidate| candidate.hwnd)
 }
 
+#[cfg(windows)]
+pub(crate) fn foreground_hwnd() -> Option<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let hwnd = unsafe { GetForegroundWindow() };
+    (!hwnd.is_invalid() && !hwnd.0.is_null()).then_some(hwnd.0 as isize)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn foreground_hwnd() -> Option<isize> {
+    None
+}
+
 pub(crate) fn focus_game_for_task_start(app: &AppHandle) {
     let settings = match crate::config::load() {
         Ok(settings) => settings,
-        Err(error) => {
-            crate::logs::record(
-                app,
-                "warning",
-                "window.focus",
-                "启动前读取设置失败，跳过聚焦游戏窗口 / Could not read settings before focusing the game",
-                serde_json::json!({"error": error}),
-            );
-            return;
-        }
+        Err(_) => return,
     };
     if !focus_game_on_start_enabled(&settings) {
-        crate::logs::record(
-            app,
-            "debug",
-            "window.focus",
-            "已关闭启动前聚焦游戏窗口 / Focus-game-on-start is disabled",
-            serde_json::json!({}),
-        );
         return;
     }
     match focus_game_window(&settings) {
         Ok(Some(hwnd)) => crate::logs::record(
             app,
-            "debug",
+            "info",
             "window.focus",
-            "启动任务前已聚焦游戏窗口 / Focused the game window before starting",
+            "启动任务前已聚焦游戏窗口 / Focused game window before starting task",
             serde_json::json!({"hwnd": hwnd}),
         ),
         Ok(None) => crate::logs::record(
             app,
-            "warning",
+            "info",
             "window.focus",
-            "启动任务前未找到游戏窗口，继续启动 / Game window not found; continuing",
+            "启动任务前未找到游戏窗口，继续启动 / Game window not found before start; continuing",
             serde_json::json!({}),
         ),
         Err(error) => crate::logs::record(

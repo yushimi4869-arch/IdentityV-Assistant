@@ -30,7 +30,7 @@ R = []
 
 # ============ 色彩空间（2026-09-28 IPC 红蓝通道修复） ============
 # `core/capture.py` 曾把 RGBA 当 BGRA 解 → **每一帧的红蓝通道都是反的**（已修，见该文件头）。
-# 后果：**真彩样本**（主人 F9 原生截图）与**历史 IPC 样本**（旧录制帧 / 程序存的证据 JPEG）
+# 后果：**真彩样本**（用户 F9 原生截图）与**历史 IPC 样本**（旧录制帧 / 程序存的证据 JPEG）
 # 混在同一个目录里，而**所有色段判据现在都是真彩色空间**（core/hud.py 里的波段）。
 # ⇒ 图像统一从这个 `imreadp()` 进：按**整段录制**判空间（`capture.probe_color_space`——
 #   单帧 `stamp_color_space` 那 ~30% 判不出的帧，靠整段投票继承裁决；2026-09-29 修）。
@@ -56,7 +56,7 @@ def report_color_space():
 
 
 # ★ 2026-09-29：`imread_true()` 的**单帧**判色对 ~30% 的帧判不出（左上角无 HUD 的
-#   加载/结算/黑屏）→ 那些帧被原样返回（历史互换帧 → 偏蓝；主人 2026-09-29 又抓到了）。
+#   加载/结算/黑屏）→ 那些帧被原样返回（历史互换帧 → 偏蓝；用户 2026-09-29 又抓到了）。
 #   ⇒ 回归统一改走 `imreadp(path)`：按**整段录制**判色（`capture.probe_color_space`），
 #     判不出的帧**继承整段裁决**。见 `core/capture.py` 顶部 2026-09-29 注释。
 _DIR_SPACE = {}
@@ -300,7 +300,7 @@ def test_debounce():
 
 
 def test_guide_line_real():
-    """真实帧回归：用主人 **MuMu 截图键抓的无损 PNG**（帧不在则跳过）。"""
+    """真实帧回归：用用户 **MuMu 截图键抓的无损 PNG**（帧不在则跳过）。"""
     print("\n[2b] 指引线 · 实拍 PNG 回归（pngshots/）")
     cases = [("pngshots/p06.png", "blue", "蓝色线(小木箱)"),
              ("pngshots/p08.png", "blue", "蓝色线(小木箱)"),
@@ -796,7 +796,7 @@ def test_hud_real():
 
     # --- 雷达怪物标记 ---
     rr = hud.RadarReader()
-    pos = [148, 150, 204]          # 主人按 F10 标记的遇怪帧
+    pos = [148, 150, 204]          # 用户按 F10 标记的遇怪帧
     neg = [140, 142, 156, 196]     # 邻近无标记帧
     fp = fn = 0
     pn = nn = 0
@@ -876,7 +876,7 @@ def test_radar_arrow():
 
 
 def test_eye_marker():
-    """实拍回归：撤离点「眼睛光标」（白盘 + 红眼）。主人指认的 evac1/s06、evac2/s06。"""
+    """实拍回归：撤离点「眼睛光标」（白盘 + 红眼）。用户指认的 evac1/s06、evac2/s06。"""
     print("\n[11] 撤离点眼睛光标 EyeMarkerReader")
     import glob as _glob
     er = hud.EyeMarkerReader()
@@ -983,7 +983,7 @@ def test_map_button():
           f"min={min(pos_scores):.3f}")
 
     # --- 负样本（按钮不在位）---
-    # evac2/s01 是**关键负样本**：地图已打开、但主人在建筑外 → 没有该按钮（ground truth）。
+    # evac2/s01 是**关键负样本**：地图已打开、但用户在建筑外 → 没有该按钮（ground truth）。
     # 其余是游戏内场景帧（该 ROI 会落在右侧 UI 栏 / 「C」交互提示上）。
     NEG = [
         ("pngshots/evac2/s01_012929.png", "PNG·地图已开但人在建筑外"),
@@ -1086,7 +1086,7 @@ def test_map_reader():
         return -1.0 if res is None else float(res.max())
 
     # ---------------- 闸：地图 UI 开着吗 ----------------
-    # 真机 F9 帧（pngshots/map_f9，主人 2026-09-28 抓的）是本轮唯一的**真彩地图帧**，
+    # 真机 F9 帧（pngshots/map_f9，用户 2026-09-28 抓的）是本轮唯一的**真彩地图帧**，
     # route_0928 的记录帧提供跨采集路径的独立性。
     GATE_POS = [
         ("pngshots/map_f9/map_room_chests.png", "真机F9·我的位置·房内有宝箱"),
@@ -1257,7 +1257,7 @@ def test_map_reader():
 
     # ★★ 双尺度宝箱（2026-10-01 标定，空档流程已走）——
     #   全览 0.40 / 我的位置 1.00，**两视图单峰、零串扰**。
-    #   证据：`logs/route_guide/v2_full_scan.json` 的 `scores`（18 张主人样本全量）。
+    #   证据：`logs/route_guide/v2_full_scan.json` 的 `scores`（18 张用户样本全量）。
     #   ⚠️ 0.40 尺度上的**假阳率尚未实测**（负样本里没有"全览且无宝箱"的帧）⇒
     #      `chests(view=None)` 特意**回退到单尺度 1.00**，不放大假阳面。
     check("MAP_BIGCHEST 配了双尺度",
@@ -1518,8 +1518,8 @@ def test_fsm_real():
     check("Explore 有指引线 → FollowLine", ts.Explore().update(C(guides=line)) == "FollowLine")
     check("FollowLine 线丢了 → Explore", ts.FollowLine().update(C()) == "Explore")
 
-    # ---- ★ 2026-09-29 回归：LobbyWait「门没开就走」——按主人 ground truth 重写 ----
-    #   主人原话：「在整备房间里**得等倒计时结束再穿门**，这样稳定一些……
+    # ---- ★ 2026-09-29 回归：LobbyWait「门没开就走」——按用户 ground truth 重写 ----
+    #   用户原话：「在整备房间里**得等倒计时结束再穿门**，这样稳定一些……
     #             很多次在准备大厅直接卡死在房间角落」。
     #   判据换成**窄带两侧判据**（顶部「准备」在不在 = 门开没开）：
     #     · prep=True（读到「准备」）                → 整备房间、门关着 → **硬否决**；
@@ -1552,7 +1552,7 @@ def test_fsm_real():
 
     # ② 门已开：prep 消失 + raid 出现，连续 CONFIRM_N 次 + 等够 MIN_WAIT → 放行
     #   ★ 2026-09-29：放行目标**不再写死 "Explore"** —— 开门后先 `EnterGate`（等倒计时
-    #     结束 + 以准心对准大门再走，主人 ground truth）；`ENTER_GATE["enabled"]=False`
+    #     结束 + 以准心对准大门再走，用户 ground truth）；`ENTER_GATE["enabled"]=False`
     #     时回 `Explore`（旧行为，一个字节不变）。这里断言 == `_next_state()` 并
     #     顺带钉住 **`gate_pending` 被置位**（`EnterGate` 的触发凭据）。
     s, c = _prep(False, True)
@@ -1614,7 +1614,7 @@ def test_fsm_real():
     check("LobbyWait 模式 OCR 判回大厅 → Prepare", s.update(_mode("lobby")) == "Prepare")
 
     # ⑨ Explore 的**兜底保险**：万一从准备房间中途起跑，门没开就一步都不动
-    #    （主人：「很多次在准备大厅直接卡死在房间角落」）
+    #    （用户：「很多次在准备大厅直接卡死在房间角落」）
     e = ts.Explore()
     ce = C(prep={"prep": True, "raid": False, "texts": []})
     e.enter(ce)
@@ -1626,8 +1626,8 @@ def test_fsm_real():
     check("Explore 门已开 + 背包达标 → 照常转 Extract（兜底不误伤）",
           e2.update(ce2) == "Extract")
 
-    # ⑨b ★★ 2026-09-29 主人指定：「**开局默认检测道具选择 4 号位的武器**」。
-    #   理由（主人 ground truth）：**手持嗅盒时点左键 = 嗅盒开关、不是攻击**
+    # ⑨b ★★ 2026-09-29 用户指定：「**开局默认检测道具选择 4 号位的武器**」。
+    #   理由（用户 ground truth）：**手持嗅盒时点左键 = 嗅盒开关、不是攻击**
     #   ⇒ 拿嗅盒出门 = 遇怪没法打。槽位固定：`1/2/3 = 提神嗅盒`、`4 = 武器`。
     #   ⚠️ 两个桩上的讲究：
     #     · 用 `stage="short"`（**非 observe**）—— observe 阶段配额闸会拦掉**所有**输入，
@@ -1643,7 +1643,7 @@ def test_fsm_real():
     e3.update(ce3)
     # ⚠️ 别断言 `== ["4"]` —— 同一拍里**图脑**还会按 G 开地图（`[('tap','4'), ('tap','g')]`），
     #    那是正常行为（本状态这一拍确实要开图找路）。要钉的是"**切手持是第一个动作**"。
-    # ★ 2026-10-21：武器槽位改 1 号位（主人拍板）⇒ 断言从 config 取值，不写死。
+    # ★ 2026-10-21：武器槽位改 1 号位（用户拍板）⇒ 断言从 config 取值，不写死。
     _wslot = str((getattr(config, "WEAPON_ON_ENTRY", {}) or {}).get("slot") or "1")
     check("Explore 门一开 → **第一个动作**就是按 %s 切到武器手持" % _wslot,
           _taps_of(ce3)[:1] == [_wslot]
@@ -1678,7 +1678,7 @@ def test_fsm_real():
     finally:
         ts.READY["weapon_default"] = _w_orig
 
-    # ★★★ 方案 A（2026-10-21 主人拍板"做方案 A"）：**实测槽位优先于配置**
+    # ★★★ 方案 A（2026-10-21 用户拍板"做方案 A"）：**实测槽位优先于配置**
     #   为什么：局内槽位顺序是**上一局的遗留状态**（真机 `logs/_cf.png`：槽1=谎言之眼、
     #   槽2=谎言之眼、槽3=被遗忘的信仰）⇒ 硬编码按"槽1"切到的是**夜视仪**，
     #   遇到怪按左键**不是攻击**。`Prepare._run_loadout` 摆完位后写 `ctx.weapon_slot`。
@@ -1698,7 +1698,7 @@ def test_fsm_real():
 
     # ⑨c ★★ 2026-10-01（A2 裁决）：「开局直走」**一局只走一次**。
     #   真机实锤（`logs/run_gpu_test.log` 23:17 那局）：旧行为下 `开局直走` 被执行
-    #   **132 次**（每次 `Explore.enter()` 重开 6 秒窗口）⇒ 主人看到"室外的路一顿一顿"。
+    #   **132 次**（每次 `Explore.enter()` 重开 6 秒窗口）⇒ 用户看到"室外的路一顿一顿"。
     #   新行为：标记挂 `ctx.initial_walk_done`，`Prepare.enter()` 复位。
     #   ⚠️ 测法与 ⑨b 同源：同一 ctx 反复重入 `Explore`，数"直走"动作的**次数**。
     def _walks_of(c):
@@ -1940,7 +1940,7 @@ def test_fsm_real():
     # ---- MapNav：允许输入时点出**正确坐标**，然后**闭环关图**才转移 ----
     # ★ 2026-09-29 加了一步关图：`Evacuate` 的 `_drive` 带**触摸拖动转向**，
     #   地图是**不透明覆盖层** ⇒ 拖在开着的地图上 = **平移地图**
-    #   （主人真机症状「脚本一直划到地图最左边」）。
+    #   （用户真机症状「脚本一直划到地图最左边」）。
     c5 = _StubCtx(_StubPercept(nav_button=nb), stage="short")
     s5 = ts.MapNav()
     s5.enter(c5)
@@ -2130,7 +2130,7 @@ def test_fsm_real():
 def test_settle():
     """实拍回归：结算界面（「真相揭示」）识别 + 「本局提交」读数。
 
-    样本就是主人手上那张结算截图（pngshots/evac1/s14_012031.png，同一时间戳）。
+    样本就是用户手上那张结算截图（pngshots/evac1/s14_012031.png，同一时间戳）。
     """
     print("\n[14] 结算界面 SettleReader（真相揭示）")
     p14 = "pngshots/evac1/s14_012031.png"
@@ -2179,7 +2179,7 @@ def test_settle():
         check("两种样式共享关键词「真相揭示」",
               "真相揭示" in set(r["keys"]) & set(rB["keys"]))
 
-    # 失败样式（2026-09-27 主人提供的倒计时超时实拍）：
+    # 失败样式（2026-09-27 用户提供的倒计时超时实拍）：
     #   f1 = 判决页（大红「迷失」）｜ f2 = 结算详情（「迷失 ??」+ 带出价值 0）
     #   ⚠️ 关键教训：「带出价值」在成败两边都出现 → **不是判据**；分野是 真相揭示/迷失。
     FAIL = [("pngshots/settle_fail/f1.png", "失败判决页"),
@@ -2279,7 +2279,7 @@ def test_settle():
 def test_ui_mode():
     """实拍回归：界面模式识别（大厅 / 准备阶段 / 局内）。
 
-    样本就是主人给的三张 1920x1080 截图 —— 这是 `Prepare` 从"猜"变"看"的依据。
+    样本就是用户给的三张 1920x1080 截图 —— 这是 `Prepare` 从"猜"变"看"的依据。
     """
     print("\n[15] 界面模式 UiModeReader（大厅/准备/局内）")
     cases = [("pngshots/lobby/lobby_a.jpg", "lobby", "备战大厅"),
@@ -2316,9 +2316,9 @@ def test_ui_mode():
 
 
 def test_prep_band():
-    """实拍回归：整备房间「准备倒计时」窄带（判 **门开了没** —— ★ 主人 ground truth）。
+    """实拍回归：整备房间「准备倒计时」窄带（判 **门开了没** —— ★ 用户 ground truth）。
 
-    ★ 2026-09-29 主人原话：「在整备房间里**得等倒计时结束再穿门**，这样稳定一些……
+    ★ 2026-09-29 用户原话：「在整备房间里**得等倒计时结束再穿门**，这样稳定一些……
       很多次在准备大厅直接卡死在房间角落」。
     判据 = 顶部「准备」二字在不在（窄带 `hud.PREP_BAND` = y66..104 / x700..1250）：
       · 「准备」在                 → 整备房间、门关着（`lobby_b`）；
@@ -2362,7 +2362,7 @@ def test_prep_band():
 
     # ---- ★ 2026-09-29 新增：`hud.parse_goal` 纯函数（顶部「探索目标 x/15000」）----
     #   ⚠️ 它是**队伍已提交 / 已放入箱子的量**（多人模式下**队友提交也会涨**）——
-    #      主人 2026-09-29 当面纠正：「**你的判断标准是背包才对**」。
+    #      用户 2026-09-29 当面纠正：「**你的判断标准是背包才对**」。
     #   ⇒ 本段只测"抠得对不对"（纯函数、不依赖 OCR 断词），**不测它当判据**。
     check("parse_goal：正常两段 → (0,15000)", hud.parse_goal(["探索目标", "0/15000"]) == (0, 15000))
     check("parse_goal：已提交量 → (37700,15000)",
@@ -2385,7 +2385,7 @@ def test_submit():
     """实拍回归：提交清单界面（回到等待大厅后「一键提交」）+ FSM 的 Evacuate→Submit。
 
     样本来自 2026-09-27 P0 录像（`shots/p0_run1` 拆帧，归档 `pngshots/p0_evac/`）：
-    主人实操一局**成功撤离**，走到了发光出口 → 回大厅 → 打开提交清单。
+    用户实操一局**成功撤离**，走到了发光出口 → 回大厅 → 打开提交清单。
     """
     print("\n[16] 提交清单 SubmitReader（D028）")
     D = "pngshots/p0_evac"
@@ -2679,7 +2679,7 @@ def test_submit():
 
 # ============ 16d. L 链路真彩样本（提交后按 L → 真相揭示 → 结算）============
 def test_submit_L_samples():
-    """★★ 2026-09-29：主人手采的「按下 L 揭示真相」7 帧真彩样本回归。
+    """★★ 2026-09-29：用户手采的「按下 L 揭示真相」7 帧真彩样本回归。
 
     来源：`C:\\Users\\user\\Documents\\MuMu共享文件夹\\Screenshots\\按下L揭示真相后的样本画面`
     → 归档 `pngshots/p0_L_sample/`。这 7 帧是 **MuMu 原生 F9 截图 = 真彩真值**，
@@ -2780,14 +2780,14 @@ def test_submit_L_samples():
 
 # ============ 17. 道具槽（提神嗅盒三态 + 修理标记）· P0-8 实拍样本 ============
 def _p2(tag, name):
-    """读 pngshots/<tag>/<name>（主人的 P0-8 样本）。缺了返回 None → 调用方 SKIP。"""
+    """读 pngshots/<tag>/<name>（用户的 P0-8 样本）。缺了返回 None → 调用方 SKIP。"""
     p = os.path.join("pngshots", tag, name)
     if not os.path.exists(p):
         return None
     return imreadp(p)
 
 
-# 主人的**文件名就是真值标签** —— 这是这批样本最值钱的地方。
+# 用户的**文件名就是真值标签** —— 这是这批样本最值钱的地方。
 P2_CASES = [
     # (tag,            文件名,                        槽1条态, 嗅盒启用, 耐久耗尽)
     ("p2_indoor",   "nv_off.jpg",              "idle",   False, False),
@@ -3155,7 +3155,7 @@ def test_hud_gate():
 
 
 # ============ 21. 大厅「维修全部」：可点的是**圆形图标**，不是文字 ============
-# ★ 2026-09-27 17:34 真机点空（点的是文字中心 (396,968)），主人复盘指出真按钮是上方圆图标。
+# ★ 2026-09-27 17:34 真机点空（点的是文字中心 (396,968)），用户复盘指出真按钮是上方圆图标。
 def test_repair_icon():
     print("\n[21] 「维修全部」圆形图标定位 + 点击前校验（17:34 点空的真因）")
     _tools = os.path.join(PROJECT_ROOT, "tools")
@@ -3215,7 +3215,7 @@ def test_repair_icon():
 
 
 # ============ 22. 负重：角色旁小人形剪影（红=严重 / 黄=中等 / 无红黄=轻） ============
-# ★ 2026-09-27 18:5x 主人给定口径（见 core/hud.py::LoadReader 顶部注释）。
+# ★ 2026-09-27 18:5x 用户给定口径（见 core/hud.py::LoadReader 顶部注释）。
 def _p12(n):
     """取 pngshots/p1_door2/ 里第 n 张（按 sNN_ 前缀，避开中文名）。"""
     import glob
@@ -3292,7 +3292,7 @@ def test_door_prompt():
               D[1]["ring_bright"] < hud.DOOR_RING_MIN < D[2]["ring_bright"],
               f"{D[1]['ring_bright']:.3f} < {hud.DOOR_RING_MIN} < {D[2]['ring_bright']:.3f}")
 
-    # ---- ★ 2026-09-28 主人点破「门有两类、机制不同」→ 图标字形分类（3 模板 0.75 阈）----
+    # ---- ★ 2026-09-28 用户点破「门有两类、机制不同」→ 图标字形分类（3 模板 0.75 阈）----
     #   gate(手形) = 大门/等待房间门（环要转一整圈，按完**必须等**）
     #   indoor(门形) = 室内门（无转圈进度，按**一次**就够；图标有"开/关"两个变体 s05/s06）
     gate_f, indoor_f = (1, 2, 10, 11), (5, 6)
@@ -3304,7 +3304,7 @@ def test_door_prompt():
         check("⑧ 大门/出门帧（手形 s01/s02/s10/s11）→ kind=gate 且字形分 ≥0.75",
               all(v["kind"] == "gate" and v["kind_score"] >= 0.75 for v in G.values()),
               "｜".join("s%02d %s %.3f" % (k, v["kind"], v["kind_score"]) for k, v in G.items()))
-    # ★ 2026-09-28 主人点破：室内门**开/关是两个不同字形**，必须分清 ——
+    # ★ 2026-09-28 用户点破：室内门**开/关是两个不同字形**，必须分清 ——
     #   s05(有交互气泡) = 未开 = **可按**；s06(开门后) = 已开 = **禁按**（按了会把门又关上）。
     if I.get(5) and I.get(6):
         check("⑨ 室内门**两态分开**：s05 未开 → kind=indoor_shut（可推）；"
@@ -3594,9 +3594,9 @@ def test_repair_prestep():
           rc_off is True and rc_dry is True, "off=%s dry=%s" % (rc_off, rc_dry))
 
 
-# ============ 27. R 的「贴近闸」（2026-09-27 主人真机反馈：R 开得太早） ============
+# ============ 27. R 的「贴近闸」（2026-09-27 用户真机反馈：R 开得太早） ============
 # 真机实据：R 曾按在 r=109 / r=67 那种远距 = 对空气放格挡、白吃 CD。
-# 修法 = 接战第③步加 `r ≤ SKILL_R`（默认 45，主人确认）；读不到 r 也**不按**。
+# 修法 = 接战第③步加 `r ≤ SKILL_R`（默认 45，用户确认）；读不到 r 也**不按**。
 # 本测试**桩掉**瞄准/雷达/`_do`，直接调 `_engage_seq`，钉死距离闸的 6 个分支。
 def test_skill_gate():
     print("\n[27] R 的贴近闸 —— 怪没贴近(r>skill_r)不按 R")
@@ -3628,7 +3628,7 @@ def test_skill_gate():
     orig_sleep = time.sleep
     time.sleep = lambda *_: None                           # 接战里有几处 settle 睡眠，测试里掐掉
     try:
-        check("① 默认闸 = 45（`SKILL_R`，主人 2026-09-27 20:0x 确认）",
+        check("① 默认闸 = 45（`SKILL_R`，用户 2026-09-27 20:0x 确认）",
               A.SKILL_R == 45.0 and a.skill_r == 45.0, f"SKILL_R={A.SKILL_R}")
         ls = run(100.0)
         check("② r=100（远尾）→ **不按 R**，出刀行注明「R等怪贴近(r=100> 45)」",
@@ -3760,8 +3760,8 @@ def test_aim_swallow():
           len(labels) == 1 and "切武器" in labels[0], f"labels={labels}")
 
 
-# ============ 29. 出刀前的方位确认 + 收招闸（2026-09-27 23:0x 主人指定） ============
-# 主人原话：「应该**每次攻击前确认方位**再进行攻击，这样就不会受到挥武器动作的僵直影响」
+# ============ 29. 出刀前的方位确认 + 收招闸（2026-09-27 23:0x 用户指定） ============
+# 用户原话：「应该**每次攻击前确认方位**再进行攻击，这样就不会受到挥武器动作的僵直影响」
 # + 「挥武器有僵直」（22:10:44 实测：蓄力斩后 1s 开瞄，4 段拖拽锥角只动 30°）。
 # 落地两刀：
 #   A. `_engage_seq` 第④步：只有 aligned / lost(已转身) 才出刀；
@@ -3826,7 +3826,7 @@ def test_engage_confirm():
 
 
 # ============ 30. 世界锚定「F 交互」徽章（箱子/可交互物） ============
-# ★ 2026-09-27 23:2x 主人给样本标定（pngshots/chest_door/，30 张 F9 无损 PNG）。
+# ★ 2026-09-27 23:2x 用户给样本标定（pngshots/chest_door/，30 张 F9 无损 PNG）。
 #   判据 = 模板匹配（灰度 + 半分辨率 + 尺度 0.85/1.0/1.15），模板 templates/f_badge.png。
 #   实测：正 4 张（s15/s18/s19/s20）0.874~0.952；负 26 张最高 0.605 ⇒ 空档 0.270，阈值 0.75。
 #   本测试**钉死四件事**：① 正样本必须 found ② 负样本必须全部不 found（含右侧 C/T/P/Z 键位列）
@@ -3890,7 +3890,7 @@ def test_chest_badge():
 
 
 # ============ 31. 开箱/开门的触发方式（门=边沿 / 箱=电平 / 进度环期不按） ============
-# ★ 2026-09-28 主人点破「门有两类」后落地的行为差异。这段**最容易改错**，单独钉死：
+# ★ 2026-09-28 用户点破「门有两类」后落地的行为差异。这段**最容易改错**，单独钉死：
 #   门：提示按完**照留**（室内门开门后图标还在，实拍 s06）→ 必须**边沿触发**，
 #       否则会把门反复开/关；大门进度环在转时更是一个字都不许按。
 #   箱：进度要靠**连续点按**推进（实拍 s19→s20）→ 必须**电平触发**。
@@ -4213,8 +4213,8 @@ def test_record_files():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-# ============ 34. 抓帧色彩空间（2026-09-28 主人抓出的"图全偏蓝"） ============
-# 现场：主人说"你的图全部偏蓝色，肯定不正常"。实测证明 IPC 抓帧的 **R/B 通道是反的**
+# ============ 34. 抓帧色彩空间（2026-09-28 用户抓出的"图全偏蓝"） ============
+# 现场：用户说"你的图全部偏蓝色，肯定不正常"。实测证明 IPC 抓帧的 **R/B 通道是反的**
 # （`nemu_capture_display` 吐 RGBA，代码却写 `COLOR_BGRA2BGR`）。
 # 这条 bug 的危险性在于**离线全绿**：色段阈值都按真彩 PNG 标定，回归样本也是 PNG，
 # 所以只有**真机运行时**是错的 —— 典型的假绿。所以这里同时钉三件事：
@@ -4252,7 +4252,7 @@ def test_capture_color_order():
         raw = cv2.imdecode(np.fromfile(p, dtype=np.uint8), cv2.IMREAD_COLOR)
         return capture.to_true(raw), capture.legacy_swap(capture.to_true(raw))
 
-    t, s = true_and_swap("shots/run4/f_00148.jpg")          # 主人按 F10 的遇怪帧
+    t, s = true_and_swap("shots/run4/f_00148.jpg")          # 用户按 F10 的遇怪帧
     if t is None:
         print("  [SKIP] 缺 shots/run4/f_00148.jpg")
     else:
@@ -4297,7 +4297,7 @@ def test_capture_color_order():
     jpgs = sorted(_glob.glob(os.path.join(PROJECT_ROOT, "pngshots/aim_behind", "*.jpg")))
     if pngs:
         im = cv2.imdecode(np.fromfile(pngs[0], dtype=np.uint8), cv2.IMREAD_COLOR)
-        check("③ 指纹：主人 F9 原生 PNG 判为真彩", capture.stamp_color_space(im) == "true",
+        check("③ 指纹：用户 F9 原生 PNG 判为真彩", capture.stamp_color_space(im) == "true",
               f"={capture.stamp_color_space(im)}")
     if jpgs:
         im = cv2.imdecode(np.fromfile(jpgs[0], dtype=np.uint8), cv2.IMREAD_COLOR)
@@ -4327,7 +4327,7 @@ def test_capture_color_order():
 
     # ⑤ ★★ 2026-09-29：**整段录制**判色（`probe_color_space`）—— 单帧判不出 / 假阳的解药
     #    根因：单帧指纹对 ~30% 的帧返回 None（左上角无 HUD 的加载/结算/黑屏），
-    #    旧路径"判不出就不动" → 历史互换帧以**偏蓝**原样输出（主人 2026-09-29 又抓到）。
+    #    旧路径"判不出就不动" → 历史互换帧以**偏蓝**原样输出（用户 2026-09-29 又抓到）。
     #    正解：按整段投票（`decide_color_space`），判不出的帧**继承**整段裁决。
     check("⑤ 逻辑：只有 swapped 票 → swapped",
           capture.decide_color_space(0, 5) == "swapped")
@@ -5051,10 +5051,10 @@ def test_sniff_wiring():
 
     check("嗅盒闸 READY['sniff'] 存在且开启（闸开着才有资格发动作）",
           _st.READY.get("sniff") is True, f"={_st.READY.get('sniff')}")
-    # ★★ 2026-09-29 主人第三次修正：「**嗅盒还是别开局开，只有负重的时候再开**…
+    # ★★ 2026-09-29 用户第三次修正：「**嗅盒还是别开局开，只有负重的时候再开**…
     #   先测**无嗅盒的稳定路线**，再把加入嗅盒功能做成**可打开关闭的开关**。」
     #   ⇒ 总闸 **默认关**。这里钉的是"**开关存在且默认关**" ——
-    #   不是"恒开"（恒开等于把主人要跑的无嗅盒路线跑掉，那种断言是**反的**）。
+    #   不是"恒开"（恒开等于把用户要跑的无嗅盒路线跑掉，那种断言是**反的**）。
     _sn_cfg = getattr(config, "SNIFF", {}) or {}
     check("嗅盒总闸 config.SNIFF['enabled'] 存在且**默认关**（无嗅盒路线）",
           _sn_cfg.get("enabled") is False, "config.SNIFF['enabled']=%r" % _sn_cfg.get("enabled"))
@@ -5212,7 +5212,7 @@ def test_sniff_wiring():
               c3.inp.keys == [] and c3.inp.taps == [],
               f"keys={c3.inp.keys} taps={c3.inp.taps}")
 
-        # ③b ★★ 2026-09-29 主人「别开局开」→ 开局冷却 + 负重去抖（**接线层**）
+        # ③b ★★ 2026-09-29 用户「别开局开」→ 开局冷却 + 负重去抖（**接线层**）
         #   为什么要在 tick 层再钉一次：纯函数层的两道闸靠调用方喂 `load_streak` /
         #   `enter_sec` —— 调用方**喂错了**纯函数照样是对的。这里钉的是"喂得对"。
         _Slots.state, _Loads.load = IDLE, "heavy"
@@ -5254,7 +5254,7 @@ def test_sniff_wiring():
         #   真机日志（10:32:46 / 10:16:06 两处一模一样）：
         #     `✔ 已启用（槽1 黄条亮）` → 1 秒后 `★ buff 在 → 没了`
         #     → 立刻又 `换上嗅盒（按 1）` —— 而**按槽位键会切手持**
-        #     → 主人 ground truth「切武器会把嗅盒 buff 顶掉」⇒ 开→被自己顶掉→再开，**白烧嗅盒**。
+        #     → 用户 ground truth「切武器会把嗅盒 buff 顶掉」⇒ 开→被自己顶掉→再开，**白烧嗅盒**。
         _Slots.state, _Loads.load = IDLE, "heavy"
         c5 = _Ctx()
         p5 = _sn.SniffPolicy(poll=0.0, settle=0.0, log=None, off_confirm=1,
@@ -5290,7 +5290,7 @@ def test_sniff_wiring():
 
     pol = _sn.policy()              # 建单例（后面几段要读它的 .active）
     prev_active = pol.active
-    # ★ 2026-09-29：总闸**默认关**了（主人要跑无嗅盒路线）⇒ `_sniff_active()` 会直接返回 False。
+    # ★ 2026-09-29：总闸**默认关**了（用户要跑无嗅盒路线）⇒ `_sniff_active()` 会直接返回 False。
     #   本段钉的是"**开了就跑**这条接线对不对"，与总闸默认值无关 ⇒ 显式把闸打开再测，
     #   测完恢复（否则测的就变成"总闸默认值"，那是上面那一条的事）。
     _en_orig = config.SNIFF["enabled"]
@@ -5325,7 +5325,7 @@ def test_sniff_wiring():
 
 def test_stall_watchdog():
     print("\n[39] 画面僵死看门狗（core/watchdog.py + Explore/FollowLine 接线）")
-    """★ 2026-09-29 主人 ground truth（真机踩到）：
+    """★ 2026-09-29 用户 ground truth（真机踩到）：
 
         「进入等待房间开始的时候卡在门的边缘，在那个角度进不去。加一个卡死检测，
          如果当前画面**超过 N 秒没有变化**，就进入下一步或者说**重新感知画面进行调整**。」
@@ -5538,7 +5538,7 @@ def test_stall_watchdog():
         check("接线：自救结束**一定松掉所有移动键**（键盘有状态，没人松手会一直走）",
               mo.stops >= 1, f"stops={mo.stops}")
 
-        # ---- FollowLine：也要看看门狗（主人踩到的正是这个状态）----
+        # ---- FollowLine：也要看看门狗（用户踩到的正是这个状态）----
         mo2 = _SM()
         c2 = _StubCtx(_StubPercept(guides=line), stage="short", motion=mo2)
         c2.frame = img0
@@ -5704,8 +5704,8 @@ def test_stall_watchdog():
 
 
 def test_enter_gate():
-    print("\n[40] EnterGate：等倒计时结束 + 以准心为基准对准大门再走（主人 ground truth）")
-    """★★ 需求源头（主人原话，2026-09-29）：
+    print("\n[40] EnterGate：等倒计时结束 + 以准心为基准对准大门再走（用户 ground truth）")
+    """★★ 需求源头（用户原话，2026-09-29）：
 
         「开局的应对方式我认为还是**等倒计时结束了再走**，然后走之前**以准心为基准
          对准大门再走**，不然老是撞角落。」
@@ -5727,6 +5727,11 @@ def test_enter_gate():
     """
     from tasks import states as _st
     from core import hud as _hud
+
+    # 旧桩用例沿用单帧放行口径（n=1）；生产默认三连 n=3 的语义由下方钉子与
+    # test_entry_fsm 专项用例钉住。函数结束还原，不污染其它套件。
+    _prep_n_orig = config.STOP_GATE.get("entry_prep_confirm_n", 1)
+    config.STOP_GATE["entry_prep_confirm_n"] = 1
 
     # ================= ① 纯判据：PortalReader（合成帧） =================
     #   门 = **真彩蓝带**（BGR 纯蓝 (255,0,0) → HSV hue=120，命中 (95,135)）；
@@ -5809,6 +5814,8 @@ def test_enter_gate():
           "enabled" in eg_cfg, f"keys={sorted(eg_cfg)}")
     check("EnterGate：已注册进 tasks.states.ALL（否则 transition('EnterGate') 会 KeyError）",
           _st.EnterGate in _st.ALL, f"ALL={[c.__name__ for c in _st.ALL]}")
+    check("停止闸：生产默认准备房三连确认 entry_prep_confirm_n=3（防被改回 1 的钉子）",
+          int(_prep_n_orig) == 3, f"生产默认 n={_prep_n_orig}")
 
     # ================= ③ 触发闸：没有凭据 → 让路 =================
     mo0 = _SM()
@@ -5930,8 +5937,12 @@ def test_enter_gate():
 
     # ================= ⑧ 兜底与可回退 =================
     _saved_max = eg_cfg.get("max_sec", 12.0)
+    _saved_min_rounds = eg_cfg.get("verify_min_rounds", 0)
     try:
         eg_cfg["max_sec"] = 0.0                                       # 立刻超时
+        # b37 起 `max_sec` 是“软墙钟”：轮次未满 verify_min_rounds 时会先补完一轮。
+        # 本项只测**纯墙钟兜底**是否一定交还；把轮次保护置 0（D006 旧行为）再测。
+        eg_cfg["verify_min_rounds"] = 0
         mo4 = _SM()
         c4 = _StubCtx(_StubPercept(), stage="short", motion=mo4)
         c4.gate_pending = True
@@ -5941,6 +5952,7 @@ def test_enter_gate():
               s4.update(c4) == "Explore")
     finally:
         eg_cfg["max_sec"] = _saved_max
+        eg_cfg["verify_min_rounds"] = _saved_min_rounds
 
     _saved_en = eg_cfg.get("enabled", True)
     try:
@@ -6112,11 +6124,12 @@ def test_enter_gate():
     check("EnterGate：`walk_servo_every` 落在 (0, 一次转向耗时×4] —— 太小没意义、太大丢反馈",
           0.0 <= float(eg_cfg.get("walk_servo_every", 0)) <= 1.5,
           f"walk_servo_every={eg_cfg.get('walk_servo_every')}")
+    config.STOP_GATE["entry_prep_confirm_n"] = _prep_n_orig
 
 
 def test_stall_pushlock():
     print("\n[41] 「卡死记忆」推进锁（StallWatchdog.push_locked + Explore/FollowLine 拒绝前进）")
-    """★★ 需求源头（主人 2026-09-29 真机）：
+    """★★ 需求源头（用户 2026-09-29 真机）：
 
         「怎么卡在室外的铁门了，**卡这么久应该做出反应了才对**」
 
@@ -6216,7 +6229,7 @@ def test_stall_pushlock():
     check("推进锁超时：`config.STALL` 带上了 lock_max_sec（默认 20s，>0 才生效）",
           float(stc.get("lock_max_sec", 0) or 0) > 0, f"lock_max_sec={stc.get('lock_max_sec')}")
 
-    # ★★ 2026-09-29 夜场 C 班（**主人指定的修法**）：L3 转角**单调同向累积**。
+    # ★★ 2026-09-29 夜场 C 班（**用户指定的修法**）：L3 转角**单调同向累积**。
     #   真机实锤（`--from Explore` 150s）：僵死 **17 次**、产出 0 —— 原来每次 L3 都掉头 180°，
     #   连续触发时**互相抵消**（掉头→前进→松键→静止→又僵死→**再掉头 180°** 转回原朝向）
     #   ⇒ **净位移 ≈ 0**。这正是前任在 `Explore._stuck_turn_dir` 注释里记过的**乒乓球**老毛病
@@ -6403,7 +6416,7 @@ def test_stall_pushlock():
 
 def test_evac_chain():
     print("\n[42] 撤离链「打圈」修复（Evacuate 信号宽限 + Explore 撤离记忆 + MapNav 置位）")
-    """★★ 需求源头（主人真机 2026-09-29）：「撤离链会**打圈**空转，永远走不到 Submit」。
+    """★★ 需求源头（用户真机 2026-09-29）：「撤离链会**打圈**空转，永远走不到 Submit」。
 
     真机实锤（`logs/run.log` 17:26:49~17:27:41，五轮）：
 
@@ -6885,7 +6898,7 @@ class _FakeSock:
 
 def test_loadout():
     print("\n[44] 道具清单检测/补齐（准备大厅→背包→购买：3 嗅盒@1/2/3 + 信仰@4 + 烟炉 + 眼）")
-    """★ 需求源头（主人 2026-09-29 原话）：
+    """★ 需求源头（用户 2026-09-29 原话）：
 
         「你写一个检测背包道具是否齐全的程序。准备大厅-背包-购买-检测槽位是否为空-
           购买三个提神嗅盒（**注意顺序，槽位为123**）-购买一个被遗忘的信仰（槽位4）-
@@ -6896,19 +6909,19 @@ def test_loadout():
     真机实测（2026-09-29 夜场 C 班）：
       · 备战大厅 → 底部「背包」→ 左侧栏「购买」→ 右侧就是**「随身背包/道具背包」6 格**；
       · **点商品卡片 = 加入购物车**（格子立刻出现道具、负重上涨），**钱要再点「总计购买」才花出去**；
-      · **格子填充顺序 = 购买顺序**（所以主人强调"注意顺序"：先 3 嗅盒 → 正好落槽 1/2/3）；
+      · **格子填充顺序 = 购买顺序**（所以用户强调"注意顺序"：先 3 嗅盒 → 正好落槽 1/2/3）；
       · 六件合计 **73000 墨迹**（3×8000 + 20000 + 4000 + 25000）。
 
     本段钉六件事：
       ① 锚点 → 6 格中心的纯函数（顺序 = 槽位 1..6）；
-      ② 期望清单 = 主人指定的那 6 件；
+      ② 期望清单 = 用户指定的那 6 件；
       ③ `check()`：**顺序即槽位**（槽1 空就报槽1 缺，不许"包里有嗅盒"就放过）；
-      ④ `check()`：槽 5/6 那两件**无顺序要求**（主人原话）；
+      ④ `check()`：槽 5/6 那两件**无顺序要求**（用户原话）；
       ⑤ **实拍帧回归**：买之前 0/6、结算后 6/6（含**灰色道具**「被遗忘的信仰」——
          它的"有色%"只有 4.1，单靠彩色判据会漏，必须靠暗%/名字兜底）；
       ⑥ 价格表（谎言之眼 25000 是由实测总额 73000 反推出来的）。
 
-    ★★★ 2026-10-21 本段**语义反转**（主人拍板"开局前检查背包物品位置"）：
+    ★★★ 2026-10-21 本段**语义反转**（用户拍板"开局前检查背包物品位置"）：
       「结算后 6/6」那张实拍帧其实是**旧六件套**（3 嗅盒 + 信仰 + 烟炉 + 眼），
       按新清单（槽1 信仰 / 槽2 眼）它就是**串位现场** ⇒ 原来的「齐全 6/6」断言
       改成「必须报串位」。这正是本次要钉的第 ⑦ 条：`check()` 槽 1~4 现在核**身份**，
@@ -6923,8 +6936,8 @@ def test_loadout():
           len(c) == 6 and c[0] == (1388, 466) and c[2] == (1792, 466) and c[5] == (1792, 736),
           f"{c}")
 
-    # ② 期望清单（★ 2026-10-21 主人拍板改两件：槽1=武器、槽2=夜视仪，不买嗅盒）
-    check("期望清单 = 主人拍板的两件（槽1 被遗忘的信仰=武器 ／ 槽2 谎言之眼=夜视仪）",
+    # ② 期望清单（★ 2026-10-21 用户拍板改两件：槽1=武器、槽2=夜视仪，不买嗅盒）
+    check("期望清单 = 用户拍板的两件（槽1 被遗忘的信仰=武器 ／ 槽2 谎言之眼=夜视仪）",
           [it for _, it in _ld.WANT] == ["被遗忘的信仰", "谎言之眼"],
           f"{[it for _, it in _ld.WANT]}")
 
@@ -7015,7 +7028,7 @@ def test_loadout():
 
     # ⑧ 背包页几何（2026-10-21 实测标定 `logs/_m8.png`）—— 与购买页是**两套**
     bag_c = _ld.bag_slot_centers((575.5, 290.75))
-    check("背包页：6 格中心 = 左→右、上→下（主人指定的顺序语义）",
+    check("背包页：6 格中心 = 左→右、上→下（用户指定的顺序语义）",
           len(bag_c) == 6
           and all(bag_c[i][0] < bag_c[i + 1][0] for i in (0, 1, 3, 4))
           and max(y for _, y in bag_c[:3]) < min(y for _, y in bag_c[3:]), f"{bag_c}")
@@ -7027,7 +7040,7 @@ def test_loadout():
           and _ld.page_kind([{"text": "键整理", "cx": 1400, "cy": 995}]) == "bag"
           and _ld.page_kind([{"text": "开始推演", "cx": 1800, "cy": 1030}]) is None)
 
-    # ⑨ `plan_bag`：动作语义（主人原话的四条机制）
+    # ⑨ `plan_bag`：动作语义（用户原话的四条机制）
     def _s(names):
         names = list(names) + [None] * (6 - len(names))
         return [{"n": i + 1, "occupied": bool(names[i]), "name": names[i],
@@ -7050,7 +7063,7 @@ def test_loadout():
     check("plan_bag：串位 → move，且是**互换**语义 `(道具现在在的槽, 该去的槽)`",
           p_swap["stage"] == "move" and p_swap["moves"] == [(2, 1)], f"{p_swap['moves']}")
 
-    # ★★ 主人 2026-10-21 拍板：「其他撤掉，带了也出不来，浪费了」
+    # ★★ 用户 2026-10-21 拍板：「其他撤掉，带了也出不来，浪费了」
     #    澄清后才是真实理由：「**目前我们脚本还不具备跑完一局的能力**，你带进去不就浪费了吗」
     #    ⇒ 槽 3~6 有东西 = **白亏**（输一局道具全掉），必须收回仓库。
     p_extra = _ld.plan_bag(slots=_s(["被遗忘的信仰", "谎言之眼", "燃烧的怨恨", "小憩闲章"]),
@@ -7272,7 +7285,7 @@ def test_nav_zero_cool_and_settle_fallback():
         # ★★ 2026-10-01（A2 续）：零靶冷却**指数退避**。
         #   真机实锤（`logs/run_a2_test.log` 23:43 段）：固定 45s 在"室外未探索"下
         #   永远循环「开3次→冷却45s→再开3次」，5 秒一次开关图（:46/:51/:56），
-        #   每轮都打断 W 长按 ⇒ 主人看到"室外那段路还是一顿一顿"。
+        #   每轮都打断 W 长按 ⇒ 用户看到"室外那段路还是一顿一顿"。
         #   退避 = 45 → 90 → 180 → 360（封顶）；**读到靶复位**。
         b2 = _navmod.NavBrain(dict(open_wait=0.01, sample_min_gap=0.0, calib_move_ticks=2,
                                    walk_ticks=2, max_steps=1, arrive_px=45, turn_gain=1.0,
@@ -7432,7 +7445,7 @@ def test_nav_zero_cool_and_settle_fallback():
 
 def test_node_nav():
     print("\n[46] 节点式地图导航（`core/node_nav.MapWalker`）—— 地图开着按 WASD 闭环走位")
-    """★★ 需求源头（主人 2026-09-30 原话）：
+    """★★ 需求源头（用户 2026-09-30 原话）：
 
         「我们做**节点式的程序**，现在这段**从准备房间（无雷达）走到室外，
           再走到建筑物内**的**单独做一个节点**，这样就不会受什么指引线、
@@ -7447,8 +7460,8 @@ def test_node_nav():
       ② 纯函数 `keys_for`：死区内不按键、两轴可同时按。
       ③ **闭环收敛**：桩地图喂一串渐近的 player 坐标 → 真的走到 `arrive_px` 内。
       ④ **该失败时绝不报成功**：读不到玩家（雷达没画）→ `ok=False`；
-         位置卡住不动 → `ok=False`（"雷达没有卡死"是主人的**前提**，要能发现它不成立）。
-      ⑤ **只发 WASD、一次 turn/tap 都不发**（主人：「打开地图时不能移动视角」）+
+         位置卡住不动 → `ok=False`（"雷达没有卡死"是用户的**前提**，要能发现它不成立）。
+      ⑤ **只发 WASD、一次 turn/tap 都不发**（用户：「打开地图时不能移动视角」）+
          收工时**一定松键、一定关图**（地图是不透明覆盖层，留着会污染固定屏位判据）。
     """
     from core import node_nav as nn
@@ -7593,7 +7606,7 @@ def test_node_nav():
                                max_sec=0, sidestep_sec=0.0))
         w3.log = c3.log
         r3 = w3.walk_to(c3, _act, (1155, 509), reader=_WRdr([(900, 540)]))
-        check("节点导航：**位置连续不动 → ok=False**（'雷达没有卡死'是主人的前提，要能发现）",
+        check("节点导航：**位置连续不动 → ok=False**（'雷达没有卡死'是用户的前提，要能发现）",
               r3["ok"] is False and "没变" in r3["reason"], f"{r3}")
 
         # ---- ④-3 对照：同样的桩，目标就在眼前 → 立刻到达（证明上面两条不是"恒 False"）----
@@ -7669,7 +7682,7 @@ def test_entry_suites():
               "test_touch_startup",
               # ★ 2026-12-06：onnxruntime「CUDA 不可用」警告静音（红只留真错误）
               "test_ocr_warn",
-              # ★★ 2026-10-01 本班新增（主人真机三条反馈的对应修复）：
+              # ★★ 2026-10-01 本班新增（用户真机三条反馈的对应修复）：
               #   · `test_nav_block`   —— 「卡在栅栏处」⇒ 不可达靶拉黑（P1）
               #   · `test_night_vision` —— 「夜视仪没有打开」⇒ 进楼后自动开一次（P3）
               #   ⚠️ 不接进来 = 等于没写（见本函数 docstring 里上一班的血债）。
@@ -7696,7 +7709,8 @@ def test_entry_suites():
               # 2026-11-24 Step 5（P4）：Q 扫描读取 + 全局路线相位机/离线闭环。
               # 2026-11-25：道具槽 1~4 真实语义（武器/嗅盒/夜视）与 Q 扫描误锁回归。
               "test_q_scan", "test_global_route_fsm", "test_item_slots",
-              "test_statue", "test_obstacle_vision")
+              "test_statue", "test_obstacle_vision",
+              "test_reliability_99")
     total = 0
     for name in suites:
         path = os.path.join(PROJECT_ROOT, "tools", name + ".py")
@@ -7738,7 +7752,7 @@ def test_indoor_gate():
       EnterGate 对准大门兜底超时（+112→+249px 越转越偏）→ 角色**没穿门** →
       EntryNode 开图读不到玩家标记（准备房间开图 `player=None`，
       `wasd_map_gt/01_prep_no_player.png` 早有记录）→ 节点两连败交还 Explore
-      → **室内路线在室外就按 153 点路点走位**（主人："开局路线怎么走歪了"）。
+      → **室内路线在室外就按 153 点路点走位**（用户："开局路线怎么走歪了"）。
     根因：`INDOOR_ROUTE["enabled"]` 是唯一闸门，**没检查"是否真的进楼"**。
     修法 = `route_on` 追加 `ctx.entry_node_done`（项目唯一的"已独立确认进楼"信号）。
     本钉子用 AST 守住这行 —— 有人把闸摘掉，回归当场红。

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """★ P3：夜视仪（Alt）—— **进楼后自动开一次**（`core/nightvision.py`）。
 
-需求源头（主人 2026-10-01 真机原话）：
+需求源头（用户 2026-10-01 真机原话）：
     「……**而且夜视仪没有打开**」
 
 离线复核的事实（本文件的背景）：**不是"没生效"，是整条链此前根本不存在** ——
@@ -194,7 +194,7 @@ class PlanEnableTests(unittest.TestCase):
         self.assertIn("室外", why)
 
     def test_done_blocks_second_press(self):
-        """★ 主人指定「开一次就够」⇒ 已开过**绝不再按**（alt 是 toggle，按第二下会关掉）。"""
+        """★ 用户指定「开一次就够」⇒ 已开过**绝不再按**（alt 是 toggle，按第二下会关掉）。"""
         ok, why = nvmod.plan_enable(True, False, False, 1.9,
                                     enabled=True, done=True, tries=0, max_try=3)
         self.assertFalse(ok, why)
@@ -305,7 +305,7 @@ class WiringTests(unittest.TestCase):
         """★ `indoor` 判据必须**真的读** `ctx.entry_node_done`（= 唯一"已确认进楼"的信号）。
 
         为什么（同源优先）：`EntryNodeState._verify_tick` 对它的定义就是
-        「门交互完成 **且** 开图已经**不是室外那张图**」—— 与主人说的"进楼"完全同义，
+        「门交互完成 **且** 开图已经**不是室外那张图**」—— 与用户说的"进楼"完全同义，
         且已有 48 号回归钉着。**不许**在这里另造一个 indoor 判据。
 
         ⚠️ 判据必须精确到"**给 `_nv_indoor` 赋值的那个表达式**" ——
@@ -497,7 +497,7 @@ class EndToEndTests(unittest.TestCase):
         **有界重试、诚实失败**，绝不把 `done` 置成 True。
 
         这条防的是最坏的一种伪报：`done=True` 会让整局都不再尝试，
-        而主人看到的仍是"夜视仪没打开"。
+        而用户看到的仍是"夜视仪没打开"。
         """
         off, _on = _true(NV_OFF), _true(NV_ON)
         cap = self._Cap(off, off)          # 永远返回 off 帧 ⇒ 按 alt 后亮度不变

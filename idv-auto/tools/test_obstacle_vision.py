@@ -281,5 +281,51 @@ class TestObstacleVision(unittest.TestCase):
         self.assertTrue(res["center_blocked"])
 
 
+class DetectLowObstacleTests(unittest.TestCase):
+    """b36 P0-1：低矮障碍（桌椅/沙发/矮柜）纯 OpenCV 视觉判别回归测试。"""
+
+    def test_detect_low_obstacle_hits_lower_furniture_with_open_upper(self):
+        frame = np.zeros((180, 320, 3), dtype=np.uint8)
+        for yy in range(180):
+            frame[yy, :, :] = int(55 + (yy / 180.0) * 60)
+        for k in range(-100, 400, 28):
+            cv2.line(frame, (k, 20), (k + 40, 88), (145, 145, 145), 1)
+        cv2.rectangle(frame, (50, 112), (270, 165), (70, 55, 45), -1)
+        for yy in (112, 116, 128, 142, 156):
+            cv2.line(frame, (50, yy), (270, yy), (210, 195, 180), 2)
+        res = ov.detect_low_obstacle(frame)
+        self.assertTrue(res["valid"])
+        self.assertTrue(res["is_low_obstacle"], res)
+        self.assertGreaterEqual(res["lower_blocked"], 0.42)
+        self.assertGreaterEqual(res["upper_open"], 0.38)
+
+    def test_detect_low_obstacle_rejects_solid_wall_and_tall_bars(self):
+        solid = np.full((180, 320, 3), 90, dtype=np.uint8)
+        r_solid = ov.detect_low_obstacle(solid)
+        self.assertTrue(r_solid["valid"])
+        self.assertFalse(r_solid["is_low_obstacle"], r_solid)
+
+        tall = np.full((180, 320, 3), 80, dtype=np.uint8)
+        for xx in range(20, 300, 8):
+            cv2.line(tall, (xx, 10), (xx, 170), (220, 220, 220), 2)
+        r_tall = ov.detect_low_obstacle(tall)
+        self.assertTrue(r_tall["valid"])
+        self.assertFalse(r_tall["is_low_obstacle"], r_tall)
+
+    def test_detect_low_obstacle_rejects_uniform_checkerboard_symmetry(self):
+        y, x = np.indices((180, 320))
+        g = (((x // 14 + y // 10) % 2) * 170 + 40).astype(np.uint8)
+        checker = np.dstack([g, g, g])
+        res = ov.detect_low_obstacle(checker)
+        self.assertTrue(res["valid"])
+        self.assertFalse(res["is_low_obstacle"], res)
+
+    def test_detect_low_obstacle_invalid_inputs_fail_closed(self):
+        for bad in (None, np.zeros((20, 20, 3), dtype=np.uint8), np.zeros((180, 320), dtype=np.uint8)):
+            res = ov.detect_low_obstacle(bad)
+            self.assertFalse(res["valid"])
+            self.assertFalse(res["is_low_obstacle"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

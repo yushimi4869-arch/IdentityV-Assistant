@@ -125,7 +125,66 @@ export interface DiagnosticRequest {
   request_id: string;
 }
 
-export type TaskName = "login_lobby" | "blackjack" | "hunter_match" | "hunter_rank" | "hide_seek" | "journal";
+export type TaskName = "login_lobby" | "battle_claim" | "blackjack" | "hunter_match" | "hunter_rank" | "hide_seek" | "journal";
+
+export interface JournalHistoryRow {
+  started_at?: string;
+  duration_sec?: number;
+  outcome?: "success" | "fail" | string;
+  value?: number;
+  bag_peak?: number;
+  purple_confirmed?: number;
+  purple_max?: number;
+  muse_done?: boolean;
+  difficulty?: string;
+  [key: string]: unknown;
+}
+
+export interface ChildSessionSettings {
+  auto_launch_game: boolean;
+  auto_start_journal: boolean;
+  start_muted: boolean;
+  suppress_gameviewer?: boolean;
+  launch_via_wts?: boolean;
+}
+
+export interface EnvCheckItem {
+  id: string;
+  label_zh: string;
+  label_en: string;
+  status: string;
+  detail_zh: string;
+  detail_en: string;
+  fixable: boolean;
+}
+
+export interface ChildSessionEnvReport {
+  ready: boolean;
+  can_auto_fix: boolean;
+  in_child_session: boolean;
+  current_session_id: number;
+  items: EnvCheckItem[];
+}
+
+export interface ChildSessionHostState {
+  phase: string;
+  host_pid: number | null;
+  host_hwnd: number | null;
+  session_id: number | null;
+  hidden: boolean;
+  muted: boolean;
+  auto_launch_game: boolean;
+  auto_start_journal: boolean;
+  started_at: string | null;
+  last_error: string | null;
+}
+
+export interface RuntimeSessionInfo {
+  in_child_session: boolean;
+  session_id: number;
+  auto_launch_game: boolean;
+  auto_start_journal: boolean;
+}
 
 export type OverlayMode = "off" | "sidebar" | "corner";
 
@@ -145,9 +204,25 @@ export interface JournalRunConfig {
   loop: number;
   live_snap: boolean;
   stage: JournalStage;
-  /** Bounded startup foreground retry; 0 restores the old immediate-fail path. */
+  map?: string;
+  map_difficulty?: string;
+  role?: string;
+  run_key?: string;
+  loadout_items?: string[];
+  difficulty?: string;
+  view_difficulty?: string;
   foreground_wait_sec?: number;
   foreground_wait_poll_sec?: number;
+  chapter_sell_enabled?: boolean;
+  chapter_sell_interval?: "every" | "every_n";
+  chapter_sell_every_n?: number;
+  chapter_sell_qualities?: string[];
+  chapter_sell_confirm_dialog_probe_enabled?: boolean;
+  chapter_sell_move_empty_guard_enabled?: boolean;
+  disconnect_guard_enabled?: boolean;
+  disconnect_max_reconnects?: number;
+  journal_checkin?: boolean;
+  journal_rewards?: boolean;
 }
 
 /** task_progress payload for the journal task. Metric keys are reserved by the UI
@@ -171,22 +246,9 @@ export interface JournalTaskProgress {
   [key: string]: unknown;
 }
 
-/** One finished round, appended by the engine to journal_history.jsonl. */
-export interface JournalHistoryRow {
-  started_at?: string;
-  ended_at?: string;
-  duration_sec?: number | null;
-  outcome?: "success" | "fail" | "unknown";
-  value?: number;
-  bag_peak?: number;
-  purple_confirmed?: number;
-  purple_max?: number;
-  muse_done?: boolean;
-  difficulty?: string;
-  settle_keys?: string[];
-}
-
 export interface Settings {
+  /** Desktop-clone child-session settings; shell-only, stripped before engine reload. */
+  child_session?: ChildSessionSettings;
   /** Engine config.journal: only the keys JournalSettings.from_config reads. */
   journal?: JournalRunConfig;
   /** Map-recognition preferences; never sent across the engine boundary. */
@@ -209,13 +271,15 @@ export interface Settings {
     check_updates_on_start: boolean;
     update_prereleases: boolean;
     update_source: "direct" | "proxy" | "ghfast" | "ghproxy_net";
+    /** Launch gate: clean a leftover official IDV-LOGIN instance without asking. */
+    idv_login_auto_clean: boolean;
   };
   /** Global start/stop/overlay shortcuts; registered by the Rust shell. */
   hotkeys: {
     start: string;
     stop: string;
-    overlay_toggle: string;
-    overlay_toggle_enabled: boolean;
+    overlay_toggle?: string;
+    overlay_toggle_enabled?: boolean;
   };
   engine: {
     memory_protection: boolean;
@@ -227,13 +291,12 @@ export interface Settings {
     position: "center" | "unrestricted" | "top_left" | "top_right" | "bottom_left" | "bottom_right";
     borderless_layout: boolean;
     always_on_top: boolean;
-    focus_game_on_start: boolean;
-    /** Shell-only watchdog: pull the game back when it loses foreground. */
-    refocus_game_when_running: boolean;
-    refocus_grace_sec: number;
-    refocus_cooldown_sec: number;
-    refocus_max_per_min: number;
-    refocus_respect_user_switch: boolean;
+    focus_game_on_start?: boolean;
+    refocus_game_when_running?: boolean;
+    refocus_grace_sec?: number;
+    refocus_cooldown_sec?: number;
+    refocus_max_per_min?: number;
+    refocus_respect_user_switch?: boolean;
     process_names: string[];
     title_contains: string[];
     class_names: string[];
@@ -242,15 +305,30 @@ export interface Settings {
   /** Live log window attached to the game; persisted with the Rust settings. */
   overlay: {
     mode: OverlayMode;
-    /** `game_window.always_on_top` is the game window; this one is the overlay. */
-    always_on_top: boolean;
-    reassert_sec: number;
-    interactive: boolean;
+    always_on_top?: boolean;
+    reassert_sec?: number;
+    interactive?: boolean;
   };
   vision: { template_threshold: number; state_confirmation_count: number };
   automation: {
     login_platform: "android" | "ios";
     login_timeout_seconds: number;
+    /** Selected IDV-LOGIN account UUID and display name; applied before launch. */
+    login_account_uuid?: string;
+    login_account_name?: string;
+    login_routine: {
+      enabled: boolean;
+      share_reward: boolean;
+      share_use_makeup_card: boolean;
+      daily_reward: boolean;
+      guild_checkin: boolean;
+      store_special: boolean;
+      store_allow_purchase: boolean;
+      battle_stats?: boolean;
+      battle_stats_after_matches?: boolean;
+      battle_stats_min_matches?: number;
+      step_timeout_sec: number;
+    };
     screenshot_after_click_ms: number;
     click_after_detection_ms: number;
     click_position_jitter_px: number;

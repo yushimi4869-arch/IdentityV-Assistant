@@ -476,8 +476,28 @@ impl Launcher {
             if self.closing.load(Ordering::Relaxed) || self.cancelled.load(Ordering::Relaxed) {
                 return Err("启动已取消".into());
             }
+            let selected_uuid = crate::config::load()
+                .ok()
+                .and_then(|value| {
+                    value["automation"]["login_account_uuid"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+            if !selected_uuid.trim().is_empty() {
+                self.report("starting", Some("正在切换 IDV-LOGIN 账号…".into()));
+                component.session.switch_account(&selected_uuid).await?;
+            }
             self.report("starting", Some("代理已通过检查，正在启动第五人格…".into()));
-            launch_direct(Path::new(&game), component.session.port)
+            let resolution = crate::config::load()
+                .ok()
+                .and_then(|value| {
+                    value["game_window"]["resolution"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "1920x1080".to_string());
+            launch_direct(Path::new(&game), component.session.port, &resolution)
         }
         .await;
         if result.is_err() && started {
@@ -633,6 +653,42 @@ pub async fn launch_game(
             .map(str::to_owned),
     };
     manager.launch(game, Some(&app)).await
+}
+
+#[derive(Serialize)]
+pub struct IdvLoginConflict {
+    running: bool,
+    detail: String,
+}
+
+#[tauri::command]
+pub async fn check_idv_login_conflict() -> Result<IdvLoginConflict, String> {
+    let (running, detail) = tokio::task::spawn_blocking(runtime::conflict_summary)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(IdvLoginConflict { running, detail })
+}
+
+#[tauri::command]
+pub async fn clear_idv_login_occupancy(app: tauri::AppHandle) -> Result<String, String> {
+    crate::logs::record(
+        &app,
+        "info",
+        "launcher.occupancy",
+        "开始清理 IDV-LOGIN 占用 / Clearing IDV-LOGIN occupancy",
+        serde_json::json!({}),
+    );
+    let result = tokio::task::spawn_blocking(runtime::clear_occupancy)
+        .await
+        .map_err(|error| error.to_string())?;
+    crate::logs::record(
+        &app,
+        if result.is_ok() { "info" } else { "error" },
+        "launcher.occupancy",
+        "清理 IDV-LOGIN 占用结束 / IDV-LOGIN occupancy cleanup ended",
+        serde_json::json!({"report": result.as_ref().ok(), "error": result.as_ref().err()}),
+    );
+    result
 }
 
 #[cfg(test)]

@@ -291,3 +291,23 @@ def test_invalid_request_leaves_window_untouched(hwnd, resolution, position):
     native = FakeWin32()
     assert not controller(native).apply(hwnd, resolution, position)
     assert native.mutations == []
+
+
+def test_already_borderless_window_at_the_requested_placement_is_left_alone():
+    """A game launched with -popupwindow already fits; touching it is what breaks it.
+
+    Windows refuses style changes aimed at an elevated game (the refusal arrives as
+    ``SetWindowPos`` + access denied), so a window that already has the requested
+    frame-free client area must be accepted without mutating it.
+    """
+
+    native = FakeWin32()
+    native.style = 0x00080000  # WS_VISIBLE-ish, no caption/frame bits
+    native.exstyle = 0x00040000
+    native.frame = (0, 0)
+    native.rect = (0, 0, 1920, 1080)
+    native.work = (0, 0, 1920, 1080)
+
+    assert controller(native).apply(7, "1920x1080", "center", True, False)
+    assert native.mutations == []
+

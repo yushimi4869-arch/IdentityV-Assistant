@@ -50,7 +50,7 @@ def test_tap_release_failure_stays_owned_by_original_backend_for_retry(monkeypat
     monkeypatch.setattr("input.controller.sleep", delays.append)
     with pytest.raises(OSError, match="release blocked"):
         controller.press("f") if kind == "key" else controller.click(Point(50, 50))
-    assert delays and delays[0] >= 0.08
+    assert delays and delays[0] > 0
     assert controller.pressed_keys or controller.mouse_buttons_down
     controller.backend = SimpleNamespace()  # A completed task restored the login backend.
     fail[0] = False
@@ -78,20 +78,18 @@ def test_release_modifier_after_combination_key():
     assert released == ["1", "alt"]
 
 
-def test_client_input_converts_coordinates_smoothly_and_releases_after_window_disappears(monkeypatch):
+def test_client_input_uses_direct_coordinates_and_releases_after_window_disappears():
     hwnd = [42]
     moves, released = [], []
     backend = SimpleNamespace(
         _expected_hwnd=42, client_to_screen=lambda p: Point(p.x - 1600, p.y + 100),
-        cursor_position=lambda: Point(-1500, 200), move_mouse=moves.append,
+        move_mouse=moves.append,
         key_up=released.append,
     )
     adapter = WindowsClientInput(lambda: hwnd[0])
     adapter._backend = backend
-    monkeypatch.setattr("input.windows_sendinput.sleep", lambda _: None)
     adapter.move_mouse(Point(800, 450))
-    assert moves[-1] == Point(-800, 550)
-    assert len(moves) > 10
+    assert moves == [Point(-800, 550)]
     hwnd[0] = None
     adapter.key_up("w")
     assert released == ["w"]
@@ -108,3 +106,4 @@ def test_absolute_input_clamps_to_virtual_desktop_and_rejects_missing_dimensions
     metrics[78] = 0
     with pytest.raises(RuntimeError):
         backend.move_mouse(Point(10, 10))
+

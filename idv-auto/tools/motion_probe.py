@@ -17,7 +17,7 @@
       · 没走 → 占比 ~0（只有 UI 呼吸/倒计时那点零星变化）。
 
 ⚠️ 本工具**会发出真实输入、角色会真的走动**。
-   灰度 observe 阶段（D006：零输入）下**不要跑**，需主人明确同意。
+   灰度 observe 阶段（D006：零输入）下**不要跑**，需用户明确同意。
 
 用法：
     PY="C:/Users/user/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
@@ -132,7 +132,7 @@ def main():
         print()
         if moved:
             print("=> **层通 ✔**：画面发生大范围位移 —— KeyMotion 发的长按真的让角色走了。")
-            print("   把这结果落进 READY['motion'] 的晋级依据（配合主人目视确认角色在走）。")
+            print("   把这结果落进 READY['motion'] 的晋级依据（配合用户目视确认角色在走）。")
             return 0
         print("=> 画面几乎没变。**别急着说层坏了**，两种可能：")
         print("   (a) 当前界面按 WASD 本来就不动（大厅 / 结算 / 过场）；")

@@ -244,6 +244,77 @@ impl ProxySession {
         Ok(())
     }
 
+    async fn local_request(&self, action: &str) -> Result<serde_json::Value, String> {
+        if !self.process.owns_listener(self.port) {
+            return Err("登录组件尚未监听指定端口".into());
+        }
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .proxy(
+                reqwest::Proxy::http(format!("http://127.0.0.1:{}", self.port))
+                    .map_err(|e| e.to_string())?,
+            )
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| e.to_string())?;
+        local_json(&client, action).await
+    }
+
+    /// Ask IDV-LOGIN to make `uuid` the current account before the game starts.
+    /// The component may report `pending` and complete the switch on its Qt loop.
+    pub async fn switch_account(&self, uuid: &str) -> Result<(), String> {
+        if uuid.trim().is_empty() {
+            return Ok(());
+        }
+        let response = self
+            .local_request(&format!("switch?uuid={}", uuid.trim()))
+            .await?;
+        let initial_status = response["status"].as_str().unwrap_or_default();
+        if initial_status != "pending" {
+            if response["success"] == false || response["result"] == false {
+                return Err(response["error"]
+                    .as_str()
+                    .unwrap_or("账号切换失败")
+                    .to_owned());
+            }
+            return Ok(());
+        }
+        let task_id = response["task_id"]
+            .as_str()
+            .ok_or("登录组件未返回账号切换任务 ID")?;
+        let deadline = Instant::now() + Duration::from_secs(35);
+        loop {
+            if Instant::now() >= deadline {
+                return Err("等待 IDV-LOGIN 切换账号超时，请检查组件登录窗口".into());
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let status = self
+                .local_request(&format!("switch-status?task_id={task_id}"))
+                .await?;
+            match status["status"].as_str().unwrap_or_default() {
+                "done" => {
+                    if status["cancelled"] == true || status["result"] == false {
+                        return Err(status["error"]
+                            .as_str()
+                            .or_else(|| status["result"].as_str())
+                            .unwrap_or("账号切换未完成")
+                            .to_owned());
+                    }
+                    return Ok(());
+                }
+                "pending" => continue,
+                "error" => {
+                    return Err(status["error"]
+                        .as_str()
+                        .unwrap_or("账号切换失败")
+                        .to_owned())
+                }
+                _ => continue,
+            }
+        }
+    }
+
     pub fn stop(mut self) -> Result<(), String> {
         self.pause()
     }

@@ -26,7 +26,7 @@ X1, Y1, X2, Y2 = hud.MAP_PANEL
 PW, PH = X2 - X1, Y2 - Y1
 
 IMGS = {
-    "A_主人指引图": os.path.join(OUT, "guide_original.png"),
+    "A_用户指引图": os.path.join(OUT, "guide_original.png"),
     "C_0928_1125": "pngshots/map_f9/map_overview.png",
     "D_0928_1741": "pngshots/_misc_0928b/s11_174101__MuMu-20260928-174100-947.png",
     "B_0927_evac1": "pngshots/evac1/s02_011907.png",

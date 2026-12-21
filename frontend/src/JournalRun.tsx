@@ -70,8 +70,8 @@ const copy = {
     museDone: "已完成", musePending: "未完成",
     status: { idle: "空闲", queued: "等待中", running: "执行中", paused: "已暂停" },
     actions: { start: "开始", pause: "暂停", resume: "恢复", stop: "停止" },
-    running: "第 {cycle} / {loop} 轮", difficulty: "难度", budget: "预算",
-    seconds: "秒",
+    running: "第 {cycle} / {loop} 轮", runningUnlimited: "第 {cycle} 轮 · 不限", difficulty: "难度", budget: "预算",
+    unlimited: "不限", seconds: "秒",
   },
   "en-US": {
     title: "Journal run",
@@ -86,8 +86,8 @@ const copy = {
     museDone: "Done", musePending: "Pending",
     status: { idle: "Idle", queued: "Queued", running: "Running", paused: "Paused" },
     actions: { start: "Start", pause: "Pause", resume: "Resume", stop: "Stop" },
-    running: "Round {cycle} / {loop}", difficulty: "Difficulty", budget: "Budget",
-    seconds: "s",
+    running: "Round {cycle} / {loop}", runningUnlimited: "Round {cycle} · ∞", difficulty: "Difficulty", budget: "Budget",
+    unlimited: "Unlimited", seconds: "s",
   },
 } as const;
 
@@ -152,9 +152,11 @@ export default function JournalRun({
         <Metric label={t.metrics.evac} value={journalDurationLabel(metrics.evacRemainSec, language)} />
       </div>
       <div className="journal-run-meta">
-        <span>{t.running.replace("{cycle}", String(event?.completed_cycles ?? 0)).replace("{loop}", String(event?.loop ?? 1))}</span>
+        <span>{(event?.loop ?? 1) <= 0
+          ? t.runningUnlimited.replace("{cycle}", String(event?.completed_cycles ?? 0))
+          : t.running.replace("{cycle}", String(event?.completed_cycles ?? 0)).replace("{loop}", String(event?.loop ?? 1))}</span>
         <span>{t.difficulty}: {event?.difficulty ?? "S0"}</span>
-        <span>{t.budget}: {event?.sec_budget ?? 540} {t.seconds}</span>
+        <span>{t.budget}: {(event?.sec_budget ?? 540) <= 0 ? t.unlimited : `${event?.sec_budget ?? 540} ${t.seconds}`}</span>
         {event?.fsm_state && <span>{event.fsm_state}</span>}
       </div>
       <div className="button-row journal-run-actions">

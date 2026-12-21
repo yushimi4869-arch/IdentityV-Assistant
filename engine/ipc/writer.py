@@ -17,3 +17,4 @@ class NdjsonWriter:
         async with self._lock:
             sys.stdout.write(line + "\n")
             sys.stdout.flush()
+

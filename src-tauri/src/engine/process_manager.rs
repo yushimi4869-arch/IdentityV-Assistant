@@ -335,7 +335,15 @@ impl EngineSupervisor {
                 return Err(error);
             }
         };
-        let mut child = match command
+        // Tauri command handlers can run on a thread that still impersonates the
+        // WebView2 renderer (Low integrity). A child created from that token cannot
+        // capture/send input to the elevated game window (UIPI), so launch the
+        // engine with this process's own High-integrity token.
+        #[cfg(windows)]
+        {
+            let _ = unsafe { windows::Win32::Security::RevertToSelf() };
+        }
+        command
             .arg("--config")
             .arg(config_path)
             .current_dir(engine_path.parent().unwrap_or_else(|| Path::new(".")))
@@ -343,12 +351,64 @@ impl EngineSupervisor {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(error) => {
+            .kill_on_drop(true);
+        // Impersonation is a per-thread property and `RevertToSelf` does not always
+        // clear it. Spawning from a fresh blocking-pool thread guarantees the engine
+        // inherits this process's own token, which is what keeps engine integrity on
+        // par with the elevated game window (otherwise UIPI drops every injected
+        // click/key silently and the task looks "unresponsive").
+        let spawned = tauri::async_runtime::spawn_blocking(move || {
+            // WebView2 sets its renderer token process-wide (SetThreadToken(NULL, …)),
+            // so a new thread can still inherit that Medium impersonation. Clear it on
+            // this thread immediately before spawning, or the engine lands at 0x2000
+            // even though the assistant itself runs at 0x3000.
+            #[cfg(windows)]
+            unsafe {
+                // Declared locally: the `windows` crate version pinned here does not
+                // export SetThreadToken. NULL/NULL clears the process-wide impersonation
+                // WebView2 installs for its renderer.
+                #[link(name = "advapi32")]
+                extern "system" {
+                    fn SetThreadToken(
+                        thread: *mut core::ffi::c_void,
+                        token: *mut core::ffi::c_void,
+                    ) -> i32;
+                }
+                let before = spawn_debug_token_levels();
+                let _ = SetThreadToken(std::ptr::null_mut(), std::ptr::null_mut());
+                let _ = windows::Win32::Security::RevertToSelf();
+                let after = spawn_debug_token_levels();
+                spawn_debug_line(&format!("before_clear {before} | after_clear {after}"));
+            }
+            let child = command.spawn();
+            #[cfg(windows)]
+            {
+                match child.as_ref() {
+                    Ok(spawned) => {
+                        let pid = spawned.id().unwrap_or(0);
+                        spawn_debug_line(&format!(
+                            "spawn ok pid={pid} child={}",
+                            spawn_debug_integrity_of_pid(pid)
+                        ));
+                    }
+                    Err(error) => spawn_debug_line(&format!("spawn failed: {error}")),
+                }
+            }
+            child
+        })
+        .await;
+        let mut child = match spawned {
+            Ok(Ok(child)) => child,
+            Ok(Err(error)) => {
                 let message = format!("Unable to start engine {}: {error}", engine_path.display());
+                self.fail_start(&message).await;
+                return Err(message);
+            }
+            Err(error) => {
+                let message = format!(
+                    "Unable to start engine {}: spawn task failed: {error}",
+                    engine_path.display()
+                );
                 self.fail_start(&message).await;
                 return Err(message);
             }
@@ -656,6 +716,23 @@ impl EngineSupervisor {
             }
             Some("error") if message.get("recoverable") == Some(&Value::Bool(false)) => {
                 state.status = "error".into();
+            }
+            Some("relative_mouse_request") => {
+                // Relay the engine's relative-mouse on/off request to the RDP
+                // host control. No-op (logged) when no host preview window
+                // exists in this process/session.
+                let enabled = message
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                #[cfg(windows)]
+                {
+                    let _ = crate::child_session::host::post_host_relative_mouse(enabled);
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = enabled;
+                }
             }
             _ => {}
         }
@@ -987,13 +1064,14 @@ impl EngineSupervisor {
 
 /// Task ids the shell may send; journal joined the engine's task factories but
 /// was missing here, which rejected every journal start before it reached stdin.
-const KNOWN_TASKS: [&str; 6] = [
+const KNOWN_TASKS: [&str; 7] = [
     "login_lobby",
     "blackjack",
     "hunter_match",
     "hunter_rank",
     "hide_seek",
     "journal",
+    "battle_claim",
 ];
 
 fn is_known_task(id: &str) -> bool {
@@ -1228,6 +1306,7 @@ mod tests {
     fn journal_is_a_known_task() {
         assert!(is_known_task("journal"));
         assert!(is_known_task("login_lobby"));
+        assert!(is_known_task("battle_claim"));
         assert!(!is_known_task("home_book"));
         assert!(!is_known_task(""));
     }
@@ -1530,3 +1609,147 @@ mod tests {
         });
     }
 }
+
+#[cfg(windows)]
+fn spawn_debug_line(text: &str) {
+    use std::io::Write as _;
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(r"C:\ProgramData\IdentityV-Assistant\spawn-debug.log")
+        .and_then(|mut file| writeln!(file, "{} {}", chrono::Local::now().to_rfc3339(), text));
+}
+
+#[cfg(windows)]
+unsafe fn spawn_debug_integrity_of_token(token: *mut core::ffi::c_void) -> String {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetTokenInformation(
+            token: *mut core::ffi::c_void,
+            class: i32,
+            info: *mut core::ffi::c_void,
+            len: u32,
+            returned: *mut u32,
+        ) -> i32;
+    }
+    const TOKEN_INTEGRITY_LEVEL: i32 = 25;
+    let mut size: u32 = 0;
+    let _ = GetTokenInformation(
+        token,
+        TOKEN_INTEGRITY_LEVEL,
+        std::ptr::null_mut(),
+        0,
+        &mut size,
+    );
+    if size == 0 {
+        return "?.0".into();
+    }
+    let mut buffer = vec![0u8; size as usize];
+    let ok = GetTokenInformation(
+        token,
+        TOKEN_INTEGRITY_LEVEL,
+        buffer.as_mut_ptr() as *mut core::ffi::c_void,
+        size,
+        &mut size,
+    );
+    if ok == 0 {
+        return format!(
+            "err{}",
+            std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or_default()
+        );
+    }
+    let sid = *(buffer.as_ptr() as *const usize);
+    if sid == 0 {
+        return "?.1".into();
+    }
+    let sid_bytes = sid as *const u8;
+    let count = *sid_bytes.add(1) as usize;
+    if count == 0 {
+        return "?.2".into();
+    }
+    let value = *(sid_bytes.add(8 + (count - 1) * 4) as *const u32);
+    format!("0x{value:04X}")
+}
+
+#[cfg(windows)]
+fn spawn_debug_token_levels() -> String {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn GetCurrentThread() -> *mut core::ffi::c_void;
+        fn OpenThreadToken(
+            thread: *mut core::ffi::c_void,
+            access: u32,
+            open_as_self: i32,
+            token: *mut *mut core::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process: *mut core::ffi::c_void,
+            access: u32,
+            token: *mut *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    const TOKEN_QUERY: u32 = 0x0008;
+    unsafe {
+        let mut process_token: *mut core::ffi::c_void = std::ptr::null_mut();
+        let process_level =
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut process_token) != 0 {
+                let level = spawn_debug_integrity_of_token(process_token);
+                let _ = CloseHandle(process_token);
+                level
+            } else {
+                "perr".to_string()
+            };
+        let mut thread_token: *mut core::ffi::c_void = std::ptr::null_mut();
+        let thread_level =
+            if OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut thread_token) != 0 {
+                let level = spawn_debug_integrity_of_token(thread_token);
+                let _ = CloseHandle(thread_token);
+                level
+            } else {
+                "none".to_string()
+            };
+        format!("process={process_level} thread={thread_level}")
+    }
+}
+
+#[cfg(windows)]
+fn spawn_debug_integrity_of_pid(pid: u32) -> String {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process: *mut core::ffi::c_void,
+            access: u32,
+            token: *mut *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    const TOKEN_QUERY: u32 = 0x0008;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return "open-failed".into();
+        }
+        let mut token: *mut core::ffi::c_void = std::ptr::null_mut();
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+        let _ = CloseHandle(process);
+        if opened == 0 {
+            return "token-failed".into();
+        }
+        let level = spawn_debug_integrity_of_token(token);
+        let _ = CloseHandle(token);
+        level
+    }
+}
+

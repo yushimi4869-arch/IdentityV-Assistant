@@ -180,22 +180,23 @@ function settingRow(markup, label) {
 }
 
 test("settings offer off, sidebar and corner with sidebar selected by default", () => {
+  // 选项列表随 Radix Select 移入打开后的弹层，SSR 只能断言触发器接线与文案；
+  // 选项值映射见 ui-controls.test.mjs，弹层内容由浏览器 E2E / 真机截图覆盖。
   const row = settingRow(renderSettings("sidebar"), "依附模式");
-  assert.match(row, /<option value="off">关闭<\/option>/);
-  assert.match(row, /<option value="sidebar" selected="">侧边栏<\/option>/);
-  assert.match(row, /<option value="corner">左下角遮罩<\/option>/);
+  assert.match(row, /role="combobox"/);
+  assert.match(row, /class="ui-select-trigger"/);
+  assert.match(row, /aria-labelledby="[^"]+-title"/);
   assert.match(row, /WGC 窗口捕捉/);
 
-  const corner = settingRow(renderSettings("corner"), "依附模式");
-  assert.match(corner, /<option value="corner" selected="">左下角遮罩<\/option>/);
-  const off = settingRow(renderSettings("off"), "依附模式");
-  assert.match(off, /<option value="off" selected="">关闭<\/option>/);
+  for (const mode of ["corner", "off"]) {
+    const other = settingRow(renderSettings(mode), "依附模式");
+    assert.match(other, /role="combobox"/, `${mode} still renders the overlay mode picker`);
+  }
 });
 
 test("settings overlay option is translated and carried to the engine payload", () => {
   const row = settingRow(renderSettings("sidebar", "en-US"), "Overlay mode");
-  assert.match(row, /<option value="sidebar" selected="">Sidebar<\/option>/);
-  assert.match(row, /Bottom-left corner/);
+  assert.match(row, /role="combobox"/);
   assert.match(row, /WGC window capture/);
   assert.equal(engineSettingsPayload(settings("corner")).overlay.mode, "corner");
   assert.equal(engineSettingsPayload(settings("off")).overlay.mode, "off");

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""全量跑一遍主人样本目录：视图判别 + 金盘 + 两尺度宝箱 + 暖棕房间。
+"""全量跑一遍用户样本目录：视图判别 + 金盘 + 两尺度宝箱 + 暖棕房间。
 
 ★ 归档脚本（从 tools/ 移到 tools/archive/）：它是
   `logs/route_guide/v2_full_scan.json` 的**生成者**，而那份证据被
@@ -61,7 +61,7 @@ def top_scores(img, scales=(1.0, 0.40, 0.45, 0.5, 0.6, 0.8, 1.2)):
 
 def main():
     if not os.path.isdir(D):
-        print("样本目录不存在（主人可能已移动）：" + D)
+        print("样本目录不存在（用户可能已移动）：" + D)
         return 1
     names = sorted(f for f in os.listdir(D) if f.lower().endswith(".png"))
     rep = {}
@@ -70,9 +70,9 @@ def main():
         try:
             img = imread_true(p)
         except (OSError, FileNotFoundError):
-            # ⚠️ 主人可能**正在往这个目录里加截图** ⇒ 列目录与读文件之间文件会消失。
+            # ⚠️ 用户可能**正在往这个目录里加截图** ⇒ 列目录与读文件之间文件会消失。
             #    这不是 bug，跳过即可（2026-10-01 实测踩到）。
-            print("skip（读不到，可能正被主人移动）:", name)
+            print("skip（读不到，可能正被用户移动）:", name)
             continue
         if img is None:
             rep[name] = {"error": "imread None"}

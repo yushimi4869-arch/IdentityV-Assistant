@@ -3,7 +3,7 @@
 
 ① 面板内那 153 px「金黄」到底是什么、在哪（决定这图是「全览」还是「我的位置」）；
 ② 肉眼可见的淡紫小箱图标（2 个）精确位置与尺寸 → 多尺度 NCC 标定 `MAP_BIGCHEST`；
-③ 红线路径 → 骨架 → 航点序列（主人路线能否表示成地图坐标）。
+③ 红线路径 → 骨架 → 航点序列（用户路线能否表示成地图坐标）。
 
 只读 `logs/route_guide/**` + `templates/**`，只写 `logs/route_guide/**`。
 """
@@ -104,7 +104,7 @@ except Exception as e:                                     # noqa: BLE001
 ys, xs = np.where(line > 0)
 print("   红线 bbox 屏幕 = x %d..%d  y %d..%d" % (xs.min(), xs.max(), ys.min(), ys.max()))
 
-# 红线「覆盖到的暖棕房间」——判断主人是否走进房间内部
+# 红线「覆盖到的暖棕房间」——判断用户是否走进房间内部
 room_mask = cv2.inRange(hsv,
                         np.array([hud.MAP_ROOM_BAND["hue"][0], hud.MAP_ROOM_BAND["sat_min"],
                                   hud.MAP_ROOM_BAND["val_min"]], np.uint8),

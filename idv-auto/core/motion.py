@@ -12,10 +12,10 @@
 
     ── 转向仍然是**触摸拖动**，这一点没变，而且**已经真机标定过** ──
     IPC 导出符号只有 `touch / key / text`，**没有 mouse 事件**
-    → 视角只能靠**在无鼠标模式下拖动屏幕**（主人 2026-09-27 确认）。
+    → 视角只能靠**在无鼠标模式下拖动屏幕**（用户 2026-09-27 确认）。
     这不是猜测：`tools/assist.py::_calibrate_turn`（F4）在真机上量过
     「右拖 200px ⇒ 视角顺时针转约 18.4°」→ `AIM_GAIN = 0.092 °/px`，
-    之后 `aim_at_threat` 用它对准雷达上的怪再出刀，**主人实战确认可用**。
+    之后 `aim_at_threat` 用它对准雷达上的怪再出刀，**用户实战确认可用**。
     → 本文件把**同一个通道**收进一层供状态机共用。⚠️ 不要把 assist 的实现再抄一份：
       真源是 `tools/assist.py::TURN_ANCHOR / AIM_GAIN`，`config.MOTION` 与它对齐。
 
@@ -25,6 +25,8 @@
 """
 import time
 from dataclasses import dataclass
+
+import config
 
 from . import humanize
 from .input import IDV_KEYS, InputError
@@ -38,6 +40,83 @@ MOVE_KEYS = dict(
 )
 RUN_KEY = IDV_KEYS["run"]          # shift
 _DIR_KEYS = frozenset(MOVE_KEYS.values())
+
+
+# ---------- 奔跑切换键：统一可配置解析（2026-12-07 b33） ----------
+# 四处「切奔跑态」共用（tasks/states.py::_arm_run / core/global_route.py 三处）：
+#   RUN_ON_ENTRY["key"] 优先（shell/CLI 可注入 shift/capslock/c/mouse_*），
+#   None/"" 回退旧 `method`（right_click | shift），再空回退 right_click。
+_RUN_MOUSE_ALIASES = {
+    "right_click": "right", "right": "right",
+    "mouse_right": "right", "rmb": "right",
+    "middle_click": "middle", "middle": "middle",
+    "mouse_middle": "middle", "mmb": "middle",
+    "mouse_x1": "x1", "x1": "x1", "mouse4": "x1", "xbutton1": "x1",
+    "mouse_x2": "x2", "x2": "x2", "mouse5": "x2", "xbutton2": "x2",
+}
+_RUN_KEY_ALIASES = {
+    "lshift": "shift", "rshift": "shift",
+    "lctrl": "ctrl", "rctrl": "ctrl", "control": "ctrl",
+    "lalt": "alt", "ralt": "alt",
+}
+
+
+def resolve_run_toggle_binding(rcfg=None, fallback_key="shift") -> tuple[str, str]:
+    """把 RUN_ON_ENTRY 的 key/method 解析成 ("mouse", 键) 或 ("key", 键)。
+
+    纯函数（不碰 ctx/不读全局）：`key` 优先，空则回退 `method`，再空回退
+    `right_click`（旧默认）。鼠标别名 → ("mouse", right/middle/x1/x2)；
+    其余非空令牌 → ("key", 小写键名，l/r 修饰键与 control 归一)。
+    """
+    cfg = rcfg if isinstance(rcfg, dict) else {}
+    raw = cfg.get("key") or cfg.get("method") or "right_click"
+    token = str(raw).strip().lower()
+    if token in _RUN_MOUSE_ALIASES:
+        return ("mouse", _RUN_MOUSE_ALIASES[token])
+    if token:
+        return ("key", _RUN_KEY_ALIASES.get(token, token))
+    key = str(fallback_key or "").strip().lower() or "shift"
+    return ("key", _RUN_KEY_ALIASES.get(key, key))
+
+
+def trigger_run_toggle(ctx, act, gate, label, rcfg=None, *,
+                       with_xy=True) -> tuple[bool, bool]:
+    """按绑定发一次「切奔跑态」动作；返回 `(dispatched_ok, available)`。
+
+    available=False ⇒ `ctx.inp` 没有对应 callable（调用方回退 shift/直接放弃）。
+    with_xy=True 用 `right_click_xy`/`right_click_hold_ms` 带坐标调用；
+    with_xy=False 保持旧零参调用签名（`fn.__name__ == "right_click"` 的旧断言不变）。
+    键盘键（shift 等）走 `inp.key_tap(token)`。
+    """
+    cfg = rcfg if isinstance(rcfg, dict) else {}
+    fallback_key = (getattr(config, "IDV_KEYS", None) or {}).get("run", "shift")
+    kind, token = resolve_run_toggle_binding(cfg, fallback_key=fallback_key)
+    xy = tuple(cfg.get("right_click_xy", (960, 540)) or (960, 540))
+    try:
+        hold_ms = int(cfg.get("right_click_hold_ms", 70) or 70)
+    except (TypeError, ValueError):
+        hold_ms = 70
+    inp = getattr(ctx, "inp", None)
+    if kind == "mouse" and token == "right":
+        fn = getattr(inp, "right_click", None)
+        if not callable(fn):
+            return (False, False)
+        if with_xy:
+            ok = act(ctx, label, gate, fn, xy[0], xy[1], hold_ms=hold_ms)
+        else:
+            ok = act(ctx, label, gate, fn)
+        return (bool(ok), True)
+    if kind == "mouse":
+        mc = getattr(inp, "mouse_click", None)
+        if not callable(mc):
+            return (False, False)
+        ok = act(ctx, label, gate, mc, token, xy[0], xy[1], hold_ms=hold_ms)
+        return (bool(ok), True)
+    kt = getattr(inp, "key_tap", None)
+    if not callable(kt):
+        return (False, False)
+    ok = act(ctx, label, gate, kt, token)
+    return (bool(ok), True)
 
 
 @dataclass
@@ -102,6 +181,8 @@ class KeyMotion:
         #   **整包吞掉**（实测位移 0.0px、NCC=0.979），拆成 <=20px 且段间留 20ms 后 200+ 步 0 丢包。
         #   `0.0` ⇒ 不发 sleep（旧紧循环，D006 可回退）。
         self.step_sleep_s = float(step_sleep_s or 0.0)
+        # ★ A5b 转向速率上限（2026-12-11）：1s 滑动窗口内累计角度（D006 可回退）。
+        self._turn_deg_pts = []
 
 
     # ---------- 构造 ----------
@@ -363,7 +444,31 @@ class KeyMotion:
 
     def turn_deg(self, deg, human=False):
         """按度数转（用真机标定的 `deg_per_px` 换算）。"""
-        return self.turn(int(round(float(deg) / self.deg_per_px)), human=human)
+        deg = self._cap_turn_deg(float(deg))
+        return self.turn(int(round(deg / self.deg_per_px)), human=human)
+
+    def _cap_turn_deg(self, deg):
+        """A5b：1s 滑动窗口内累计转角不超 `turn_deg_per_sec_cap`；超限截断记 `turn_cap`。
+
+        D006：`turn_rate_cap_enabled=False` ⇒ 原样返回，旧行为一字不变。
+        """
+        sg = getattr(config, "STOP_GATE", None) or {}
+        if not bool(sg.get("turn_rate_cap_enabled", True)):
+            return deg
+        cap = float(sg.get("turn_deg_per_sec_cap", 720.0) or 0.0)
+        if cap <= 0 or deg == 0:
+            return deg
+        now = time.monotonic()
+        self._turn_deg_pts = [(t, d) for (t, d) in self._turn_deg_pts if now - t < 1.0]
+        used = sum(d for _, d in self._turn_deg_pts)
+        raw = deg
+        if abs(raw) + abs(used) > cap:
+            allowed = max(0.0, cap - abs(used))
+            deg = -allowed if raw < 0 else allowed
+            self.log("[turn_cap] 转向速率截断: 原始 %+.1f° → 截断 %+.1f°"
+                     "（1s 已用 %.1f°/上限 %.1f°）" % (raw, deg, used, cap))
+        self._turn_deg_pts.append((now, deg))
+        return deg
 
     # ---------- 俯仰（纵向视角；与 turn 系列完全对称） ----------
     # 方向约定（2026-12-03 PC 3D 实拍坐实）：

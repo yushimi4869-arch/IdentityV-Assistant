@@ -1,0 +1,38 @@
+.child-session-page,.child-session-hero{display:flex;flex-direction:column;gap:var(--s-4)}
+.child-session-hero-head{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--s-4);flex-wrap:wrap}
+.child-session-hero-copy{display:flex;flex-direction:column;gap:var(--s-2);min-width:0}
+.child-session-hero-copy p{max-width:62ch;color:var(--muted-strong);line-height:1.6}
+.child-session-status-badge{display:inline-flex;align-items:center;gap:8px;padding:0;border:0;border-radius:0;background:transparent;font-size:var(--fs-body, 13px);font-weight:700;color:var(--title);white-space:nowrap}
+.child-session-actions{display:flex;flex-wrap:wrap;gap:var(--s-2);align-items:center;justify-content:space-between}
+.child-session-actions-secondary,.child-session-actions-primary{display:flex;flex-wrap:wrap;gap:var(--s-2);align-items:center}
+.child-session-actions-primary{margin-left:auto;justify-content:flex-end}
+.child-session-actions.is-end{justify-content:flex-end;margin-top:var(--s-3)}
+.child-session-actions button.danger{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 45%,var(--border))}
+.child-session-actions button.danger:hover:not(:disabled){background:color-mix(in srgb,var(--danger) 14%,var(--surface-raised));border-color:var(--danger)}
+.child-session-banner{display:flex;align-items:center;justify-content:space-between;gap:var(--s-3);padding:var(--s-3) var(--s-4);border-radius:var(--r-control);border:1px solid var(--border);background:var(--surface-subtle);font-size:13px;line-height:1.6}
+.child-session-banner.is-info{border-color:var(--accent-border);background:var(--accent-soft);color:var(--title)}
+.child-session-banner.is-warn{border-color:color-mix(in srgb,var(--warning) 50%,var(--border));background:color-mix(in srgb,var(--warning) 10%,var(--surface-subtle));color:var(--title)}
+.child-session-banner.is-error{border-color:color-mix(in srgb,var(--danger) 55%,var(--border));background:color-mix(in srgb,var(--danger) 11%,var(--surface-subtle));color:var(--title)}
+.child-env-list{display:flex;flex-direction:column;gap:0;margin-top:var(--s-3);border-top:1px solid var(--border)}
+.child-env-item{display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:var(--s-3);padding:var(--s-3) 0;border-bottom:1px solid color-mix(in srgb,var(--border) 70%,transparent)}
+.child-env-item:last-child{border-bottom:0}
+.child-env-dot{width:9px;height:9px;border-radius:50%;flex-shrink:0}
+.child-env-dot.ok{background:var(--safe)}
+.child-env-dot.warn{background:var(--warning)}
+.child-env-dot.error{background:var(--danger)}
+.child-env-copy{display:flex;flex-direction:column;gap:2px;min-width:0}
+.child-env-copy strong{font-size:13px;color:var(--title)}
+.child-env-copy span{font-size:12px;color:var(--muted)}
+.child-env-tag{font-size:var(--fs-caption, 12px);font-weight:700;white-space:nowrap}
+.child-env-tag.ok{color:var(--safe)}
+.child-env-tag.warn{color:var(--warning)}
+.child-env-tag.error{color:var(--danger)}
+.session-pill{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;background:var(--accent-soft);border:1px solid var(--accent-border);color:var(--title);font-size:12px;font-weight:600;white-space:nowrap}
+.child-autostart-banner{display:flex;align-items:center;justify-content:space-between;gap:var(--s-3);padding:var(--s-3) var(--s-4);margin-bottom:var(--s-3);border-radius:var(--r-control);border:1px solid var(--accent-border);background:var(--accent-soft);color:var(--title);font-size:13px}
+.child-session-page{gap:var(--s-6)}
+.child-session-page>.panel{padding:0;border:0;border-radius:0;background:transparent;box-shadow:none}
+.child-session-page h2{margin:0 0 var(--s-3);font-size:var(--fs-panel, 17px);font-weight:var(--fw-bold, 700);line-height:1.45}
+.child-session-hero-copy>h2{margin-bottom:0}
+.child-session-page .panel>p{margin:-4px 0 var(--s-3);max-width:62ch}
+.child-session-page .panel>.setting-group{margin-top:var(--s-2)}
+.child-env-list{margin-top:var(--s-3);padding:0 var(--s-4);background:var(--surface);border:0;border-radius:var(--r-card)}

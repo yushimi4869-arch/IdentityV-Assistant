@@ -633,108 +633,96 @@ pub fn journal_open_directory() -> Result<String, String> {
     #[cfg(windows)]
     Ok(root.display().to_string())
 }
-#[tauri::command]
-pub fn journal_history() -> Result<Vec<serde_json::Value>, String> {
-    let path = history_path()?;
+
+fn journal_dir() -> Result<PathBuf, String> {
+    let journal = crate::config::user_path()?
+        .parent()
+        .ok_or("无法定位应用数据目录")?
+        .join("journal");
+    fs::create_dir_all(&journal).map_err(io)?;
+    reject_link(&journal)?;
+    Ok(journal)
+}
+
+fn read_history_rows(path: &Path) -> Result<Vec<serde_json::Value>, String> {
     if !path.is_file() {
         return Ok(Vec::new());
     }
-    let text = fs::read_to_string(&path).map_err(|e| format!("读取跑局记录失败：{e}"))?;
-    let mut rows: Vec<serde_json::Value> = text
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
-    if rows.len() > 200 {
-        rows = rows.split_off(rows.len() - 200);
+    let text = fs::read_to_string(path).map_err(io)?;
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            rows.push(value);
+        }
     }
     rows.reverse();
     Ok(rows)
 }
 
 #[tauri::command]
+pub fn journal_history() -> Result<Vec<serde_json::Value>, String> {
+    let path = journal_dir()?.join("journal_history.jsonl");
+    read_history_rows(&path)
+}
+
+#[tauri::command]
 pub fn journal_clear_history() -> Result<(), String> {
-    let path = history_path()?;
-    if path.is_file() {
-        fs::remove_file(&path).map_err(|e| format!("清空跑局记录失败：{e}"))?;
-    }
-    let temporary = path.with_file_name(format!(
-        "{}.tmp",
-        path.file_name().and_then(|name| name.to_str()).unwrap_or("journal_history.jsonl")
-    ));
-    if temporary.is_file() {
-        let _ = fs::remove_file(temporary);
+    let path = journal_dir()?.join("journal_history.jsonl");
+    if path.exists() {
+        fs::remove_file(&path).map_err(io)?;
     }
     Ok(())
 }
 
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
 #[tauri::command]
 pub fn journal_export_history() -> Result<String, String> {
-    let rows = journal_history()?;
+    let base = journal_dir()?;
+    let rows = read_history_rows(&base.join("journal_history.jsonl"))?;
     if rows.is_empty() {
         return Err("还没有可导出的对局".into());
     }
-    let folder = journal_root()?.join("exports");
-    fs::create_dir_all(&folder).map_err(io)?;
-    let name = format!(
-        "journal-history-{}.csv",
-        chrono::Local::now().format("%Y%m%d-%H%M%S")
-    );
-    let path = folder.join(name);
-    let mut csv = String::from("\u{feff}开始时间,结束时间,时长(秒),结果,撤离价值,背包峰值,紫箱,缪斯\n");
-    for row in rows.iter().rev() {
-        let outcome = match row.get("outcome").and_then(|value| value.as_str()) {
+    let exports = base.join("exports");
+    fs::create_dir_all(&exports).map_err(io)?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let target = exports.join(format!("journal-history-{stamp}.csv"));
+    let tmp = exports.join(format!("journal-history-{stamp}.csv.tmp"));
+    let mut out = String::from("\u{FEFF}开始时间,结束时间,时长(秒),结果,撤离价值,背包峰值,紫箱,缪斯\n");
+    for row in &rows {
+        let started = row.get("started_at").and_then(|v| v.as_str()).unwrap_or("");
+        let ended = row.get("ended_at").and_then(|v| v.as_str()).unwrap_or("");
+        let dur = row.get("duration_sec").and_then(|v| v.as_i64()).map(|n| n.to_string()).unwrap_or_default();
+        let outcome = match row.get("outcome").and_then(|v| v.as_str()) {
             Some("success") => "成功撤离",
             Some("fail") => "失败",
             _ => "未知",
         };
-        let text = |key: &str| {
-            row.get(key)
-                .map(|value| match value {
-                    serde_json::Value::String(text) => text.clone(),
-                    other => other.to_string(),
-                })
-                .unwrap_or_default()
-        };
-        let purple = format!(
-            "{}/{}",
-            text("purple_confirmed"),
-            text("purple_max")
-        );
-        let muse = if row.get("muse_done").and_then(|value| value.as_bool()).unwrap_or(false) {
-            "完成"
-        } else {
-            "未完成"
-        };
-        csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{}\n",
-            text("started_at"),
-            text("ended_at"),
-            text("duration_sec"),
-            outcome,
-            text("value"),
-            text("bag_peak"),
-            purple,
-            muse
+        let value = row.get("value").and_then(|v| v.as_i64()).map(|n| n.to_string()).unwrap_or_default();
+        let peak = row.get("bag_peak").and_then(|v| v.as_i64()).map(|n| n.to_string()).unwrap_or_default();
+        let p_conf = row.get("purple_confirmed").and_then(|v| v.as_i64()).unwrap_or(0);
+        let p_max = row.get("purple_max").and_then(|v| v.as_i64()).unwrap_or(2);
+        let muse = if row.get("muse_done").and_then(|v| v.as_bool()).unwrap_or(false) { "完成" } else { "未完成" };
+        out.push_str(&format!(
+            "{},{},{dur},{outcome},{value},{peak},{p_conf} / {p_max},{muse}\n",
+            csv_escape(started),
+            csv_escape(ended),
         ));
     }
-    fs::write(&path, csv).map_err(io)?;
-    Ok(path.display().to_string())
+    fs::write(&tmp, out).map_err(io)?;
+    fs::rename(&tmp, &target).map_err(io)?;
+    Ok(target.display().to_string())
 }
-
-fn journal_root() -> Result<PathBuf, String> {
-    let root = crate::config::user_path()?
-        .parent()
-        .ok_or("无法定位应用数据目录")?
-        .join("journal");
-    fs::create_dir_all(&root).map_err(io)?;
-    Ok(root)
-}
-
-fn history_path() -> Result<PathBuf, String> {
-    Ok(journal_root()?.join("journal_history.jsonl"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -101,7 +101,7 @@ export default function SupportPanel({language, taskActive, withSettings, onRest
   const valueNames: Record<string, [string, string]> = {
     light: ["浅色", "Light"], dark: ["深色", "Dark"], system: ["跟随系统", "System"],
     "zh-CN": ["简体中文", "Simplified Chinese"], "en-US": ["English", "English"],
-    login_lobby: ["登录进大厅", "Enter lobby"], blackjack: ["黑杰克", "Blackjack"],
+    login_lobby: ["登录进大厅", "Enter lobby"], battle_claim: ["领取三局奖励", "Claim 3-match rewards"], blackjack: ["黑杰克", "Blackjack"],
     hunter_match: ["监管者匹配", "Hunter match"], hunter_rank: ["监管者排位", "Hunter ranked"], hide_seek: ["捉迷藏", "Hide and Seek"],
     center: ["居中", "Center"], unrestricted: ["无限制", "Unrestricted"], top_left: ["左上", "Top left"],
     top_right: ["右上", "Top right"], bottom_left: ["左下", "Bottom left"], bottom_right: ["右下", "Bottom right"],

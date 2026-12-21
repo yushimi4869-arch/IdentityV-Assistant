@@ -14,6 +14,14 @@ function browser(...args) {
 const evaluate = code => JSON.parse(browser("eval", code));
 const click = name => browser("find", "role", "button", "click", "--name", name, "--exact");
 const wait = code => browser("wait", "--fn", code);
+// 设置页控件已换成 Radix（Switch / Select）：按 aria-labelledby 找到控件后派发点击，
+// 与旧版 `find role switch check` / `select` 步骤等价，且不依赖原生表单元素。
+const clickSettingControl = (selector, label) => evaluate(`(() => {
+  const node = [...document.querySelectorAll(${JSON.stringify(selector)})]
+    .find(el => document.getElementById(el.getAttribute("aria-labelledby"))?.textContent === ${JSON.stringify(label)});
+  node?.click();
+  return !!node;
+})()`);
 
 test("feedback group stays visible in the draggable title and opens the supplied invite from About", () => {
   try {
@@ -43,7 +51,7 @@ test("runtime logs show concise summaries and expandable searchable developer de
     assert.equal(evaluate("document.querySelectorAll('.log-details').length"), 0);
     click("设置");
     wait("!!document.querySelector('.settings-form')");
-    browser("find", "role", "switch", "check", "--name", "开发者模式", "--exact");
+    assert.equal(clickSettingControl("[role=switch]", "开发者模式"), true);
     click("运行日志");
     wait("!!document.querySelector('.log-details')");
     evaluate("Array.from(document.querySelectorAll('.log-row')).find(e=>e.textContent.includes('识图完成 fixture')).querySelector('summary').click()");
@@ -97,7 +105,13 @@ test("settings failures remain actionable and raw inputs commit only after valid
     browser("press", "Tab");
     wait("window.__launcherTest.savedSettings.engine.heartbeat_interval_seconds===3");
     evaluate("window.__launcherTest.saveFailure=true");
-    browser("select", 'select:has(option[value="en-US"])', "en-US");
+    assert.equal(clickSettingControl(".ui-select-trigger", "界面语言"), true);
+    wait("!!document.querySelector('.ui-select-item')");
+    assert.equal(evaluate(`(() => {
+      const item = [...document.querySelectorAll('.ui-select-item')].find(el => el.textContent === 'English');
+      item?.click();
+      return !!item;
+    })()`), true);
     browser("wait", "--text", "Settings not saved");
     assert.equal(evaluate("document.documentElement.lang"), "en-US");
     evaluate("window.__launcherTest.saveFailure=false"); click("Retry save");

@@ -72,3 +72,4 @@ def is_activity_popup(image: Any) -> bool:
         and exit_edges >= 0.03
         and badge_orange < 0.08
     )
+

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """夜视仪（Alt）：**进楼后自动打开一次**，并独立验证真的开了。
 
-═══ 需求源头（主人 2026-10-01 真机原话）═══
+═══ 需求源头（用户 2026-10-01 真机原话）═══
     「这次脚本确实有了很大进步，室内能走动很多距离并且自动拾取也生效了，
       问题在于卡在了一个房间的栅栏处，不能只靠地图雷达，也要靠地图识别才行，
       **而且夜视仪没有打开**」
@@ -33,7 +33,7 @@
   · 比值不达标 → **不算成功**，按 `max_try` 有界重试；用尽就**诚实停用**（记日志），
     绝不改成"假设它开了"。
 
-═══ 触发时机（主人指定）═══
+═══ 触发时机（用户指定）═══
 「**进楼后（首次 indoor 判定成立）立即开一次，之后不再动**」。
 判据输入 = `indoor`，由调用方（`tasks/states.py::Explore`）给：
   · `ENTRY_NODE["enabled"]=True` → `indoor = ctx.entry_node_done`
@@ -105,7 +105,7 @@ def plan_enable(indoor, sniff_before, sniff_after, ratio,
     if not enabled:
         return False, "总闸关着（config.NIGHT_VISION['enabled']=False）→ 不碰"
     if done:
-        return False, "本局已经开过了 → 不再动（主人指定：开一次就够）"
+        return False, "本局已经开过了 → 不再动（用户指定：开一次就够）"
     if not indoor:
         return False, "还没确认进楼（indoor 判定未成立）→ 不在室外白开夜视仪"
     if tries >= max_try:
@@ -227,7 +227,7 @@ class NightVisionPolicy:
             self.log("[夜视仪] %s" % why)
         if self.tries >= self.max_try and self.log:
             self.log("[夜视仪] ✗ 连续 %d 次没验到 → **停用夜视仪链**（其余动作照常）。"
-                     "请主人看一眼 Alt 图标是否高亮 / 局内是否允许开夜视仪" % self.tries)
+                     "请用户看一眼 Alt 图标是否高亮 / 局内是否允许开夜视仪" % self.tries)
         return True, why
 
     # ---------- 读数 ----------

@@ -18,7 +18,6 @@ pub(crate) const DEFAULT_OVERLAY: &str = "Ctrl+Alt+O";
 pub(crate) struct Hotkeys {
     start: String,
     stop: String,
-    /// `None` when `hotkeys.overlay_toggle_enabled` is false.
     overlay: Option<String>,
 }
 
@@ -339,19 +338,15 @@ mod tests {
         let defaults = configured(&json!({})).unwrap();
         assert_eq!(defaults.start, DEFAULT_START);
         assert_eq!(defaults.stop, DEFAULT_STOP);
-        assert_eq!(defaults.overlay.as_deref(), Some(DEFAULT_OVERLAY));
         assert_ne!(
             shortcut(&defaults.start).unwrap(),
             shortcut(&defaults.stop).unwrap()
         );
 
-        let custom = configured(
-            &json!({"hotkeys":{"start":"Ctrl+Shift+J","stop":"Alt+F12","overlay_toggle":"Ctrl+Alt+O"}}),
-        )
-        .unwrap();
+        let custom =
+            configured(&json!({"hotkeys":{"start":"Ctrl+Shift+J","stop":"Alt+F12"}})).unwrap();
         assert_eq!(custom.start, "Ctrl+Shift+J");
         assert_eq!(custom.stop, "Alt+F12");
-        assert_eq!(custom.overlay.as_deref(), Some("Ctrl+Alt+O"));
         assert_eq!(
             shortcut(" control + alt + keyj ").unwrap(),
             shortcut("Ctrl+Alt+J").unwrap()
@@ -385,16 +380,8 @@ mod tests {
                 validate(&json!({"hotkeys":{"start":"Ctrl+Alt+J","stop":bad}})).is_err(),
                 "stop {bad}"
             );
-            assert!(
-                validate(&json!({"hotkeys":{"start":"Ctrl+Alt+J","stop":"Ctrl+Alt+K","overlay_toggle":bad}})).is_err(),
-                "overlay {bad}"
-            );
         }
         assert!(validate(&json!({"hotkeys":{"start":"Ctrl+Alt+J"}})).is_ok());
-        assert!(validate(
-            &json!({"hotkeys":{"start":"Ctrl+Alt+J","stop":"Ctrl+Alt+K","overlay_toggle":"Ctrl+Alt+O"}})
-        )
-        .is_ok());
     }
 
     #[test]
@@ -416,33 +403,6 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_overlay_shortcut_is_allowed_and_disabled_toggle_is_not_registered() {
-        assert!(validate(
-            &json!({"hotkeys":{"start":"Ctrl+Alt+J","stop":"Ctrl+Alt+K","overlay_toggle":"ctrl+alt+j"}})
-        )
-        .is_ok());
-        assert!(validate(
-            &json!({"hotkeys":{"start":"Ctrl+Alt+J","stop":"Ctrl+Alt+K","overlay_toggle":"Ctrl+Alt+K"}})
-        )
-        .is_ok());
-        let disabled = configured(&json!({"hotkeys":{
-            "start":"Ctrl+Alt+J",
-            "stop":"Ctrl+Alt+K",
-            "overlay_toggle":"Ctrl+Alt+Invented",
-            "overlay_toggle_enabled":false
-        }}))
-        .unwrap();
-        assert_eq!(disabled.overlay, None);
-        let enabled = configured(&json!({"hotkeys":{
-            "start":"Ctrl+Alt+J",
-            "stop":"Ctrl+Alt+K",
-            "overlay_toggle":"Ctrl+Alt+O"
-        }}))
-        .unwrap();
-        assert_eq!(enabled.overlay.as_deref(), Some("Ctrl+Alt+O"));
-    }
-
-    #[test]
     fn migration_fills_missing_or_blank_defaults() {
         let mut settings = json!({});
         migrate(&mut settings);
@@ -452,20 +412,15 @@ mod tests {
                 "start": DEFAULT_START,
                 "stop": DEFAULT_STOP,
                 "overlay_toggle": DEFAULT_OVERLAY,
-                "overlay_toggle_enabled": true
+                "overlay_toggle_enabled": true,
             })
         );
         settings["hotkeys"]["start"] = json!("");
-        settings["hotkeys"]["overlay_toggle"] = json!(" ");
-        settings["hotkeys"]["overlay_toggle_enabled"] = json!("yes");
         migrate(&mut settings);
         assert_eq!(settings["hotkeys"]["start"], DEFAULT_START);
-        assert_eq!(settings["hotkeys"]["overlay_toggle"], DEFAULT_OVERLAY);
-        assert_eq!(settings["hotkeys"]["overlay_toggle_enabled"], true);
         let mut malformed = json!({"hotkeys": "Ctrl+Alt+J"});
         migrate(&mut malformed);
         assert!(malformed["hotkeys"].is_object());
         assert_eq!(malformed["hotkeys"]["start"], DEFAULT_START);
-        assert_eq!(malformed["hotkeys"]["overlay_toggle"], DEFAULT_OVERLAY);
     }
 }

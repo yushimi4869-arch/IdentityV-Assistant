@@ -185,3 +185,4 @@ def test_vertical_s0_rejects_other_selected_floors(basement):
                 cv2.line(tile, (10, 36), (19, 36), color, 2)
     with pytest.raises(ValueError, match="S0 recognition requires"):
         detect_difficulty(image)
+

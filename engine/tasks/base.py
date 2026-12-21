@@ -66,3 +66,4 @@ class TaskControl:
 class AutomationTask(ABC):
     @abstractmethod
     async def run(self, ctx: AutomationContext, control: TaskControl) -> TaskFinishReason: ...
+

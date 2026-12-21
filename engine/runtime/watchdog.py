@@ -12,3 +12,4 @@ class Watchdog:
     @property
     def expired(self) -> bool:
         return monotonic() - self._last_feed > self.timeout_seconds
+

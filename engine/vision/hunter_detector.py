@@ -81,3 +81,4 @@ class HunterDetector:
         if mark.click is None:
             raise ValueError(f"No click target for {name}")
         return mark.click
+

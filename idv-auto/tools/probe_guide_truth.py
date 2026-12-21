@@ -12,7 +12,7 @@
     ⇒ 「有线 56.7%」测的是 UI，不是线。**统计正确 ≠ 检出正确。**
 
 它做什么：
-    输入 = 一批**人工确认有线**的无损 PNG（主人按 E 之后用 MuMu F9 抓的），
+    输入 = 一批**人工确认有线**的无损 PNG（用户按 E 之后用 MuMu F9 抓的），
     输出 = 漏检率 + 每张的标注图 + 分类分布。**不猜、不调阈值，只报数。**
 
 ⚠️ 一定要用**无损 PNG**：录制器存 JPEG q=90，会毁掉 ~5px 宽的淡青细线
@@ -21,7 +21,7 @@
 用法：
     PY="C:/Users/user/.workbuddy/binaries/python/envs/default/Scripts/python.exe"
 
-    # 采集（主人在局内按 E 后按 F9）
+    # 采集（用户在局内按 E 后按 F9）
     $PY tools/png_intake.py --tag line_truth --keep-name
 
     # 计分

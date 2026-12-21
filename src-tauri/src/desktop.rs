@@ -152,7 +152,7 @@ pub fn save(app: &AppHandle, settings: &Value) -> Result<(), String> {
     }
     crate::journal_shortcut::configure(settings)?;
     // Overlay topmost/reassert and refocus settings are shell-only; apply them
-    // after the config file is safely on disk.
+    // immediately so changes take effect without restarting the assistant.
     crate::overlay::apply(app, settings);
     crate::refocus::apply(app, settings);
     // Best effort: an occupied combination must not discard other settings.

@@ -44,6 +44,8 @@ class FakeInput:
     def __init__(self):
         self.events = []
         self.right_clicks = []
+        # ★ 2026-12-07 b33：统一奔跑切换键 —— 中键/侧键实参记录。
+        self.mouse_clicks = []
 
     def key_tap(self, key, **kw):
         self.events.append(("key_tap", key))
@@ -55,6 +57,10 @@ class FakeInput:
         # ★ 2026-12-05 fix_b8：开图期自愈要带中心坐标/hold_ms，记录实参供断言。
         self.events.append(("right_click",))
         self.right_clicks.append((tuple(a), dict(kw)))
+
+    def mouse_click(self, button="right", x=None, y=None, hold_ms=70):
+        self.events.append(("mouse_click", button))
+        self.mouse_clicks.append((button, x, y, hold_ms))
 
     def move_cursor(self, x, y, human=False):
         self.events.append(("move_cursor", (x, y)))
@@ -352,12 +358,31 @@ config_overrides = dict(
     # ★ 2026-12-05 idv_b15_stall_door_icon D006：旧用例保持旧行为（卡死点旁无图节点
     #   的关门图标不参与开门）；新行为只在 FixB15StallDoorIconTests 显式开启。
     door_stall_icon_enabled=False,
+    # ★ 2026-12-07 b34 D006：旧用例保持旧行为（unknown 视图无限重开 / 扫视预算
+    #   用 tick 入口 now / 逼近门前不转向）。新行为只在 FixB34DoorDebridgeFaceTests
+    #   显式开启；金盘 2x2 去桥接由 hud 直读全局配置，同类内 patch.dict 回退。
+    fullview_unknown_max_retries=0,
+    door_sweep_clock_fresh_enabled=False,
+    door_face_before_approach_enabled=False,
+    door_face_min_deg=35.0,
     # ★ 2026-12-07 b31 D006：旧用例保持旧行为（迎战不顺延目标超时 / 补猎纯旧候选
     #   且锚点补猎仍重试）。新行为只在 FixB31FightTimeoutAndHuntTests 显式开启。
     target_timeout_pause_on_fight_enabled=False,
     chest_hunt_filter_smart_enabled=False,
     chest_hunt_looted_room_deprioritize_enabled=False,
     chest_hunt_no_retry_enabled=False,
+    # ★ 2026-12-16 b39 D006：旧用例保持旧行为；六修专项覆盖见 tools/test_reliability_99.py。
+    calib_deadlock_esc_enabled=False,
+    exit_safebox_loot_keep_trying_enabled=False,
+    evac_stuck_keep_obstacles_first_round_enabled=False,
+    west_room_wall_rects=(),
+    chest_confirm_bag_glitch_tol=0.0,
+    chest_low_delta_keep_hunt_eligible_enabled=False,
+    fight_giveup_block_close_enabled=False,
+    map_threat_nohit_suppress_enabled=False,
+    # ★ 2026-12-20 b49 D006：旧用例保持旧行为（不开盲扫脱困，直接走旧 STUCK_3D_ESCAPE）。
+    #   新行为只在 B49IndoorBlindSweepTests 显式开启。
+    stuck_blind_sweep_enabled=False,
 )
 
 # ★ 2026-12-01 lead（210342 三问题 · D006）：旧 FSM 用例保持旧行为的开关键集合。
@@ -383,6 +408,18 @@ LEGACY_210342 = dict(
     door_timeout_block_count=0,
     door_timeout_block_ttl_sec=0.0,
     fight_clear_confirm_ticks=1,
+    # ★ 2026-12-16 b39 D006：同步合入 LEGACY_210342，隔离自建 dict 的历史测试类。
+    calib_deadlock_esc_enabled=False,
+    exit_safebox_loot_keep_trying_enabled=False,
+    evac_stuck_keep_obstacles_first_round_enabled=False,
+    west_room_wall_rects=(),
+    chest_confirm_bag_glitch_tol=0.0,
+    chest_low_delta_keep_hunt_eligible_enabled=False,
+    fight_giveup_block_close_enabled=False,
+    map_threat_nohit_suppress_enabled=False,
+    # ★ 2026-12-20 b49 D006：旧用例保持旧行为（不开盲扫脱困，直接走旧 STUCK_3D_ESCAPE）。
+    #   新行为只在 B49IndoorBlindSweepTests 显式开启。
+    stuck_blind_sweep_enabled=False,
 )
 config_overrides.update(LEGACY_210342)
 
@@ -15057,6 +15094,51 @@ class FixB30PrepRoomFastOcrTests(unittest.TestCase):
         self.assertTrue(any("对准封缄柜" in x for x in acts),
                         "封缄柜在画面左侧 → 必须转向对准（acts=%r）" % (acts,))
 
+    def test_safebox_clipped_single_char_left_edge_is_pressable(self):
+        """2026-12-08 b38：浮标贴左缘裁字只剩「箱」时也必须识别并可按 F。
+
+        实拍 `204609_068_tick_EXIT_SUBMIT_WAIT.jpg`：OCR 只有 `箱`（cx=18 cy=530），
+        原 `SAFEBOX_OCR_KEYS` 全不命中，导致扫两轮后停手、倒计时耗尽「迷失」。
+        """
+        import numpy as np
+        from core import hud as _hud
+
+        class _Badge:
+            def read(self, _frame):
+                return {"found": True, "score": 0.8562,
+                        "center": (114.0, 529.0), "scale": 0.85}
+
+        c, _ctx = self._ctl(exit_prep_safebox_enabled=True,
+                            exit_safebox_partial_label_cx_px=80.0)
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+        def _ocr(text, box):
+            return lambda _img: ([[box, text, 0.9]], 0.01)
+
+        left_box = [[0.0, 500.0], [36.0, 500.0], [36.0, 560.0], [0.0, 560.0]]
+        c._safebox_ocr = _ocr("箱", left_box)
+        with mock.patch.object(_hud, "InteractBadgeReader", return_value=_Badge()):
+            sb = c._read_safebox_prompt(frame)
+        self.assertTrue(sb["found"], "贴左缘单字「箱」必须算封缄柜候选")
+        self.assertTrue(sb["pressable"], "右侧 F 徽章命中时才能按 F")
+        self.assertEqual(sb["text"], "箱")
+
+        # 完整「修缮箱」绝不误认（哪怕 F 徽章存在）。
+        repair_box = [[900.0, 500.0], [1020.0, 500.0], [1020.0, 560.0], [900.0, 560.0]]
+        c._safebox_ocr = _ocr("修缮箱", repair_box)
+        self.assertFalse(c._read_safebox_prompt(frame)["found"])
+
+        # 同样的单字在画面中间不能被当封缄柜（防扫到普通箱子）。
+        mid_box = [[480.0, 500.0], [520.0, 500.0], [520.0, 560.0], [480.0, 560.0]]
+        c._safebox_ocr = _ocr("箱", mid_box)
+        self.assertFalse(c._read_safebox_prompt(frame)["found"])
+
+        # D006：阈值 0.0 → 逐字节旧行为，单字也不认。
+        c_off, _ctx2 = self._ctl(exit_prep_safebox_enabled=True,
+                                 exit_safebox_partial_label_cx_px=0.0)
+        c_off._safebox_ocr = _ocr("箱", left_box)
+        self.assertFalse(c_off._read_safebox_prompt(frame)["found"])
+
     def test_d006_off_prep_safebox_regrabs_and_runs_own_ocr(self):
         """`safebox_share_fullscreen_ocr_enabled=False` → 照旧 `_grab_frame` + 自己跑 OCR。"""
         import numpy as np
@@ -15562,6 +15644,1469 @@ class FixB31FightTimeoutAndHuntTests(unittest.TestCase):
         c._mark_chest_looted_confirmed((367.1, 38.6), 10000, 17000)
         self.assertIn((367.1, 38.6), c._looted_chest_coords,
                       "独立开 smart 过滤时确认开箱也必须写入 _looted_chest_coords")
+
+
+class FixB33UnifiedRunKeyTests(unittest.TestCase):
+    """b33：global_route 三处「切奔跑态」统一按 RUN_ON_ENTRY["key"] 发键（D006）。
+
+    `_maybe_refresh_run` / `_refresh_run_via_map_cycle` /
+    `_maybe_reassert_outdoor_run` 共用 `core/motion.py::trigger_run_toggle`：
+    keyboard 走 `key_tap`；mouse_x1 走 `mouse_click`；mouse_right 仍走
+    `right_click`（`_maybe_refresh_run`/重断言保持旧零参调用签名）。
+    """
+
+    def _cfg(self, **cfg):
+        c = dict(config_overrides)
+        c.update({
+            "run_retry_enabled": True,
+            "run_retry_phase_guard": True,
+            "run_retry_after_walk_sec": 0.0,
+            "run_retry_cd_sec": 0.0,
+            "run_icon_guard_enabled": False,
+            "outdoor_run_reassert_enabled": True,
+            "run_refresh_map_close_enabled": False,
+            "run_refresh_icon_check_enabled": False,
+        })
+        c.update(cfg)
+        return c
+
+    def _ctl(self, **cfg):
+        ctx = FakeCtx()
+        self.seq = []
+
+        def open_fn(_c, _a):
+            self.seq.append("open")
+            return True
+
+        def close_fn(_c, _a):
+            self.seq.append("close")
+            return True
+
+        c = GlobalRouteController(
+            cfg=self._cfg(**cfg), graph=FakeGraph({}),
+            aligner=FakeAligner(), map_reader=FakeMapReader(),
+            q_reader=FakeQ(), navigator=FakeNavigator(),
+            open_map_fn=open_fn, close_map_fn=close_fn,
+            clock=lambda: 100.0, log=ctx.log)
+        return c, ctx
+
+    def _act(self):
+        def _call(_ctx, what, _ready, fn=None, *a, **kw):
+            self.seq.append(("act", what))
+            if fn is not None:
+                fn(*a, **kw)
+            return True
+        return _call
+
+    @staticmethod
+    def _run_cfg(**kw):
+        return mock.patch.object(config, "RUN_ON_ENTRY",
+                                 dict(config.RUN_ON_ENTRY, **kw))
+
+    def _refresh_ctl(self, **cfg):
+        c, ctx = self._ctl(**cfg)
+        c.phase = NAV_WALK
+        c._map_open = False
+        c._run_walk_since = 0.0
+        c._run_walk_last_at = None
+        c._run_retry_at = 0.0
+        return c, ctx
+
+    def _map_cycle_ctl(self, **cfg):
+        c, ctx = self._ctl(run_refresh_map_close_enabled=True,
+                           run_refresh_walk_sec=6.0,
+                           run_refresh_cooldown_sec=20.0, **cfg)
+        c.phase = NAV_WALK
+        c._map_open = True
+        c._run_walk_since = 93.0
+        c._run_walk_last_at = 93.0
+        c._run_retry_at = 0.0
+        return c, ctx
+
+    # ---------------- 键默认值 ----------------
+    def test_config_defaults(self):
+        self.assertIs(config.RUN_ON_ENTRY["run_key_unified_enabled"], True)
+        self.assertIsNone(config.RUN_ON_ENTRY["key"])
+
+    # ---------------- _maybe_refresh_run ----------------
+    def test_maybe_refresh_run_shift_key_taps(self):
+        c, ctx = self._refresh_ctl()
+        with self._run_cfg(key="shift"):
+            ok = c._maybe_refresh_run(ctx, 10.0, self._act(), {"motion": True})
+        self.assertTrue(ok)
+        self.assertIn(("key_tap", "shift"), ctx.inp.events)
+        self.assertEqual(ctx.inp.right_clicks, [])
+        self.assertTrue(ctx.run_armed)
+
+    def test_maybe_refresh_run_mouse_x1_uses_mouse_click(self):
+        c, ctx = self._refresh_ctl()
+        with self._run_cfg(key="mouse_x1"):
+            ok = c._maybe_refresh_run(ctx, 10.0, self._act(), {"motion": True})
+        self.assertTrue(ok)
+        self.assertEqual(ctx.inp.mouse_clicks, [("x1", 960, 540, 70)])
+        self.assertEqual(ctx.inp.right_clicks, [])
+        self.assertTrue(ctx.run_armed)
+
+    def test_maybe_refresh_run_d006_off_keeps_right_click(self):
+        c, ctx = self._refresh_ctl()
+        with self._run_cfg(key="shift", run_key_unified_enabled=False):
+            ok = c._maybe_refresh_run(ctx, 10.0, self._act(), {"motion": True})
+        self.assertTrue(ok)
+        self.assertNotIn(("key_tap", "shift"), ctx.inp.events)
+        self.assertEqual(len(ctx.inp.right_clicks), 1)
+        args, _kw = ctx.inp.right_clicks[0]
+        self.assertEqual(args, ())
+        self.assertTrue(ctx.run_armed)
+
+    # ---------------- _refresh_run_via_map_cycle（开图期自愈） ----------------
+    def test_map_cycle_shift_key_taps_and_reopens(self):
+        c, ctx = self._map_cycle_ctl()
+        with self._run_cfg(key="shift"):
+            ok = c._maybe_refresh_run(ctx, 100.0, self._act(),
+                                      {"motion": True})
+        self.assertTrue(ok)
+        self.assertEqual(self.seq[0], "close")
+        self.assertIn(("act", "全局路线：开图期稳定走路 → 补右键切奔跑"),
+                      self.seq)
+        self.assertIn("open", self.seq)
+        self.assertIn(("key_tap", "shift"), ctx.inp.events)
+        self.assertEqual(ctx.inp.right_clicks, [])
+        self.assertTrue(c._map_open)
+        self.assertTrue(ctx.run_armed)
+
+    def test_map_cycle_mouse_x1_uses_mouse_click_with_xy(self):
+        c, ctx = self._map_cycle_ctl()
+        with self._run_cfg(key="mouse_x1"):
+            ok = c._maybe_refresh_run(ctx, 100.0, self._act(),
+                                      {"motion": True})
+        self.assertTrue(ok)
+        self.assertEqual(ctx.inp.mouse_clicks, [("x1", 960, 540, 70)])
+        self.assertEqual(ctx.inp.right_clicks, [])
+        self.assertTrue(c._map_open)
+
+    def test_map_cycle_d006_off_keeps_right_click_with_xy(self):
+        c, ctx = self._map_cycle_ctl()
+        with self._run_cfg(key="shift", run_key_unified_enabled=False):
+            ok = c._maybe_refresh_run(ctx, 100.0, self._act(),
+                                      {"motion": True})
+        self.assertTrue(ok)
+        self.assertEqual(len(ctx.inp.right_clicks), 1)
+        args, kw = ctx.inp.right_clicks[0]
+        self.assertEqual(args, (960, 540))
+        self.assertEqual(kw.get("hold_ms"), 70)
+        self.assertNotIn(("key_tap", "shift"), ctx.inp.events)
+
+    # ---------------- _maybe_reassert_outdoor_run ----------------
+    def test_outdoor_reassert_shift_key_taps_once(self):
+        c, ctx = self._ctl()
+        with self._run_cfg(key="shift"):
+            ok = c._maybe_reassert_outdoor_run(ctx, 100.0, self._act(),
+                                               {"motion": True})
+            self.assertTrue(ok)
+            self.assertIn(("key_tap", "shift"), ctx.inp.events)
+            self.assertEqual(ctx.inp.right_clicks, [])
+            self.assertTrue(ctx.run_armed)
+            # 一局只重断言一次：第二拍不再发任何键。
+            self.assertFalse(c._maybe_reassert_outdoor_run(
+                ctx, 101.0, self._act(), {"motion": True}))
+            self.assertEqual(
+                len([e for e in ctx.inp.events if e[0] == "key_tap"]), 1)
+
+    def test_outdoor_reassert_mouse_x1_uses_mouse_click(self):
+        c, ctx = self._ctl()
+        with self._run_cfg(key="mouse_x1"):
+            ok = c._maybe_reassert_outdoor_run(ctx, 100.0, self._act(),
+                                               {"motion": True})
+        self.assertTrue(ok)
+        self.assertEqual(ctx.inp.mouse_clicks, [("x1", 960, 540, 70)])
+        self.assertEqual(ctx.inp.right_clicks, [])
+
+    def test_outdoor_reassert_d006_off_keeps_right_click(self):
+        c, ctx = self._ctl()
+        with self._run_cfg(key="shift", run_key_unified_enabled=False):
+            ok = c._maybe_reassert_outdoor_run(ctx, 100.0, self._act(),
+                                               {"motion": True})
+        self.assertTrue(ok)
+        self.assertEqual(len(ctx.inp.right_clicks), 1)
+        self.assertNotIn(("key_tap", "shift"), ctx.inp.events)
+
+    def test_outdoor_reassert_unavailable_input_returns_false(self):
+        """输入层连 right_click 都没有（且绑定是右键）→ available=False。"""
+        c, ctx = self._ctl()
+        ctx.inp = types.SimpleNamespace()
+        with self._run_cfg(key=None, method="right_click"):
+            ok = c._maybe_reassert_outdoor_run(ctx, 100.0, self._act(),
+                                               {"motion": True})
+        self.assertFalse(ok)
+
+
+class FixB34DoorDebridgeFaceTests(unittest.TestCase):
+    """★ 2026-12-07 b34（D006 可回退）：金盘 2x2 去桥接 / unknown 全览有界重试 /
+    扫视预算新鲜时钟 / 逼近门前转向面对门。
+
+    ① `MapReader._gold_blobs`：真机 1080p 全览 1px 竖直黄色关门线焊住 12×13
+       空心“1”金盘（h=24 > long 22）时，2×2 开运算只断 1px 桥接、保面积 84
+       （12×13）落带；3×3 把空心环腐蚀没 ⇒ 2×2 先试；2px 厚桥 2×2 切不断，
+       回落 3×3（面积 114 落带）。
+    ② `fullview_unknown_max_retries`：NAV_WALK 里 `view=unknown` 第 3 次起重开
+       即计 1 次定位失败，连续 3 次交 FALLBACK_COOLDOWN；`myloc` 走自己的流程，
+       D006 `=0` 逐字节旧无限重开。
+    ③ `door_sweep_clock_fresh_enabled`：同拍同步复核/侧滑 ~9s 后进入 sweep，
+       预算必须用 `self.clock()` 现读起算；否则 tick 入口 `now` 已过期，
+       12s 预算只剩 ~3s。
+    ④ `door_face_before_approach_enabled`：门在身后（180°）时先原地转向一次，
+       成功后续逼近固定 `w` 正面走（旧 vec_w 会选 `s` 背向走）；提示已在则直接 F。
+    """
+
+    DOOR = (30.0, 0.0)
+    OBS = {"x": 0.0, "y": 0.0, "scale": 1.0, "player_screen": (960.0, 540.0)}
+
+    # ------------------------------------------------ 公共桩
+    def _ctl(self, *, nav=None, reader=None, aligner=None, clock=None, **cfg):
+        ctx = FakeCtx()
+        opened, closed = [], []
+
+        def open_fn(_c, _a):
+            opened.append(True)
+            return True
+
+        def close_fn(_c, _a):
+            closed.append(True)
+            return True
+
+        ctrl = GlobalRouteController(
+            cfg=_cfg(**cfg),
+            graph=FakeGraph({"exit": {"id": "exit", "kind": "exit",
+                                      "xy": (296.0, 562.0)}}),
+            aligner=aligner or FakeAligner(),
+            map_reader=reader or FakeMapReader(),
+            q_reader=FakeQ(), navigator=nav or FakeNavigator(),
+            open_map_fn=open_fn, close_map_fn=close_fn,
+            clock=clock or (lambda: 100.0), log=ctx.log)
+        ctrl._open_calls = opened
+        ctrl._close_calls = closed
+        return ctrl, ctx
+
+    @staticmethod
+    def _rec_act(rec):
+        """记录 label；`_hold_keys` 只记录不执行（零睡眠），其余照常执行。"""
+        def act(ctx, label, ready, fn=None, *a, **kw):
+            rec.append(label)
+            if fn is not None and fn is not _hold_keys:
+                fn(*a, **kw)
+            return True
+        return act
+
+    def _door_cfg(self, **cfg):
+        c = dict(
+            door_approach_verify=False,
+            door_approach_steps=3, door_approach_max_steps=24,
+            door_approach_step_px=4.0, door_approach_step_sec=0.0,
+            door_prompt_wait_sec=0.0, door_f_wait_sec=0.0,
+            door_phase_timeout_sec=0.0, door_sweep_enabled=False,
+            door_blind_f_enabled=False, door_blind_f_stall_enabled=False,
+            door_blind_f_wait_sec=0.0, door_scan_enabled=False,
+            door_cooldown_sec=0.0, door_face_before_approach_enabled=True,
+            door_face_min_deg=35.0, door_sweep_clock_fresh_enabled=True)
+        c.update(cfg)
+        return c
+
+    def _begin(self, c, ctx):
+        # `_tick_impl` 目标为空时会重新选目标并把相位打回 NAV_OPEN；先挂目标，
+        # 保证 `_begin_door` 设置的 DOOR_OPEN 能在下一拍被真正消费。
+        c._target = {"id": "room", "kind": "xy", "xy": self.DOOR}
+        rec = []
+        ok = c._begin_door(ctx, self._rec_act(rec), 10.0, dict(self.OBS),
+                           self.DOOR, "map")
+        self.assertTrue(ok)
+        return rec
+
+    @staticmethod
+    def _debridge_frame(*, line_w=1, hole=(2, 2, 8, 9)):
+        """80×80 合成帧：12×13 空心金盘（hole 为相对洞）+ 顶部 11px 竖直门线。"""
+        import cv2 as _cv2
+        import numpy as _np
+
+        m = _np.zeros((80, 80), _np.uint8)
+        x0, y0 = 10, 40
+        m[y0:y0 + 13, x0:x0 + 12] = 1
+        m[y0 + hole[1]:y0 + hole[1] + hole[3],
+          x0 + hole[0]:x0 + hole[0] + hole[2]] = 0
+        cx = x0 + 6
+        m[y0 - 11:y0, cx:cx + line_w] = 1
+        hsv = _np.zeros((80, 80, 3), _np.uint8)
+        hsv[m > 0] = (24, 200, 230)
+        return _cv2.cvtColor(hsv, _cv2.COLOR_HSV2BGR)
+
+    @staticmethod
+    def _blobs(reader, frame):
+        """跑一次 `_gold_blobs`，并记录 cv2.morphologyEx 的核尺寸序列。"""
+        calls = []
+        real = hud.cv2.morphologyEx
+
+        def spy(src, op, kernel, *a, **kw):
+            calls.append(tuple(kernel.shape))
+            return real(src, op, kernel, *a, **kw)
+
+        with mock.patch.object(hud.cv2, "morphologyEx", side_effect=spy):
+            out = reader._gold_blobs(frame, roi=(0, 0, 80, 80))
+        return out, calls
+
+    # ------------------------------------------------ ① config 5 键默认值
+    def test_config_defaults_b34(self):
+        g = config.GLOBAL_ROUTE
+        self.assertIs(g["map_player_debridge_2x2_first_enabled"], True)
+        self.assertEqual(int(g["fullview_unknown_max_retries"]), 2)
+        self.assertIs(g["door_sweep_clock_fresh_enabled"], True)
+        self.assertIs(g["door_face_before_approach_enabled"], True)
+        self.assertEqual(float(g["door_face_min_deg"]), 35.0)
+
+    # ------------------------------------------------ ② 金盘 2x2 去桥接
+    def test_debridge_2x2_recovers_thin_ring_1px_bridge(self):
+        frame = self._debridge_frame(line_w=1, hole=(2, 2, 8, 9))
+        reader = hud.MapReader()
+        with mock.patch.dict(config.GLOBAL_ROUTE,
+                             {"map_player_debridge_enabled": False}):
+            raw, raw_calls = self._blobs(reader, frame)
+        self.assertEqual(raw_calls, [])
+        self.assertEqual(len(raw), 1)
+        self.assertEqual(raw[0]["long"], 24, "raw 桥接后 h=24 必须落带外")
+        self.assertFalse(any(reader._in_band(r, b) for r in raw
+                             for b in hud.MAP_PLAYER_BANDS.values()))
+
+        with mock.patch.dict(config.GLOBAL_ROUTE,
+                             {"map_player_debridge_2x2_first_enabled": True}):
+            got, calls = self._blobs(reader, frame)
+        self.assertEqual(calls, [(2, 2)], "2x2 命中即返回，不再跑 3x3")
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["area"], 84)
+        self.assertEqual((got[0]["w"], got[0]["h"]), (12, 13))
+        self.assertTrue(reader._in_band(got[0],
+                                        hud.MAP_PLAYER_BANDS["fullview"]))
+
+    def test_debridge_d006_off_uses_3x3_only(self):
+        frame = self._debridge_frame(line_w=1, hole=(2, 2, 8, 9))
+        reader = hud.MapReader()
+        with mock.patch.dict(config.GLOBAL_ROUTE,
+                             {"map_player_debridge_2x2_first_enabled": False}):
+            legacy, calls = self._blobs(reader, frame)
+        self.assertEqual(calls, [(3, 3)], "D006 关：只允许 3x3 单次旧路径")
+        # 3x3 把空心环腐蚀没 → 旧兜底返回 raw（h=24 落带外），2x2 绝不参与。
+        self.assertEqual(len(legacy), 1)
+        self.assertEqual(legacy[0]["long"], 24)
+        self.assertFalse(any(reader._in_band(r, b) for r in legacy
+                             for b in hud.MAP_PLAYER_BANDS.values()))
+
+    def test_debridge_2px_bridge_falls_through_to_3x3(self):
+        frame = self._debridge_frame(line_w=2, hole=(3, 3, 6, 7))
+        reader = hud.MapReader()
+        # 2x2 切不断 2px 厚桥（仍 12×24 落带外）→ 必须继续试 3x3。
+        with mock.patch.dict(config.GLOBAL_ROUTE,
+                             {"map_player_debridge_2x2_first_enabled": True}):
+            got, calls = self._blobs(reader, frame)
+        self.assertEqual(calls, [(2, 2), (3, 3)])
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["area"], 114)
+        self.assertEqual((got[0]["w"], got[0]["h"]), (12, 13))
+        self.assertTrue(reader._in_band(got[0],
+                                        hud.MAP_PLAYER_BANDS["fullview"]))
+
+    # ------------------------------------------------ ③ unknown 视图有界重试
+    def _unknown_ctl(self, **cfg):
+        base = dict(reader=FakeMapReader(view=None),
+                    locate_require_fullview=True,
+                    fullview_unknown_max_retries=2,
+                    locate_fallback_sec=0.0)
+        base.update(cfg)
+        return self._ctl(**base)
+
+    @staticmethod
+    def _walk(c):
+        c.phase = NAV_WALK
+        c._map_open = True
+        c._target = {"id": "room", "kind": "xy", "xy": (100.0, 100.0)}
+        c._need_goal = False
+
+    def test_unknown_view_retry_cap_counts_after_two_then_fallback(self):
+        c, ctx = self._unknown_ctl()
+        act = lambda *a, **kw: True
+        for i in range(2):
+            self._walk(c)
+            c.tick(ctx, 10.0 + i, act)
+            self.assertEqual(c._fullview_unknown_retries, i + 1)
+            self.assertEqual(c.fail_counts["locate"], 0,
+                             "前 N 次只关图重开，不许计定位失败")
+            self.assertEqual(c.phase, NAV_OPEN)
+        for i in range(2, 5):
+            self._walk(c)
+            c.tick(ctx, 10.0 + i, act)
+            self.assertEqual(c.fail_counts.get("locate"), 0 if i == 4 else i - 1)
+        self.assertEqual(c.phase, FALLBACK_COOLDOWN,
+                         "第 5 次重开（第 3 次定位失败）必须交 Explore 兜底")
+        self.assertEqual(len(c._close_calls), 5)
+        self.assertTrue(any("定位失败 #3：view_unknown_loop" in s
+                            for s in ctx.logs))
+
+    def test_unknown_view_myloc_keeps_own_flow(self):
+        c, ctx = self._unknown_ctl(
+            reader=FakeMapReader(view="myloc", center=(1086, 539), area=507))
+        act = lambda *a, **kw: True
+        for i in range(4):
+            self._walk(c)
+            c.tick(ctx, 10.0 + i, act)
+            self.assertEqual(c._fullview_unknown_retries, 0,
+                             "myloc 不走 unknown 计数闸")
+            self.assertEqual(c.fail_counts["locate"], 0)
+            self.assertEqual(c.phase, NAV_OPEN)
+
+    def test_unknown_view_d006_zero_keeps_unlimited_legacy(self):
+        c, ctx = self._unknown_ctl(fullview_unknown_max_retries=0)
+        act = lambda *a, **kw: True
+        for i in range(6):
+            self._walk(c)
+            c.tick(ctx, 10.0 + i, act)
+            self.assertEqual(c._fullview_unknown_retries, 0)
+            self.assertEqual(c.fail_counts["locate"], 0)
+            self.assertEqual(c.phase, NAV_OPEN)
+        self.assertEqual(len(c._close_calls), 6)
+
+    def test_unknown_view_counter_resets_on_successful_locate(self):
+        c, ctx = self._unknown_ctl(reader=FakeMapReader(view="fullview"))
+        c._fullview_unknown_retries = 7
+        self._walk(c)
+        c.tick(ctx, 10.0, lambda *a, **kw: True)
+        self.assertEqual(c._fullview_unknown_retries, 0,
+                         "成功定位必须断链清零 unknown 重开计数")
+
+    # ------------------------------------------------ ④ 扫视预算新鲜时钟
+    def _sweep_ctl(self, *, clock=None, **cfg):
+        c, ctx = self._ctl(clock=clock, **self._door_cfg(
+            door_sweep_enabled=True, door_sweep_views=2, door_sweep_deg=45.0,
+            door_sweep_settle_sec=0.0, door_sweep_settle_after_turn=False,
+            door_sweep_budget_sec=12.0, **cfg))
+        c.phase = DOOR_OPEN
+        c._target = {"id": "room", "kind": "xy", "xy": (300.0, 400.0)}
+        c._map_open = False
+        c._door_source = "map"
+        c._door_target_canvas = (300.0, 400.0)
+        c._door_from_xy = (250.0, 400.0)
+        c._door_stage = "approach"
+        c._door_steps_left = 0
+        c._door_t0 = 0.0
+        c._door_next_at = 0.0
+        c._door_pressed = False
+        c._door_blind_pressed = False
+        c._door_swept = False
+        c._door_sweep_left = 0
+        c._door_face_done = False
+        c._door_faced = False
+        c._door_face_deg = 0.0
+        return c, ctx
+
+    def test_sweep_budget_uses_fresh_clock(self):
+        holder = {"t": 100.0}
+        c, ctx = self._sweep_ctl(clock=lambda: holder["t"],
+                                 door_sweep_clock_fresh_enabled=True)
+        holder["t"] = 109.0                 # 同拍同步复核/侧滑已跑 9s
+        c.tick(ctx, 100.0, self._rec_act([]), ready={"motion": True})
+        self.assertAlmostEqual(c._door_sweep_deadline, 121.0,
+                               msg="预算必须从新鲜 109s 起算，不是过期 now=100")
+        self.assertIn("预算剩 12.0s", "\n".join(ctx.logs))
+        holder["t"] = 120.0
+        c.tick(ctx, 110.0, self._rec_act([]), ready={"motion": True})
+        self.assertIn("预算剩 1.0s", "\n".join(ctx.logs))
+
+    def test_sweep_budget_d006_off_uses_stale_now(self):
+        holder = {"t": 109.0}
+        c, ctx = self._sweep_ctl(clock=lambda: holder["t"],
+                                 door_sweep_clock_fresh_enabled=False)
+        c.tick(ctx, 100.0, self._rec_act([]), ready={"motion": True})
+        self.assertAlmostEqual(c._door_sweep_deadline, 112.0,
+                               msg="D006 关：旧行为用 tick 入口 now=100 起算")
+        holder["t"] = 120.0
+        c.tick(ctx, 110.0, self._rec_act([]), ready={"motion": True})
+        self.assertIn("预算剩 2.0s", "\n".join(ctx.logs))
+
+    # ------------------------------------------------ ⑤ 逼近前转向面对门
+    def _face_ctl(self, nav, **cfg):
+        return self._ctl(nav=nav, clock=lambda: 10.0,
+                         **self._door_cfg(**cfg))
+
+    def test_face_door_turns_180_then_approaches_with_w(self):
+        nav = FakeNavigator()
+        nav.walker = VecWalker((-12.0, 0.0), (0.0, -12.0))   # 面朝西
+        c, ctx = self._face_ctl(nav)
+        self._begin(c, ctx)
+        self.assertAlmostEqual(c._door_face_deg, 180.0, places=3)
+        self.assertFalse(c._door_faced)
+
+        rec = []
+        c.tick(ctx, 10.0, self._rec_act(rec), ready={"motion": True})
+        self.assertTrue(c._door_face_done)
+        self.assertTrue(c._door_faced)
+        self.assertTrue(c._door_swept)
+        self.assertEqual([e for e in ctx.motion.events if e[0] == "turn_deg"],
+                         [("turn_deg", 180.0)])
+        self.assertIn("全局路线：面向门转向 +180°", rec)
+        self.assertIn("门逼近前先面向门转向 +180.0° → 改用 w 正面逼近",
+                      "\n".join(ctx.logs))
+
+        rec2 = []
+        c.tick(ctx, 11.0, self._rec_act(rec2), ready={"motion": True})
+        self.assertTrue(any("逼近门 w" in s for s in rec2), rec2)
+        self.assertFalse(any("逼近门 s" in s for s in rec2),
+                         "转向后必须正面 w，绝不能再用转向前 vec_w 选 s")
+
+    def test_face_door_already_ahead_no_turn(self):
+        nav = FakeNavigator()
+        nav.walker = VecWalker((12.0, 0.0), (0.0, -12.0))    # 面朝东=门方向
+        c, ctx = self._face_ctl(nav)
+        self._begin(c, ctx)
+        self.assertLess(abs(c._door_face_deg), 35.0)
+        rec = []
+        c.tick(ctx, 10.0, self._rec_act(rec), ready={"motion": True})
+        self.assertFalse(c._door_face_done)
+        self.assertFalse(c._door_faced)
+        self.assertEqual([e for e in ctx.motion.events if e[0] == "turn_deg"], [])
+        self.assertTrue(any("逼近门 w" in s for s in rec), rec)
+
+    def test_face_door_prompt_visible_presses_f_without_turning(self):
+        nav = FakeNavigator()
+        nav.walker = VecWalker((-12.0, 0.0), (0.0, -12.0))
+        c, ctx = self._face_ctl(nav)
+        ctx._door = {"present": True, "kind": "indoor_shut", "active": False}
+        self._begin(c, ctx)
+        self.assertAlmostEqual(c._door_face_deg, 180.0, places=3)
+        c.tick(ctx, 10.0, self._rec_act([]), ready={"motion": True})
+        self.assertIn(("key_tap", "f"), ctx.inp.events)
+        self.assertTrue(c._door_pressed)
+        self.assertFalse(c._door_face_done)
+        self.assertFalse(c._door_faced)
+        self.assertEqual([e for e in ctx.motion.events if e[0] == "turn_deg"], [])
+
+    def test_face_door_d006_off_keeps_legacy_s_approach(self):
+        nav = FakeNavigator()
+        nav.walker = VecWalker((-12.0, 0.0), (0.0, -12.0))
+        c, ctx = self._face_ctl(nav, door_face_before_approach_enabled=False)
+        self._begin(c, ctx)
+        self.assertEqual(c._door_face_deg, 0.0)
+        rec = []
+        c.tick(ctx, 10.0, self._rec_act(rec), ready={"motion": True})
+        self.assertFalse(c._door_face_done)
+        self.assertFalse(c._door_faced)
+        self.assertEqual([e for e in ctx.motion.events if e[0] == "turn_deg"], [])
+        self.assertTrue(any("逼近门 s" in s for s in rec), rec)
+
+
+class FixB35NavSpeedupTests(unittest.TestCase):
+    """2026-12-07 b35 实战寻路速度优化包：持续按住、消除远距0.28s碎步、室外返程去Z字/净西移、退避清零。"""
+
+    def _ctl(self, **ov):
+        aligner = FakeAligner(obs={"ok": True, "x": 300.0, "y": 400.0, "scale": 1.0,
+                                   "score": 0.9, "mode": "global"})
+        nav = FakeNavigator()
+        nav.waypoints = [(340.0, 400.0), (420.0, 400.0)]
+        nav.goal_xy = (420.0, 400.0)
+        nav.wp_idx = 0
+        cfg = dict(
+            enabled=True, open_wait_sec=0.0, fullview_wait_sec=0.0,
+            view_retry_gap_sec=0.0, settle_sec=0.0, step_sec=1.05,
+            step_min_sec=0.28, step_slowdown_px=48.0, straight_step_sec=1.35,
+            straight_step_min_dist_px=75.0, adaptive_step_enabled=True,
+            adaptive_step_straight_lookahead_enabled=True,
+            adaptive_step_turn_deg=28.0, live_snap_enabled=False,
+            door_scan_enabled=False, map_chest_intercept=False,
+            fullview_refresh_guard_enabled=False, locate_require_fullview=False,
+            outdoor_run_reassert_enabled=False,
+        )
+        cfg.update(ov)
+        c = GlobalRouteController(
+            cfg=cfg, graph=FakeGraph(), aligner=aligner,
+            map_reader=FakeMapReader(found=True, center=(1270, 508), player_on=True),
+            q_reader=FakeQ(), navigator=nav,
+            open_map_fn=lambda _c, _a: True, close_map_fn=lambda _c, _a: True,
+        )
+        return c, FakeCtx(), nav, aligner
+
+    def test_hold_keys_release_false_keeps_holding_and_stops_on_exception(self):
+        ctx = FakeCtx()
+        _hold_keys(ctx, ["w"], 0.0, release=False)
+        self.assertIn(("move", 1, 0, False), ctx.motion.events)
+        self.assertNotIn(("stop",), ctx.motion.events)
+
+        ctx2 = FakeCtx()
+        orig_move = ctx2.motion.move
+
+        def boom(*a, **k):
+            orig_move(*a, **k)
+            raise RuntimeError("injected")
+
+        ctx2.motion.move = boom
+        with self.assertRaises(RuntimeError):
+            _hold_keys(ctx2, ["w"], 0.0, release=False)
+        self.assertIn(("stop",), ctx2.motion.events, "异常时即使 release=False 也必松键")
+
+    def test_nav_walk_continuous_holds_far_and_releases_near_or_exit(self):
+        c, ctx, nav, _al = self._ctl(
+            nav_walk_continuous_enabled=True,
+            nav_walk_continuous_slice_sec=0.50,
+            nav_walk_continuous_near_goal_px=42.0,
+        )
+        c.phase = NAV_WALK
+        c._map_open = True
+        c._target = {"id": "green1_chest_sw", "kind": "node", "xy": None}
+        c._need_goal = False
+        nav.results = [
+            {"status": "moving", "keys": ["w"], "reason": "nav"},
+            {"status": "moving", "keys": ["w"], "reason": "nav"},
+            {"status": "arrived", "keys": [], "reason": "goal_within_arrive"},
+        ]
+        calls = []
+
+        def act(_ctx, label, ready, fn=None, *a, **kw):
+            calls.append((label, fn, a, kw))
+            return True
+
+        # 第 1 拍：dist=120 > 42 → 持续按住 release=False 且 dur 切片到 0.50s
+        c.tick(ctx, 10.0, act, ready={"motion": True})
+        self.assertTrue(c._nav_holding)
+        self.assertEqual(calls[-1][3].get("release"), False)
+        self.assertAlmostEqual(calls[-1][2][2], 0.50)
+        self.assertIn("（持续）", calls[-1][0])
+
+        # 第 2 拍：移到距终点 30px <= 42px → 先松键再退回精确停走脉冲
+        c._aligner.obs["x"] = 390.0
+        c.tick(ctx, 10.6, act, ready={"motion": True})
+        self.assertIn(("stop",), ctx.motion.events)
+        self.assertFalse(c._nav_holding)
+        self.assertEqual(calls[-1][3], {})
+
+        # 再次持续后 on_state_exit 与 _close_map 必须幂等松键
+        c._nav_holding = True
+        ctx.motion.events.clear()
+        c.on_state_exit(ctx)
+        self.assertFalse(c._nav_holding)
+        self.assertIn(("stop",), ctx.motion.events)
+
+    def test_nav_walk_continuous_d006_off_and_observe_motion_dt(self):
+        c_off, ctx_off, nav_off, _ = self._ctl(nav_walk_continuous_enabled=False)
+        c_off.phase = NAV_WALK
+        c_off._map_open = True
+        c_off._target = {"id": "green1_chest_sw", "kind": "node", "xy": None}
+        c_off._need_goal = False
+        nav_off.results = [{"status": "moving", "keys": ["w"], "reason": "nav"}]
+        calls = []
+        c_off.tick(ctx_off, 10.0, lambda _c, lbl, _r, fn=None, *a, **kw: (calls.append((lbl, kw)), True)[1],
+                   ready={"motion": True})
+        self.assertFalse(c_off._nav_holding)
+        self.assertEqual(calls[-1][1], {})
+        self.assertNotIn("（持续）", calls[-1][0])
+
+        # 持续按住时 _observe_motion 按 max(hold, dt) 计真实速度，避免 0.50s 切片虚高
+        c, ctx, _nav, _ = self._ctl(move_state_use_hold_sec=True)
+        c._nav_holding = True
+        c._prev_obs_xy, c._prev_obs_at = (300.0, 400.0), 10.0
+        c._last_nav_hold_sec = 0.50
+        # 1.0s 真实间隔移动 22px → 22px/s (奔跑)，若错除 0.50s 会变 44px/s
+        c._observe_motion(ctx, {"x": 322.0, "y": 400.0}, 11.0)
+        self.assertEqual(c._move_state, "run")
+        self.assertAlmostEqual(c._run_speeds[-1], 22.0, places=1)
+
+    def test_adaptive_step_stub_exempt_and_mid_min_floor_and_d006(self):
+        class _LosGraph:
+            def __init__(self, ok=True):
+                self.ok = ok
+
+            def line_of_sight(self, _a, _b, min_clearance_px=0.0):
+                return self.ok
+
+        c, _ctx, nav, _ = self._ctl(
+            adaptive_step_lead_stub_px=20.0,
+            adaptive_step_mid_min_sec=0.50,
+        )
+        nav.graph = _LosGraph(True)
+        # 玩家在 (100, 108)，距 wp0=(108, 100) 仅 11.3px 但横向偏 8px（stub 偏角 -45° > 28°）
+        # 后续 wp1=(150, 100), wp2=(200, 100) 是笔直东向直道，开启 stub 豁免后应直走 1.35s
+        c._last_obs = {"ok": True, "x": 100.0, "y": 108.0}
+        nav.waypoints = [(108.0, 100.0), (150.0, 100.0), (200.0, 100.0)]
+        nav.goal_xy = (200.0, 100.0)
+        nav.wp_idx = 0
+        self.assertAlmostEqual(c._adaptive_step_sec({"status": "moving"}), 1.35, places=3)
+
+        # 远距拐角（LOS 不通）非末路点：保底 0.50s，不再跌成 0.28s 碎步
+        nav.graph = _LosGraph(False)
+        self.assertAlmostEqual(c._adaptive_step_sec({"status": "moving"}), 0.50, places=3)
+
+        # 近终点（dist_goal=11.3 <= 48px）：仍缩到精细 0.28s
+        nav.waypoints = [(108.0, 100.0)]
+        nav.goal_xy = (108.0, 100.0)
+        self.assertAlmostEqual(c._adaptive_step_sec({"status": "moving"}), 0.28, places=3)
+
+        # D006 关掉 stub 与 mid_min → 恢复旧行为（偏心 45° 被 break 且跌回 0.28s）
+        c_off, _, nav_off, _ = self._ctl(
+            adaptive_step_lead_stub_px=0.0,
+            adaptive_step_mid_min_sec=0.0,
+        )
+        nav_off.graph = _LosGraph(True)
+        c_off._last_obs = {"ok": True, "x": 100.0, "y": 108.0}
+        nav_off.waypoints = [(108.0, 100.0), (150.0, 100.0), (200.0, 100.0)]
+        nav_off.goal_xy = (200.0, 100.0)
+        nav_off.wp_idx = 0
+        self.assertAlmostEqual(c_off._adaptive_step_sec({"status": "moving"}), 0.28, places=3)
+
+    def test_outdoor_return_net_x_antizigzag_and_continuous_and_d006(self):
+        reader = FakeMapReader(found=True, center=(1337, 540), player_on=True)
+        c, ctx, _, _ = self._ctl(
+            exit_outdoor_net_x_progress_enabled=True,
+            exit_outdoor_dy_dead_px=18.0,
+            exit_outdoor_continuous_enabled=True,
+        )
+        c._map_reader = reader
+        c._landmark_reader = FakeLandmarkReader(found=False)
+        c._begin_exit_outdoor_walk(100.0, {"center": (1337.0, 540.0)})
+        c.phase = EXIT_OUTDOOR_WALK
+        c._exit_calib_stage = 3
+        c._exit_walker.set_vectors((-31.0, 0.0), (0.0, -25.0))
+        # 模拟前期 Z 字虚增欧氏 traveled=500px，但实际仅净西移 137px（在 x=1200, y=527，|dy|=13 <= 18）
+        c._exit_outdoor_traveled = 500.0
+        reader.center = (1200.0, 527.0)
+        calls = []
+        act = lambda _c, lbl, _r, fn=None, *a, **kw: (calls.append((lbl, list(a[1]), float(a[2]), kw)), True)[1]
+        c._tick_exit_outdoor_walk(ctx, 101.0, act, {"motion": True}, None)
+        # 必须忽略 13px 横向小偏差纯按 ["w"] 走 1.2s（持续按住），不被虚增 traveled 压成 0.6s
+        self.assertEqual(calls[-1][1], ["w"])
+        self.assertAlmostEqual(calls[-1][2], 1.2)
+        self.assertEqual(calls[-1][3].get("release"), False)
+        self.assertTrue(c._nav_holding)
+
+        # 横向偏离 22px > 18px → 切 0.6s 精细斜步并先松掉持续键
+        reader.center = (1150.0, 518.0)
+        c._tick_exit_outdoor_walk(ctx, 102.0, act, {"motion": True}, None)
+        self.assertIn(("stop",), ctx.motion.events)
+        self.assertAlmostEqual(calls[-1][2], 0.6)
+        self.assertFalse(c._nav_holding)
+        self.assertEqual(calls[-1][3], {})
+
+        # D006 全关：同条件 traveled=500 >= 610-180(430) 恢复旧 0.6s 降速与斜键
+        c_off, ctx_off, _, _ = self._ctl(
+            exit_outdoor_net_x_progress_enabled=False,
+            exit_outdoor_dy_dead_px=0.0,
+            exit_outdoor_continuous_enabled=False,
+        )
+        c_off._map_reader = FakeMapReader(found=True, center=(1200.0, 527.0), player_on=True)
+        c_off._landmark_reader = FakeLandmarkReader(found=False)
+        c_off._begin_exit_outdoor_walk(100.0, {"center": (1337.0, 540.0)})
+        c_off.phase = EXIT_OUTDOOR_WALK
+        c_off._exit_calib_stage = 3
+        c_off._exit_walker.set_vectors((-31.0, 0.0), (0.0, -25.0))
+        c_off._exit_outdoor_traveled = 500.0
+        calls_off = []
+        act_off = lambda _c, lbl, _r, fn=None, *a, **kw: (calls_off.append((lbl, list(a[1]), float(a[2]), kw)), True)[1]
+        c_off._tick_exit_outdoor_walk(ctx_off, 101.0, act_off, {"motion": True}, None)
+        self.assertAlmostEqual(calls_off[-1][2], 0.6)
+        self.assertEqual(calls_off[-1][3], {})
+
+    def test_approx_prior_count_resets_on_fallback_cooldown_and_d006(self):
+        c, _ctx, _, _ = self._ctl(approx_prior_reset_on_cooldown_enabled=True)
+        c._approx_prior_count = 5
+        c.fail_counts["locate"] = 3
+        c._after_locate_failure(100.0, "align:approx_prior_limit")
+        self.assertEqual(c.phase, FALLBACK_COOLDOWN)
+        self.assertEqual(c._approx_prior_count, 0)
+
+        c_off, _, _, _ = self._ctl(approx_prior_reset_on_cooldown_enabled=False)
+        c_off._approx_prior_count = 5
+        c_off.fail_counts["locate"] = 3
+        c_off._after_locate_failure(100.0, "align:approx_prior_limit")
+        self.assertEqual(c_off._approx_prior_count, 5, "D006 False 保留旧不清零行为")
+
+
+class FixB36JumpChestNativeOutdoorTests(unittest.TestCase):
+    """b36 五项实战升级（低矮障碍跳跃/门前家具跳跃/贴脸紫箱脚印/0.22s切片/室外图标与补步）+ D006 回退。"""
+
+    def _ctl(self, **overrides):
+        cfg = dict(config.GLOBAL_ROUTE)
+        cfg.update(
+            enabled=True, fullview_wait_sec=0.0,
+            nav_open_settle_sec=0.0, nav_open_timeout_sec=10.0,
+            step_sec=0.95, step_min_sec=0.28,
+            room_loop_enabled=False,
+            locate_require_fullview=False,
+            fullview_refresh_guard_enabled=False,
+            door_scan_enabled=False,
+            map_chest_intercept=False,
+        )
+        cfg.update(overrides)
+        align = FakeAligner(obs={"ok": True, "x": 400.0, "y": 200.0, "scale": 1.0,
+                                 "score": 0.9, "mode": "global",
+                                 "player_screen": (960.0, 540.0)})
+        nav = FakeNavigator()
+        nav.walker = types.SimpleNamespace(vec_w=(14.0, 0.0), vec_d=(0.0, 14.0))
+        ctx = FakeCtx()
+        c = GlobalRouteController(
+            cfg=cfg, graph=FakeGraph(), aligner=align,
+            map_reader=FakeMapReader(found=True, center=(960.0, 540.0), player_on=True),
+            q_reader=FakeQ(), navigator=nav,
+            open_map_fn=lambda _c, _a: True,
+            close_map_fn=lambda _c, _a: True,
+        )
+        return c, ctx, nav, align
+
+    def test_jump_move_keys_holds_direction_taps_space_and_always_stops(self):
+        from core.global_route import _jump_move_keys
+        ctx = FakeCtx()
+        _jump_move_keys(ctx, ["w", "d"], 0.01)
+        self.assertIn(("move", 1, 1, False), ctx.motion.events)
+        self.assertIn(("stop",), ctx.motion.events)
+        self.assertTrue(any(e[0] == "key_tap" and e[1] == "space" for e in ctx.inp.events), ctx.inp.events)
+
+    def test_stuck_3d_low_obstacle_jumps_along_route_until_cleared_and_d006(self):
+        import cv2, numpy as np
+        from core.global_route import _jump_move_keys
+        c, ctx, _, _ = self._ctl(stuck_jump_escape_enabled=True, stuck_jump_max_attempts=3, stuck_jump_hold_sec=0.01)
+        c._map_open = True
+        c._target = {"id": "green2_pass", "kind": "xy", "xy": (450.0, 200.0)}
+        obs = {"ok": True, "x": 400.0, "y": 200.0, "scale": 1.0, "player_screen": (960.0, 540.0)}
+        calls = []
+        act = lambda _c, lbl, _r, fn=None, *a, **kw: (calls.append((lbl, fn, a)), fn(*a, **kw) if (fn and fn is not _hold_keys and fn is not _jump_move_keys) else None, True)[2]
+        self.assertTrue(c._begin_stuck_3d_escape(ctx, 100.0, obs, act, {"motion": True}, 1.0, 0.0, "replan_level"))
+        # 注入前两帧仍见低矮障碍、第三帧越过后障碍消失 + 光流有效平移
+        low_seq = iter([
+            {"valid": True, "is_low_obstacle": True, "lower_blocked": 0.72, "upper_open": 0.65},
+            {"valid": True, "is_low_obstacle": True, "lower_blocked": 0.60, "upper_open": 0.65},
+            {"valid": True, "is_low_obstacle": False, "lower_blocked": 0.10, "upper_open": 0.80},
+        ])
+        c._low_obstacle_fn = lambda _f: next(low_seq)
+        f1 = np.zeros((180, 320, 3), dtype=np.uint8)
+        cv2.rectangle(f1, (30, 30), (120, 120), (200, 200, 200), -1)
+        f2 = np.roll(f1, 10, axis=1)
+        ctx.frame = f1
+        with mock.patch("core.global_route.measure_step_motion", return_value={"valid": True, "moved": True}):
+            c._tick_stuck_3d_escape(ctx, 101.0, act, {"motion": True}, None)
+            self.assertEqual(c.phase, STUCK_3D_ESCAPE, "跳后仍见低矮障碍应续跳直到跳出")
+            ctx.frame = f2
+            c._tick_stuck_3d_escape(ctx, 102.0, act, {"motion": True}, None)
+        self.assertEqual(c.phase, NAV_OPEN, "低矮障碍消失后必须立即收尾回 NAV_OPEN")
+        jumps = [x for x in calls if x[1] is _jump_move_keys]
+        self.assertEqual(len(jumps), 2)
+
+        # D006 False：即便前方为低矮障碍也不发跳跃，保持旧 orient→step
+        c_off, ctx_off, _, _ = self._ctl(stuck_jump_escape_enabled=False)
+        c_off._map_open = True
+        c_off._target = {"id": "green2_pass", "kind": "xy", "xy": (450.0, 200.0)}
+        calls_off = []
+        act_off = lambda _c, lbl, _r, fn=None, *a, **kw: (calls_off.append((lbl, fn)), True)[1]
+        c_off._begin_stuck_3d_escape(ctx_off, 100.0, obs, act_off, {"motion": True}, 1.0, 0.0, "replan_level")
+        c_off._low_obstacle_fn = lambda _f: {"valid": True, "is_low_obstacle": True, "lower_blocked": 0.8, "upper_open": 0.8}
+        c_off._tick_stuck_3d_escape(ctx_off, 101.0, act_off, {"motion": True}, None)
+        self.assertEqual((c_off._stuck_3d_state or {}).get("stage"), "step")
+        self.assertFalse(any(x[1] is _jump_move_keys for x in calls_off))
+
+    def test_door_low_obstacle_jump_breaks_green1_furniture_deadlock_and_d006(self):
+        from core.global_route import _jump_move_keys
+        c, ctx, _, align = self._ctl(door_stuck_jump_enabled=True, stuck_jump_hold_sec=0.01)
+        c._door_target_canvas = (453.4, 254.2)
+        c._door_faced = True
+        c._door_jump_tried = False
+        c._low_obstacle_fn = lambda _f: {"valid": True, "is_low_obstacle": True, "lower_blocked": 0.7, "upper_open": 0.7}
+        align.obs = {"ok": True, "x": 448.0, "y": 266.0, "scale": 1.0, "score": 0.9, "mode": "global"}
+        calls = []
+        act = lambda _c, lbl, _r, fn=None, *a, **kw: (calls.append((lbl, fn, a)), True)[1]
+        ok = c._door_low_obstacle_jump(ctx, act, 100.0, {"motion": True}, (443.1, 277.1))
+        self.assertTrue(ok, "门前低矮障碍跳跃距门 24.3→13.0px 应判脱困继续逼近")
+        self.assertTrue(any(x[1] is _jump_move_keys for x in calls))
+        self.assertEqual(c._door_stage, "approach")
+
+        c_off, ctx_off, _, _ = self._ctl(door_stuck_jump_enabled=False)
+        c_off._door_target_canvas = (453.4, 254.2)
+        c_off._low_obstacle_fn = lambda _f: {"valid": True, "is_low_obstacle": True}
+        self.assertFalse(c_off._door_low_obstacle_jump(ctx_off, act, 100.0, {"motion": True}, (443.1, 277.1)))
+
+    def test_q_empty_near_map_chest_triggers_chest_native_footprint_nav_and_d006(self):
+        c, ctx, _, align = self._ctl(
+            chest_q_fail_native_nav_enabled=True,
+            chest_native_nav_enabled=True,
+            chest_native_footprint_enabled=True,
+            chest_native_pitch_down_deg=26.0,
+        )
+        ctx.motion.pitch_deg = lambda deg: ctx.motion.events.append(("pitch_deg", deg))
+        c._target = {"id": "map_chest_10", "kind": "chest", "xy": (328.0, 352.0), "screen_xy": (1110.0, 595.0)}
+        c._map_open = False
+        c._complete_target(100.0, looted=False)
+        self.assertTrue(c._chest_q_fail_native_pending)
+        self.assertEqual(c.phase, NAV_OPEN)
+
+        # 重开图定位后立即点击地图紫箱图标 + 关图 + 低头俯视进入 CHEST_NATIVE
+        c._map_open = True
+        c.phase = NAV_WALK
+        align.obs = {"ok": True, "x": 324.0, "y": 348.0, "scale": 1.0,
+                     "score": 0.9, "mode": "global", "player_screen": (1106.0, 591.0)}
+        calls = []
+        act = lambda _c, lbl, _r, fn=None, *a, **kw: (calls.append((lbl, fn, a)), fn(*a, **kw) if fn else None, True)[2]
+        c.tick(ctx, 101.0, act, {"motion": True, "nav_map": True})
+        self.assertEqual(c.phase, CHEST_NATIVE)
+        self.assertFalse(c._chest_q_fail_native_pending)
+        self.assertTrue(any("点击宝箱原生导航" in x[0] for x in calls), calls)
+        self.assertIn(("pitch_deg", 26.0), ctx.motion.events)
+
+        # D006 False：Q 空扫重试走旧 NAV_WALK，不设 pending
+        c_off, _, _, _ = self._ctl(chest_q_fail_native_nav_enabled=False, chest_native_nav_enabled=True)
+        c_off._target = {"id": "map_chest_10", "kind": "chest", "xy": (328.0, 352.0), "screen_xy": (1110.0, 595.0)}
+        c_off._map_open = False
+        c_off._complete_target(100.0, looted=False)
+        self.assertFalse(c_off._chest_q_fail_native_pending)
+
+    def test_nav_walk_continuous_straight_single_key_uses_030_and_diagonal_keeps_022(self):
+        """b38：纯单键远距直道用 0.30s 切片，斜向/换向仍用 0.22s。"""
+        c, ctx, nav, align = self._ctl(
+            nav_walk_continuous_enabled=True,
+            nav_walk_continuous_slice_sec=0.22,
+            nav_walk_continuous_straight_slice_sec=0.30,
+            nav_walk_continuous_near_goal_px=42.0,
+        )
+        c.phase = NAV_WALK
+        c._map_open = True
+        c._need_goal = False
+        c._target = {"id": "g1", "kind": "xy", "xy": (600.0, 200.0)}
+        nav.waypoints = [(400.0, 200.0), (500.0, 200.0), (600.0, 200.0)]
+        nav.goal_xy = (600.0, 200.0)
+        align.obs = {"ok": True, "x": 400.0, "y": 200.0, "scale": 1.0,
+                     "score": 0.9, "mode": "global"}
+        nav.results = [{"status": "moving", "keys": ["w"], "reason": "ok"}]
+        calls = []
+        act = lambda _c, lbl, _r, fn=None, *a, **kw: (calls.append((float(a[2]), kw)), True)[1]
+        c.tick(ctx, 100.0, act, {"motion": True, "nav_map": True})
+        self.assertAlmostEqual(calls[-1][0], 0.30, msg="单键远距直道应放宽到 0.30s")
+
+        # 斜向 W+D（换向）仍按 0.22s，避免 b36 已消掉的走廊 S 弯回归。
+        nav.results = [{"status": "moving", "keys": ["w", "d"], "reason": "ok"}]
+        c.tick(ctx, 100.5, act, {"motion": True, "nav_map": True})
+        self.assertAlmostEqual(calls[-1][0], 0.22, msg="斜向/换向必须保持 0.22s")
+
+    def test_nav_walk_continuous_slice_default_022_and_crisp_cap(self):
+        self.assertAlmostEqual(float(config.GLOBAL_ROUTE["nav_walk_continuous_slice_sec"]), 0.22)
+        self.assertAlmostEqual(
+            float(config.GLOBAL_ROUTE["nav_walk_continuous_straight_slice_sec"]), 0.30)
+        c, ctx, nav, align = self._ctl(
+            nav_walk_continuous_enabled=True,
+            nav_walk_continuous_straight_slice_sec=0.0,
+            nav_walk_continuous_near_goal_px=42.0)
+        self.assertAlmostEqual(c.nav_walk_continuous_slice_sec, 0.22)
+        c._map_open = True
+        c.phase = NAV_WALK
+        c._need_goal = False
+        c._target = {"id": "g1", "kind": "xy", "xy": (600.0, 200.0)}
+        nav.waypoints = [(400.0, 200.0), (500.0, 200.0), (600.0, 200.0)]
+        nav.goal_xy = (600.0, 200.0)
+        nav.results = [{"status": "moving", "keys": ["w"], "reason": "ok"}]
+        align.obs = {"ok": True, "x": 400.0, "y": 200.0, "scale": 1.0, "score": 0.9, "mode": "global"}
+        calls = []
+        act = lambda _c, lbl, _r, fn=None, *a, **kw: (calls.append((float(a[2]), kw)), True)[1]
+        c.tick(ctx, 100.0, act, {"motion": True, "nav_map": True})
+        self.assertAlmostEqual(calls[-1][0], 0.22)
+        self.assertEqual(calls[-1][1].get("release"), False)
+
+    def test_outdoor_confirm_icon_check_toggles_walk_and_skips_running(self):
+        # 走路图标（running=False）：开室外图前即在关图态切奔跑，避免开图吞右键
+        c_walk, ctx_w, _, _ = self._ctl(outdoor_run_icon_check_enabled=True, outdoor_run_reassert_enabled=True)
+        c_walk._run_icon_reader = types.SimpleNamespace(read=lambda _f: {"present": True, "running": False})
+        c_walk.phase = EXIT_OUTDOOR_CONFIRM
+        c_walk._map_open = False
+        c_walk._exit_confirm_t0 = 100.0
+        toggles_w = []
+        act_w = lambda _c, lbl, _r, fn=None, *a, **kw: (toggles_w.append(lbl), True)[1]
+        c_walk._tick_exit_outdoor_confirm(ctx_w, 101.0, act_w, {"motion": True, "nav_map": True}, None)
+        self.assertTrue(any("室外返程重断言奔跑态" in s for s in toggles_w), toggles_w)
+        self.assertTrue(c_walk._outdoor_run_reasserted)
+
+        # 奔跑图标（running=True）：标记已奔跑并拦截后续盲点右键
+        c_run, ctx_r, _, _ = self._ctl(outdoor_run_icon_check_enabled=True, outdoor_run_reassert_enabled=True)
+        c_run._run_icon_reader = types.SimpleNamespace(read=lambda _f: {"present": True, "running": True})
+        c_run.phase = EXIT_OUTDOOR_CONFIRM
+        c_run._map_open = False
+        c_run._exit_confirm_t0 = 100.0
+        toggles_r = []
+        act_r = lambda _c, lbl, _r, fn=None, *a, **kw: (toggles_r.append(lbl), True)[1]
+        c_run._tick_exit_outdoor_confirm(ctx_r, 101.0, act_r, {"motion": True, "nav_map": True}, None)
+        self.assertTrue(c_run._outdoor_run_verified_running)
+        self.assertFalse(c_run._maybe_reassert_outdoor_run(ctx_r, 102.0, act_r, {"motion": True}))
+        self.assertFalse(any("室外返程重断言奔跑态" in s for s in toggles_r), toggles_r)
+
+    def test_outdoor_extra_max_steps_prevents_early_map_close_and_d006(self):
+        # 无地标且玩家圆点仍在时，第 7 步在 extra_max=14 下不得提前关图；D006=6 时第 7 步关图
+        for extra_cap, expect_close in ((14, False), (6, True)):
+            c, ctx, _, _ = self._ctl(
+                exit_outdoor_extra_max_steps=extra_cap,
+                exit_outdoor_net_x_progress_enabled=True,
+                outdoor_run_reassert_enabled=False,
+            )
+            c._map_reader = FakeMapReader(found=True, center=(680.0, 538.0), player_on=True)
+            c._landmark_reader = FakeLandmarkReader(found=False)
+            c._begin_exit_outdoor_walk(100.0, {"center": (1368.0, 540.0)})
+            c.phase = EXIT_OUTDOOR_WALK
+            c._map_open = True
+            c._exit_calib_stage = 3
+            c._exit_walker.set_vectors((-15.0, 0.0), (0.0, -15.0))
+            c._exit_outdoor_extra = 6
+            act = lambda _c, lbl, _r, fn=None, *a, **kw: True
+            c._tick_exit_outdoor_walk(ctx, 101.0, act, {"motion": True}, None)
+            if expect_close:
+                self.assertEqual(c.phase, EXIT_SUBMIT_WAIT)
+            else:
+                self.assertEqual(c.phase, EXIT_OUTDOOR_WALK)
+
+
+class _TreeBlockAct:
+    """b47：圣诞树挡路仿真 Actor（屏幕坐标）。
+
+    实测：从 (1368,540) 向西按 w 走到 x=1189 后，被圣诞树 + 礼物堆挡住不动；
+    其它方向照常按实测向量平移（vec_w=(-25,0) / vec_d=(-5,-26)）。
+    """
+
+    VEC = {"w": (-25.0, 0.0), "s": (25.0, 0.0), "d": (-5.0, -26.0), "a": (5.0, 26.0)}
+
+    def __init__(self, reader, hide_below_x=None):
+        self.reader = reader
+        self.hide_below_x = hide_below_x
+        self.labels = []
+
+    def __call__(self, ctx, label, ready, fn=None, *args, **kwargs):
+        self.labels.append(label)
+        if fn is _hold_keys:
+            keys, dur = list(args[1]), float(args[2])
+            k = dur / 0.6
+            dx = sum(self.VEC.get(x, (0.0, 0.0))[0] for x in keys) * k
+            dy = sum(self.VEC.get(x, (0.0, 0.0))[1] for x in keys) * k
+            x, y = self.reader.center
+            nx, ny = x + dx, y + dy
+            # 树墙：试图从中线（y∈[450,600]）横穿 x=1189 的向西步被挡（其它方向能走）
+            if (dx < -1.0 and abs(dy) < 10.0 and x >= 1189.0 and nx < 1189.0
+                    and 450.0 <= ny <= 600.0):
+                nx, ny = x, y
+            self.reader.center = (nx, ny)
+            if self.hide_below_x is not None and nx <= self.hide_below_x:
+                self.reader.player_on = False
+        elif fn is not None:
+            fn(*args, **kwargs)
+        return True
+
+
+class B47OutdoorDetourTests(unittest.TestCase):
+    """2026-12-20 b47：室外返程无地标屏幕坐标「圣诞树卡死 → 直角三角形绕行」+ D006。
+
+    真机证据：journal_20261220_184330.log 18:53:25~18:54:55 —— 出楼后屏幕 x 1368→1189，
+    w 62 拍零位移，90s 超时 → Submit 等待超时 → 回 EXIT_OUTDOOR_WALK 死循环。
+    """
+
+    def _ctl(self, **over):
+        cfg = dict(
+            enabled=True, open_wait_sec=0.0, fullview_wait_sec=0.0,
+            view_retry_gap_sec=0.0, settle_sec=0.0, step_sec=1.05,
+            step_min_sec=0.28, live_snap_enabled=False,
+            door_scan_enabled=False, map_chest_intercept=False,
+            fullview_refresh_guard_enabled=False, locate_require_fullview=False,
+            outdoor_run_reassert_enabled=False,
+            exit_outdoor_max_steps=80, exit_outdoor_max_sec=90.0,
+            exit_outdoor_step_sec=1.2, exit_outdoor_near_step_sec=0.6,
+            exit_outdoor_dy_dead_px=18.0,
+            exit_outdoor_continuous_enabled=True,
+            exit_outdoor_net_x_progress_enabled=True,
+            exit_outdoor_detour_enabled=True,
+            exit_outdoor_detour_stuck_n=2,
+            exit_outdoor_detour_lift_px=170.0,
+            exit_outdoor_detour_span_px=280.0,
+            exit_outdoor_detour_tol_px=20.0,
+            exit_outdoor_detour_max_ticks=36,
+            exit_outdoor_detour_step_sec=0.6,
+            exit_outdoor_detour_bypass_px=120.0,
+            exit_outdoor_detour_min_y=230.0,
+        )
+        cfg.update(over)
+        ctx = FakeCtx()
+        c = GlobalRouteController(
+            cfg=cfg, graph=FakeGraph(), aligner=FakeAligner(),
+            map_reader=FakeMapReader(found=True, center=(1368.0, 540.0), player_on=True),
+            q_reader=FakeQ(), navigator=FakeNavigator(),
+            open_map_fn=lambda _c, _a: True, close_map_fn=lambda _c, _a: True,
+            landmark_reader=FakeLandmarkReader(found=False),
+            panel_reader=FakePanelReader(False),
+            clock=lambda: 100.0, log=ctx.log)
+        return c, ctx
+
+    def _arm(self, c, center=(1189.0, 525.0), start=(1368.0, 540.0)):
+        c._begin_exit_outdoor_walk(100.0, {"center": start})
+        c.phase = EXIT_OUTDOOR_WALK
+        c._map_open = True
+        c._exit_calib_stage = 3
+        c._exit_walker.set_vectors((-25.0, 0.0), (-5.0, -26.0))
+        c._map_reader.center = center
+        c._map_reader.player_on = True
+
+    def test_detour_state_machine_lift_cross_drop_then_resume(self):
+        c, ctx = self._ctl()
+        c._exit_outdoor_start_y = 540.0
+        c._od_detour_reset()
+        self.assertIsNone(c._od_detour_update((1189.0, 525.0)))
+        self.assertIsNone(c._od_detour_update((1189.0, 525.0)))
+        r = c._od_detour_update((1189.0, 525.0))     # stuck=2 → 触发绕行
+        self.assertIsNotNone(r)
+        dx, dy, tag = r
+        self.assertEqual((dx, dy), (0.0, -170.0), "先向上抬升 170px（屏幕 y 减小）")
+        self.assertIn("抬升", tag)
+        self.assertEqual(c._od_detour_state, "lift")
+        # 抬到 355 → 转「横穿」：dx=-30 向西
+        dx, dy, tag = c._od_detour_update((1189.0, 355.0))
+        self.assertEqual((dx, dy), (-30.0, 0.0))
+        self.assertIn("横穿", tag)
+        # 还在横穿
+        dx, dy, tag = c._od_detour_update((1100.0, 355.0))
+        self.assertEqual((dx, dy), (-30.0, 0.0))
+        dx, dy, tag = c._od_detour_update((959.0, 355.0))
+        self.assertEqual((dx, dy), (-30.0, 0.0), "280px 跨度：959 仍在横穿（目标 1189-280=909）")
+        # 越过 1189-280=909 → 转「回落」到 start_y=540
+        dx, dy, tag = c._od_detour_update((909.0, 355.0))
+        self.assertEqual(dx, -30.0)
+        self.assertAlmostEqual(dy, 185.0, places=1)
+        self.assertIn("回落", tag)
+        # 落到中线 → 结束绕行，交还直走逻辑
+        self.assertIsNone(c._od_detour_update((909.0, 540.0)))
+        self.assertEqual(c._od_detour_state, "")
+
+    def test_detour_drop_blocked_keeps_crossing_west(self):
+        """回落时又撞到树西缘（实测 x≈959 处 y≈486 仍被占）→ 继续向西 80px 再回落。"""
+        c, ctx = self._ctl()
+        c._exit_outdoor_start_y = 540.0
+        c._od_detour_reset()
+        c._od_detour_update((1189.0, 525.0))
+        c._od_detour_update((1189.0, 525.0))
+        c._od_detour_update((1189.0, 525.0))          # 触发 lift
+        c._od_detour_update((1189.0, 355.0))          # → cross
+        c._od_detour_update((909.0, 355.0))           # → drop
+        dx, dy, tag = c._od_detour_update((909.0, 490.0))   # 下落到 490 被挡（位移 135 不算 stall）
+        self.assertIn("回落", tag)
+        c._od_detour_update((909.0, 490.0))           # stall=1
+        r = c._od_detour_update((909.0, 490.0))       # stall=2 → 继续横穿
+        self.assertIsNotNone(r)
+        dx, dy, tag = r
+        self.assertEqual((dx, dy), (-30.0, 0.0))
+        self.assertIn("横穿", tag)
+        self.assertEqual(c._od_detour_state, "cross")
+        self.assertAlmostEqual(c._od_detour_goal_x, 829.0, places=1)
+        self.assertTrue(any("回落被挡" in s for s in ctx.logs), ctx.logs)
+        # 横穿到 829 → 再回落、落地结束
+        dx, dy, tag = c._od_detour_update((829.0, 490.0))
+        self.assertIn("回落", tag)
+        self.assertIsNone(c._od_detour_update((829.0, 540.0)))
+        self.assertEqual(c._od_detour_state, "")
+
+    def test_detour_lift_blocked_flips_direction_once_then_gives_up(self):
+        c, ctx = self._ctl()
+        c._exit_outdoor_start_y = 540.0
+        c._od_detour_reset()
+        c._od_detour_update((1189.0, 525.0))
+        c._od_detour_update((1189.0, 525.0))
+        c._od_detour_update((1189.0, 525.0))          # 触发 lift（向上）
+        c._od_detour_update((1189.0, 525.0))          # 不动 stall=1
+        r = c._od_detour_update((1189.0, 525.0))      # stall=2 → 翻向下
+        self.assertIsNotNone(r)
+        dx, dy, tag = r
+        self.assertEqual(dx, 0.0)
+        self.assertAlmostEqual(dy, 170.0, places=1, msg="翻向后改为向下抬升到 695")
+        self.assertEqual(c._od_detour_flips, 1)
+        self.assertIn("抬升", tag)
+        c._od_detour_update((1189.0, 525.0))
+        r2 = c._od_detour_update((1189.0, 525.0))     # 两向都被挡 → 放弃绕行
+        self.assertIsNone(r2)
+        self.assertEqual(c._od_detour_state, "")
+        self.assertTrue(any("两向都被挡" in s for s in ctx.logs), ctx.logs)
+
+    def test_detour_cross_blocked_lifts_more(self):
+        c, ctx = self._ctl()
+        c._exit_outdoor_start_y = 540.0
+        c._od_detour_reset()
+        c._od_detour_update((1189.0, 525.0))
+        c._od_detour_update((1189.0, 525.0))
+        c._od_detour_update((1189.0, 525.0))          # 触发
+        c._od_detour_update((1189.0, 355.0))          # → cross
+        c._od_detour_update((1100.0, 355.0))          # 横穿中
+        c._od_detour_update((1100.0, 355.0))          # 不动 stall=1
+        r = c._od_detour_update((1100.0, 355.0))      # stall=2 → 继续抬升 80px
+        self.assertIsNotNone(r)
+        dx, dy, tag = r
+        self.assertEqual(dx, 0.0)
+        self.assertAlmostEqual(dy, -80.0, places=1)
+        self.assertAlmostEqual(c._od_detour_goal_y, 275.0, places=1)
+        self.assertEqual(c._od_detour_state, "lift")
+
+    def test_detour_cross_blocked_after_bypass_drops_directly(self):
+        """b48：横穿被挡且已西移 ≥ bypass_px（撞左墙，树已绕过）→ 直接回落，不再往上抬。
+
+        第 3 局真机（journal_20261220_192121.log 19:47:57~19:48:15）：横穿被挡在 x≈1006 后
+        仍「继续抬升 80px」→ y≈194 → 再抬到 y≈160（地图上沿把玩家圆点裁掉 → 读不到 player）。
+        """
+        c, ctx = self._ctl()
+        c._exit_outdoor_start_y = 540.0
+        c._od_detour_reset()
+        c._od_detour_update((1189.0, 525.0))
+        c._od_detour_update((1189.0, 525.0))
+        c._od_detour_update((1189.0, 525.0))          # 触发 lift
+        c._od_detour_update((1189.0, 355.0))          # → cross
+        c._od_detour_update((1100.0, 355.0))          # 横穿中
+        c._od_detour_update((1000.0, 355.0))          # 横穿中（已西移 189px）
+        c._od_detour_update((1000.0, 355.0))          # stall=1
+        r = c._od_detour_update((1000.0, 355.0))      # stall=2 → 直接回落
+        self.assertIsNotNone(r)
+        dx, dy, tag = r
+        self.assertEqual(dx, -30.0)
+        self.assertAlmostEqual(dy, 185.0, places=1)   # 540 - 355
+        self.assertIn("回落", tag)
+        self.assertEqual(c._od_detour_state, "drop")
+        self.assertTrue(any("直接回落" in s for s in ctx.logs), ctx.logs)
+        # 回落到位 → 结束绕行
+        self.assertIsNone(c._od_detour_update((1000.0, 540.0)))
+        self.assertEqual(c._od_detour_state, "")
+
+    def test_detour_lift_goal_clamped_to_min_y(self):
+        """b48：连续「横穿被挡」继续抬升时，目标屏幕 y 不低于 min_y（230）防被带到地图上沿。"""
+        c, ctx = self._ctl()
+        c._exit_outdoor_start_y = 540.0
+        c._od_detour_reset()
+        c._od_detour_update((1189.0, 525.0))
+        c._od_detour_update((1189.0, 525.0))
+        c._od_detour_update((1189.0, 525.0))          # 触发 lift
+        c._od_detour_update((1189.0, 355.0))          # → cross
+        c._od_detour_update((1150.0, 355.0))          # 只西移 39px（< bypass 120）
+        c._od_detour_update((1150.0, 355.0))          # stall=1
+        r = c._od_detour_update((1150.0, 355.0))      # stall=2 → 仍按旧法继续抬到 275
+        self.assertEqual(c._od_detour_state, "lift")
+        self.assertAlmostEqual(c._od_detour_goal_y, 275.0, places=1)
+        c._od_detour_update((1150.0, 275.0))          # 到 275 → cross
+        c._od_detour_update((1150.0, 275.0))          # stall=1
+        r = c._od_detour_update((1150.0, 275.0))      # stall=2 → 275-80=195 → 夹到 230
+        self.assertIsNotNone(r)
+        self.assertAlmostEqual(c._od_detour_goal_y, 230.0, places=1)
+        self.assertEqual(c._od_detour_state, "lift")
+        self.assertAlmostEqual(r[1], -45.0, places=1)
+
+    def test_detour_max_ticks_gives_up(self):
+        c, ctx = self._ctl(exit_outdoor_detour_max_ticks=4)
+        c._exit_outdoor_start_y = 540.0
+        c._od_detour_reset()
+        c._od_detour_update((1189.0, 525.0))
+        c._od_detour_update((1189.0, 525.0))
+        c._od_detour_update((1189.0, 525.0))          # 触发 ticks=1
+        c._od_detour_update((1189.0, 525.0))          # 2
+        c._od_detour_update((1189.0, 525.0))          # 3
+        c._od_detour_update((1189.0, 525.0))          # 4
+        r = c._od_detour_update((1189.0, 525.0))      # ticks=5 > 4 → 停绕
+        self.assertIsNone(r)
+        self.assertEqual(c._od_detour_state, "")
+        self.assertTrue(any("拍数耗尽" in s for s in ctx.logs), ctx.logs)
+
+    def test_detour_through_tick_reaches_prep_room(self):
+        c, ctx = self._ctl()
+        self._arm(c)
+        act = _TreeBlockAct(c._map_reader, hide_below_x=630.0)
+        t = 100.5
+        for _ in range(120):
+            if c.phase != EXIT_OUTDOOR_WALK:
+                break
+            c._tick_exit_outdoor_walk(ctx, t, act, {"motion": True}, None)
+            t += 0.5
+        self.assertEqual(c.phase, EXIT_SUBMIT_WAIT,
+                         "b47 绕树后应走回准备房间交 Submit 等待")
+        self.assertTrue(any("b47绕行" in s for s in act.labels), act.labels[:30])
+        self.assertTrue(any("抬升" in s for s in act.labels), act.labels[:30])
+        self.assertTrue(any("横穿" in s for s in act.labels))
+        self.assertTrue(any("回落" in s for s in act.labels))
+        self.assertTrue(any("室外返程卡滞" in s for s in ctx.logs), ctx.logs)
+        self.assertLessEqual(c._map_reader.center[0], 630.0)
+
+    def test_detour_disabled_falls_back_to_old_stuck_loop(self):
+        c, ctx = self._ctl(exit_outdoor_detour_enabled=False)
+        self._arm(c)
+        act = _TreeBlockAct(c._map_reader)
+        for i in range(30):
+            c._tick_exit_outdoor_walk(ctx, 100.5 + i * 0.5, act, {"motion": True}, None)
+        self.assertEqual(c.phase, EXIT_OUTDOOR_WALK, "D006 关闭：旧行为应仍卡在 EXIT_OUTDOOR_WALK")
+        self.assertFalse(any("b47" in s for s in act.labels))
+        self.assertAlmostEqual(c._map_reader.center[0], 1189.0, delta=1.0)
+
+
+class _BlindSweepAct:
+    """盲扫动作桩：只让 `movable` 里的方向按键产生位移（默认仅 'a'）。"""
+
+    def __init__(self, reader, movable=("a",), step_px=20.0, dx=-1.0):
+        self.reader = reader
+        self.movable = tuple(movable)
+        self.step_px = float(step_px)
+        self.dx = float(dx)
+        self.labels = []
+        self.calls = []
+
+    def __call__(self, ctx, label, ready, fn=None, *args, **kwargs):
+        self.labels.append(label)
+        self.calls.append(label)
+        if fn is _hold_keys:
+            keys = list(args[1])
+            if "+".join(keys) in self.movable:
+                x, y = self.reader.center
+                self.reader.center = (x + self.dx * self.step_px, y)
+            return True
+        if fn is not None:
+            fn(*args, **kwargs)
+        return True
+
+
+class B49IndoorBlindSweepTests(unittest.TestCase):
+    """2026-12-20 b49：室内角落同点连环卡死 → 关图盲扫八向 + 地图实测位移（D006 可回退）。
+
+    真机证据（journal_20261220_200632.log 第 3 局）：20:29:16 起卡在室内 (384,279)
+    斜纹块右下角小口袋（可达集仅 15×11px：x∈[370,385],y∈[269,280]）；旧
+    `STUCK_3D_ESCAPE` 前探只靠光流判 moved（假阳性）→ 回 NAV 读数仍同点 →
+    13 次 same_spot_turn ±90° 交替不动 → 锚点逐个跳过 → 0 开箱 → 倒计时耗尽「迷失」。
+    """
+
+    def _ctl(self, **over):
+        cfg = dict(config_overrides)
+        cfg.update(dict(
+            live_snap_enabled=False, door_scan_enabled=False,
+            door_check_radius_px=35.0, door_cooldown_sec=0.0,
+            stuck_replan_sec=4.0, stuck_replan_px=5.0, stuck_replan_max=3,
+            stuck_box_sec=0.0, stuck_side_step_sec=0.0,
+            stuck_obstacle_radius_px=0.0,
+            stuck_3d_escape_enabled=True, stuck_3d_trigger_replan=2,
+            stuck_3d_narrow_escalate=True, stuck_3d_same_spot_px=24.0,
+            stuck_3d_max_probes=3, stuck_3d_step_sec=0.0,
+            stuck_3d_backoff_sec=0.0, stuck_3d_timeout_sec=10.0,
+            stuck_3d_door_check_enabled=False,
+            same_spot_turn_escape_enabled=True,
+            stuck_blind_sweep_enabled=True,
+            stuck_blind_sweep_hold_sec=0.9,
+            stuck_blind_sweep_min_px=8.0,
+            stuck_blind_sweep_cooldown_sec=25.0,
+        ))
+        cfg.update(over)
+        ctx = FakeCtx()
+        reader = FakeMapReader(found=True, center=(384.0, 279.0), player_on=True)
+        c = GlobalRouteController(
+            cfg=cfg, graph=FakeGraph(), aligner=FakeAligner(), map_reader=reader,
+            q_reader=FakeQ(), navigator=FakeNavigator(),
+            open_map_fn=lambda _c, _a: True, close_map_fn=lambda _c, _a: True,
+            clock=lambda: 100.0, log=ctx.log)
+        return c, ctx, reader
+
+    @staticmethod
+    def _obs(reader):
+        return {"ok": True, "x": float(reader.center[0]),
+                "y": float(reader.center[1]), "scale": 1.0}
+
+    def _arm(self, c):
+        c.phase = NAV_WALK
+        c._map_open = True
+        c._target = {"id": "green2_pass", "kind": "xy", "xy": (555.0, 225.0)}
+        c._stuck_anchor = None
+        c._stuck_since = 0.0
+
+    def test_config_defaults_b49(self):
+        g = config.GLOBAL_ROUTE
+        self.assertIs(g["stuck_blind_sweep_enabled"], True)
+        self.assertAlmostEqual(float(g["stuck_blind_sweep_hold_sec"]), 0.9, places=3)
+        self.assertAlmostEqual(float(g["stuck_blind_sweep_min_px"]), 8.0, places=3)
+        self.assertAlmostEqual(float(g["stuck_blind_sweep_cooldown_sec"]), 25.0, places=3)
+
+    def test_blind_sweep_starts_on_replan_level_and_succeeds_on_map_displacement(self):
+        from core import global_route as gr
+        c, ctx, reader = self._ctl()
+        self._arm(c)
+        act = _BlindSweepAct(reader, movable=("a",), step_px=20.0)
+        obs = self._obs(reader)
+        ready = {"motion": True}
+        self.assertFalse(c._maybe_replan_stuck(ctx, 100.0, obs, act, ready))
+        self.assertTrue(c._maybe_replan_stuck(ctx, 104.5, obs, act, ready))   # replan 1
+        self.assertIsNone(c._blind_sweep, "第 1 次重规划仍走旧「后退+侧移」不升级")
+        with mock.patch.object(gr, "compute_map_open_direction",
+                               lambda *a, **k: {"ok": False}):
+            self.assertTrue(c._maybe_replan_stuck(ctx, 109.0, obs, act, ready))
+        sw = c._blind_sweep
+        self.assertIsInstance(sw, dict, "第 2 次重规划 → 应进入盲扫脱困")
+        self.assertEqual(sw["origin"], (384.0, 279.0))
+        self.assertEqual(c.phase, NAV_WALK, "盲扫全程留在 NAV_WALK（地图保持开着，靠下一拍 _locate 读坐标）")
+        self.assertTrue(c._map_open)
+        self.assertTrue(any("盲扫脱困 s 0.90s（第 1/8 向）" in s for s in act.labels), act.labels)
+        self.assertTrue(any("盲扫脱困" in s for s in ctx.logs), ctx.logs)
+        # 方向 s 被挡 → 地图坐标没变 → 试第 2 向 a（能走 20px）
+        self.assertTrue(c._maybe_replan_stuck(ctx, 110.0, self._obs(reader), act, ready))
+        self.assertTrue(any("盲扫脱困 a 0.90s（第 2/8 向）" in s for s in act.labels), act.labels)
+        self.assertEqual(reader.center, (364.0, 279.0))
+        self.assertEqual(c.phase, NAV_WALK)
+        # 下一拍读到 (364,279)：位移 20px ≥ 8px → 脱困成功、清卡死计数、重规划原目标
+        self.assertTrue(c._maybe_replan_stuck(ctx, 111.0, self._obs(reader), act, ready))
+        self.assertIsNone(c._blind_sweep)
+        self.assertEqual(c._stuck_replans, 0)
+        self.assertIsNone(c._last_stuck_skip_xy)
+        self.assertTrue(c._need_goal)
+        self.assertIn("盲扫脱困成功", "\n".join(ctx.logs))
+
+    def test_blind_sweep_ignores_tiny_jitter(self):
+        """位移 5px（< min_px 8px）不算脱困，继续扫下一向。"""
+        from core import global_route as gr
+        c, ctx, reader = self._ctl()
+        self._arm(c)
+        act = _BlindSweepAct(reader, movable=("s",), step_px=5.0)
+        obs = self._obs(reader)
+        ready = {"motion": True}
+        c._maybe_replan_stuck(ctx, 100.0, obs, act, ready)
+        c._maybe_replan_stuck(ctx, 104.5, obs, act, ready)
+        with mock.patch.object(gr, "compute_map_open_direction",
+                               lambda *a, **k: {"ok": False}):
+            self.assertTrue(c._maybe_replan_stuck(ctx, 109.0, obs, act, ready))
+        self.assertIsNotNone(c._blind_sweep)
+        self.assertTrue(c._maybe_replan_stuck(ctx, 110.0, self._obs(reader), act, ready))
+        self.assertIsNotNone(c._blind_sweep, "5px 抖动不算脱困，继续盲扫")
+        self.assertTrue(any("盲扫脱困 a 0.90s（第 2/8 向）" in s for s in act.labels), act.labels)
+        self.assertNotIn("盲扫脱困成功", "\n".join(ctx.logs))
+
+    def test_blind_sweep_exhausted_falls_back_to_stuck_3d_escape(self):
+        from core import global_route as gr
+        c, ctx, reader = self._ctl()
+        self._arm(c)
+        act = _BlindSweepAct(reader, movable=(), step_px=0.0)   # 8 向全被挡
+        ready = {"motion": True}
+        obs = self._obs(reader)
+        self.assertFalse(c._maybe_replan_stuck(ctx, 100.0, obs, act, ready))
+        self.assertTrue(c._maybe_replan_stuck(ctx, 104.5, obs, act, ready))
+        with mock.patch.object(gr, "compute_map_open_direction",
+                               lambda *a, **k: {"ok": False}):
+            self.assertTrue(c._maybe_replan_stuck(ctx, 109.0, obs, act, ready))
+            self.assertIsNotNone(c._blind_sweep)
+            t = 110.0
+            for _ in range(8):
+                c._maybe_replan_stuck(ctx, t, self._obs(reader), act, ready)
+                t += 1.0
+            self.assertIsNone(c._blind_sweep, "8 向全试完应收尾")
+            self.assertIn("盲扫脱困结束", "\n".join(ctx.logs))
+            self.assertLessEqual(c._stuck_replans, 1)
+            # 冷却期内下一轮卡死不再进盲扫 → 交回旧 STUCK_3D_ESCAPE（phase 切换）
+            self.assertFalse(c._maybe_replan_stuck(ctx, t, self._obs(reader), act, ready))
+            self.assertTrue(c._maybe_replan_stuck(ctx, t + 4.5, self._obs(reader), act, ready))
+            self.assertEqual(c.phase, STUCK_3D_ESCAPE)
+
+    def test_blind_sweep_disabled_restores_old_3d_escape(self):
+        from core import global_route as gr
+        c, ctx, reader = self._ctl(stuck_blind_sweep_enabled=False)
+        self._arm(c)
+        act = _BlindSweepAct(reader, movable=("a",), step_px=20.0)
+        obs = self._obs(reader)
+        ready = {"motion": True}
+        self.assertFalse(c._maybe_replan_stuck(ctx, 100.0, obs, act, ready))
+        self.assertTrue(c._maybe_replan_stuck(ctx, 104.5, obs, act, ready))
+        with mock.patch.object(gr, "compute_map_open_direction",
+                               lambda *a, **k: {"ok": False}):
+            self.assertTrue(c._maybe_replan_stuck(ctx, 109.0, obs, act, ready))
+        self.assertIsNone(c._blind_sweep)
+        self.assertEqual(c.phase, STUCK_3D_ESCAPE, "D006 关 → 逐字节旧 STUCK_3D_ESCAPE")
+        self.assertFalse(any("盲扫脱困" in s for s in act.labels + ctx.logs))
 
 
 if __name__ == "__main__":

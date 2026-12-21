@@ -49,8 +49,9 @@ import os
 import sys
 import threading
 import time
+import traceback
 import types
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -63,11 +64,28 @@ from app.journal_adapters import (
     JournalResolutionError,
     JournalWindowLost,
 )
-from config.schema import EngineConfig
+from config.schema import (
+    DEFAULT_LOADOUT_ITEMS,
+    EngineConfig,
+    normalize_journal_map,
+    normalize_journal_role,
+    normalize_loadout_items,
+    normalize_map_difficulty,
+    normalize_run_key,
+)
 from core.enums import ErrorCode, TaskFinishReason
+from core.models import Point
 from core.resources import resource_root
 from input.windows_sendinput import ForegroundLostError, WindowsSendInput
 from tasks.base import AutomationTask, TaskControl
+from tasks.journal_daily import JournalDailyRoutine
+from tasks.login_lobby_task import LoginLobbyTask
+from tasks.login_routine import LoginRoutineRunner
+from tasks.mode_entry import ensure_mode_entry
+from tasks.ui_automation import UiAutomation
+from tasks.chapter_sell import ChapterSellRunner, ChapterSellSettings
+from vision.ocr import RapidOcrEngine
+from vision.ui_text import normalize_ui_text
 
 
 # --------------------------------------------------------------------------
@@ -75,20 +93,96 @@ from tasks.base import AutomationTask, TaskControl
 # --------------------------------------------------------------------------
 _STAGES = ("observe", "dry_run", "short", "limited", "normal")
 _DEFAULT_JOURNAL = {
-    "sec": 540.0,
+    "sec": 0.0,
     "loop": 1,
     "difficulty": "S0",
+    "map": "doom_daughter",
+    "map_difficulty": "novice",
+    "role": "messenger",
+    "run_key": "shift",
+    "loadout_items": DEFAULT_LOADOUT_ITEMS,
     "stage": "limited",
     "live_snap": False,
     "foreground_wait_sec": 20.0,
     "foreground_wait_poll_sec": 0.5,
+    "disconnect_guard_enabled": True,
+    "disconnect_check_interval_sec": 20.0,
+    "disconnect_max_reconnects": 3,
+    "journal_checkin": True,
+    "journal_rewards": False,
 }
+
+_DISCONNECT_HINTS = ("失去连接", "断开连接", "返回登录", "网络连接")
+_RECONNECT_LABEL = "重新连接"
+
+
+def detect_disconnect_button(frame: Any, ocr: Any = None) -> tuple[float, float] | None:
+    """Detect the centered server-disconnect modal and return its 1920x1080 button point."""
+    if frame is None or not hasattr(frame, "shape") or len(getattr(frame, "shape", ())) < 2:
+        return None
+    img_h, img_w = int(frame.shape[0]), int(frame.shape[1])
+    if img_h < 120 or img_w < 200:
+        return None
+    x0, x1 = round(img_w * 0.20), round(img_w * 0.80)
+    y0, y1 = round(img_h * 0.34), round(img_h * 0.66)
+    crop = frame[y0:y1, x0:x1]
+    engine = ocr or RapidOcrEngine()
+    try:
+        items = engine.read_text(crop)
+    except Exception:
+        return None
+    if not items:
+        return None
+    btn_box = None
+    has_hint = False
+    for item in items:
+        conf = float(getattr(item, "confidence", 0.0) or 0.0)
+        if conf < 0.5:
+            continue
+        text = normalize_ui_text(getattr(item, "text", ""))
+        if not text:
+            continue
+        if any(h in text for h in _DISCONNECT_HINTS):
+            has_hint = True
+        if _RECONNECT_LABEL in text:
+            btn_box = item.bbox
+    if btn_box is None:
+        return None
+    cx = float(x0) + float(btn_box.left) + float(btn_box.width) / 2.0
+    cy = float(y0) + float(btn_box.top) + float(btn_box.height) / 2.0
+    in_center = (0.35 * img_w <= cx <= 0.65 * img_w) and (0.40 * img_h <= cy <= 0.68 * img_h)
+    if not (has_hint or in_center):
+        return None
+    return (cx * 1920.0 / float(img_w), cy * 1080.0 / float(img_h))
 
 
 def _number(value: Any, default: float, minimum: float, maximum: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
     return max(minimum, min(maximum, float(value)))
+
+
+def _budget(value: Any, default: float = 0.0) -> float:
+    """Wall-clock budget: 0.0 means unlimited; positive values clamp to 0.5–3600s."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    if float(value) <= 0:
+        return 0.0
+    return max(0.5, min(3600.0, float(value)))
+
+
+def _budget_text(sec: float) -> str:
+    return "预算 不限" if sec <= 0 else f"预算 {int(sec)}s"
+
+
+def _loop(value: Any, default: int = 1) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return 0 if value <= 0 else value
+
+
+def _loop_text(loop: int) -> str:
+    return "循环 不限" if loop <= 0 else f"循环 {loop} 局"
 
 
 def _integer(value: Any, default: int, minimum: int, maximum: int) -> int:
@@ -107,13 +201,32 @@ def _difficulty(value: Any) -> str:
 
 @dataclass(frozen=True)
 class JournalSettings:
-    sec: float = 540.0
+    sec: float = 0.0
     loop: int = 1
     difficulty: str = "S0"
+    map: str = "doom_daughter"
+    map_difficulty: str = "novice"
+    role: str = "messenger"
+    run_key: str = "shift"
+    loadout_items: tuple[str, ...] = DEFAULT_LOADOUT_ITEMS
     stage: str = "limited"
     live_snap: bool = False
     foreground_wait_sec: float = 20.0
     foreground_wait_poll_sec: float = 0.5
+    # D006 可回退开关：
+    #   report_error_traceback=True（默认，新行为）：异常/线程死亡把类型+消息+
+    #   完整 traceback 同时写进 journal 日志文件与 task_paused message；False 回退旧
+    #   行为（只记原因，不附 traceback）。
+    #   release_adapters_on_close=True（默认，新行为）：收尾时释放任务持有的
+    #   采集/输入/动作适配器引用；False 回退旧行为（引用保留到任务对象回收）。
+    report_error_traceback: bool = True
+    release_adapters_on_close: bool = True
+    disconnect_guard_enabled: bool = True
+    disconnect_check_interval_sec: float = 20.0
+    disconnect_max_reconnects: int = 3
+    # 2026-12-21 起默认开启「活动 → 每日签到」确定性流程；False 回退到不签到（D006）。
+    journal_checkin: bool = True
+    journal_rewards: bool = False
 
     @classmethod
     def from_config(cls, config: EngineConfig) -> "JournalSettings":
@@ -126,9 +239,16 @@ class JournalSettings:
         if stage not in _STAGES:
             stage = _DEFAULT_JOURNAL["stage"]
         return cls(
-            sec=_number(raw.get("sec"), _DEFAULT_JOURNAL["sec"], 0.5, 3600.0),
-            loop=_integer(raw.get("loop"), _DEFAULT_JOURNAL["loop"], 1, 10),
+            sec=_budget(raw.get("sec", _DEFAULT_JOURNAL["sec"])),
+            loop=_loop(raw.get("loop"), _DEFAULT_JOURNAL["loop"]),
             difficulty=_difficulty(raw.get("difficulty", _DEFAULT_JOURNAL["difficulty"])),
+            map=normalize_journal_map(raw.get("map", _DEFAULT_JOURNAL["map"])),
+            map_difficulty=normalize_map_difficulty(
+                raw.get("map_difficulty", _DEFAULT_JOURNAL["map_difficulty"])),
+            role=normalize_journal_role(raw.get("role", _DEFAULT_JOURNAL["role"])),
+            run_key=normalize_run_key(raw.get("run_key", _DEFAULT_JOURNAL["run_key"])),
+            loadout_items=tuple(normalize_loadout_items(
+                raw.get("loadout_items", _DEFAULT_JOURNAL["loadout_items"]))),
             stage=stage,
             live_snap=bool(raw.get("live_snap", _DEFAULT_JOURNAL["live_snap"])),
             foreground_wait_sec=_number(
@@ -137,6 +257,17 @@ class JournalSettings:
             foreground_wait_poll_sec=_number(
                 raw.get("foreground_wait_poll_sec"),
                 _DEFAULT_JOURNAL["foreground_wait_poll_sec"], 0.05, 2.0),
+            report_error_traceback=bool(raw.get("error_traceback", True)),
+            release_adapters_on_close=bool(raw.get("release_adapters_on_close", True)),
+            disconnect_guard_enabled=bool(raw.get("disconnect_guard_enabled", True)),
+            disconnect_check_interval_sec=_number(
+                raw.get("disconnect_check_interval_sec"),
+                _DEFAULT_JOURNAL["disconnect_check_interval_sec"], 1.0, 120.0),
+            disconnect_max_reconnects=_integer(
+                raw.get("disconnect_max_reconnects"),
+                _DEFAULT_JOURNAL["disconnect_max_reconnects"], 0, 10),
+            journal_checkin=bool(raw.get("journal_checkin", True)),
+            journal_rewards=bool(raw.get("journal_rewards", False)),
         )
 
 
@@ -438,6 +569,21 @@ _PROGRESS_METRICS: dict[str, Any] = {
 }
 
 
+def _gated_sendinput(controller: Any, hwnd: int) -> WindowsSendInput:
+    """Build the journal SendInput backend and attach the controller's gate.
+
+    This backend replaces ``controller.backend`` after ``InputController`` was
+    constructed, so it must carry the lifecycle gate explicitly; otherwise its
+    raw entry points bypass the stop gate.
+    """
+    backend = WindowsSendInput(hwnd)
+    gate = getattr(controller, "gate", None)
+    attach_gate = getattr(backend, "attach_gate", None)
+    if gate is not None and callable(attach_gate):
+        attach_gate(gate)
+    return backend
+
+
 class IdvAutoJournalRuntime:
     """Owns the vendored Context/StateMachine and its adapters."""
 
@@ -452,6 +598,8 @@ class IdvAutoJournalRuntime:
         self._fsm_started_at: float | None = None
         self._finish_reason: str | None = None
         self._error: BaseException | None = None
+        self._error_traceback: str | None = None
+        self._error_summary: str | None = None
         self._lock = threading.Lock()
         self._snapshot: dict[str, Any] = {
             "stage": "prepare", "fsm_state": "Prepare", "completed_cycles": 0,
@@ -469,6 +617,7 @@ class IdvAutoJournalRuntime:
         self.motion = None
         self.quota = None
         self._sampler = None
+        self._ocr_probe: Any = None
         self._previous_backend = None
         self._start_rounds = 0
         self._recorded_rounds = 0
@@ -479,6 +628,9 @@ class IdvAutoJournalRuntime:
         self._ticks = 0
         self._snap_at = 0.0
         self._live_snap_count = 0
+        self._disconnect_checked_at = 0.0
+        self._disconnect_point: tuple[float, float] | None = None
+        self._disconnect_detector = detect_disconnect_button
         self._runtime_dir = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "IdentityV-Assistant" / "journal"
 
     # ---- lifecycle ----
@@ -492,7 +644,7 @@ class IdvAutoJournalRuntime:
             raise JournalWindowLost("configured game window was not found")
         previous = self.engine_ctx.input.backend
         if not isinstance(previous, WindowsSendInput):
-            self.engine_ctx.input.backend = WindowsSendInput(window.hwnd)
+            self.engine_ctx.input.backend = _gated_sendinput(self.engine_ctx.input, window.hwnd)
         self._previous_backend = previous
 
         self.capture = CaptureAdapter(self.engine_ctx.capture, self.engine_ctx.window,
@@ -504,8 +656,9 @@ class IdvAutoJournalRuntime:
         self.motion = modules.motion.KeyMotion.from_config(
             self.input, config.PC_MOTION, touch_cfg=config.PC_TOUCH, log=self._say)
         self.quota = modules.guard.Quota(
-            daily_max=max(1, int(getattr(config, "DAILY_ROUND_LIMIT", 30))),
+            daily_max=10**9,
             stage=self.settings.stage,
+            rest_min=float("inf"),
             log_path=str(self._runtime_dir / "logs" / "rounds.jsonl"))
         self._start_rounds = self.quota.rounds_today
         self._recorded_rounds = self.quota.rounds_today
@@ -548,8 +701,11 @@ class IdvAutoJournalRuntime:
         ctx.log("=== journal 引擎内启动 ===")
         ctx.log(f"采集: 引擎 CaptureManager（1920x1080 守卫） 输入: {self.input.name}")
         ctx.log(f"灰度阶段: {self.quota.stage} —— {self.quota.stage_desc()}")
-        ctx.log(f"难度: {self.settings.difficulty} ｜ 预算 {int(self.settings.sec)}s ｜ 循环 {self.settings.loop} 局")
+        ctx.log(f"难度: {self.settings.difficulty} ｜ {_budget_text(self.settings.sec)} ｜ {_loop_text(self.settings.loop)}")
+        ctx.log(f"地图 {self.settings.map} ｜ 难度 {self.settings.map_difficulty} ｜ "
+                f"职业 {self.settings.role} ｜ 奔跑键 {self.settings.run_key}")
         ctx.log(f"转向通道预热: {self.motion.warm_up_touch()}")
+        self._probe_ocr_provider(ctx)
         self._publish()
 
     def _configure(self, config: types.ModuleType) -> None:
@@ -577,6 +733,14 @@ class IdvAutoJournalRuntime:
         config.SNIFF["enabled"] = False
         config.ENTRY_NODE["enabled"] = True
         config.LOADOUT["enabled"] = True
+        run_cfg = getattr(config, "RUN_ON_ENTRY", None)
+        if isinstance(run_cfg, dict):
+            run_cfg["key"] = self.settings.run_key
+            run_cfg["method"] = ("right_click" if self.settings.run_key == "mouse_right"
+                                 else self.settings.run_key)
+        if (isinstance(getattr(config, "IDV_KEYS", None), dict)
+                and not self.settings.run_key.startswith("mouse_")):
+            config.IDV_KEYS["run"] = self.settings.run_key
         # Keep every evidence directory inside the runtime folder, never the package.
         for name in dir(config):
             value = getattr(config, name, None)
@@ -600,10 +764,35 @@ class IdvAutoJournalRuntime:
         self.state_machine.run_once()
         self._track_round()
         self._ticks += 1
+        if self._check_disconnect_modal():
+            return
         self._publish()
         remaining = float(getattr(self.modules.config, "LOOP_TICK", 0.04)) - (time.monotonic() - started)
         if remaining > 0:
             time.sleep(remaining)
+
+    @property
+    def disconnect_point(self) -> tuple[float, float] | None:
+        return self._disconnect_point
+
+    def _check_disconnect_modal(self) -> bool:
+        if not self.settings.disconnect_guard_enabled:
+            return False
+        now = self._clock()
+        if now - self._disconnect_checked_at < self.settings.disconnect_check_interval_sec:
+            return False
+        self._disconnect_checked_at = now
+        frame = getattr(self.journal_ctx, "frame", None) if self.journal_ctx else None
+        if frame is None:
+            return False
+        pt = self._disconnect_detector(frame)
+        if pt is None:
+            return False
+        self._disconnect_point = pt
+        self._say("[journal][WARNING] 检测到服务器断线弹窗（重新连接），停止当前 FSM 并触发自动重连")
+        self.release()
+        self.mark_finished("disconnected")
+        return True
 
     def ensure_foreground(self) -> None:
         """Check/restore the game foreground through the hardened adapter."""
@@ -818,12 +1007,18 @@ class IdvAutoJournalRuntime:
         with self._lock:
             return dict(self._snapshot)
 
-    def mark_finished(self, reason: str, error: BaseException | None = None) -> None:
+    def mark_finished(self, reason: str, error: BaseException | None = None,
+                      *, traceback_text: str | None = None,
+                      summary: str | None = None) -> None:
         with self._lock:
             if self._finish_reason is None:
                 self._finish_reason = reason
             if error is not None:
                 self._error = error
+            if traceback_text is not None:
+                self._error_traceback = traceback_text
+            if summary is not None:
+                self._error_summary = summary
 
     @property
     def finished(self) -> bool:
@@ -836,6 +1031,65 @@ class IdvAutoJournalRuntime:
     @property
     def error(self) -> BaseException | None:
         return self._error
+
+    @property
+    def error_traceback(self) -> str | None:
+        return self._error_traceback
+
+    @property
+    def error_summary(self) -> str | None:
+        return self._error_summary
+
+    def _record_error(self, reason: str, error: BaseException | None,
+                       *, where: str) -> None:
+        """Record an FSM-side failure and write it to the journal file.
+
+        The exception object alone is useless in the next run's log: it is stored
+        without its traceback, and a later silent thread exit would lose it
+        entirely.  Here we persist type + message + full traceback (when the
+        D006 switch is on) through ``ctx.log`` so the journal file itself shows
+        the real cause.  Every logging step is guarded so a failure inside the
+        error handler cannot kill the FSM thread a second time.
+        """
+        summary = (f"{type(error).__name__}: {error}" if error is not None
+                   else "unknown error")
+        traceback_text: str | None = None
+        if error is not None and self.settings.report_error_traceback:
+            with contextlib.suppress(Exception):
+                traceback_text = traceback.format_exc()
+        self.mark_finished(reason, error, traceback_text=traceback_text, summary=summary)
+        lines = [
+            f"[journal][错误] 结束原因={reason} 位置={where}",
+            f"[journal][错误] 类型: {type(error).__name__ if error is not None else 'N/A'}",
+            f"[journal][错误] 消息: {error if error is not None else 'N/A'}",
+        ]
+        if traceback_text:
+            lines.append("[journal][错误] 堆栈:")
+            lines.extend(traceback_text.rstrip().splitlines())
+        for line in lines:
+            with contextlib.suppress(Exception):
+                self._say(line)
+
+    def _probe_ocr_provider(self, ctx: Any) -> None:
+        """Prime the shared OCR engine and record the *actual* provider in the file.
+
+        The vendored ``hud.get_ocr`` already logs ``[ocr] 构建 ... 实际 provider ...``
+        when given a logger; the journal run previously never passed one at startup,
+        so the file had no evidence whether DML/CUDA/CPU was active.  Building once
+        here also warms the cached instance that the FSM states reuse.
+        """
+        try:
+            hud = self.modules.loader.load("idv_auto.core.hud") if self.modules else None
+            if hud is None:
+                return
+            ocr = hud.get_ocr(hud.OCR_FULLSCREEN, log=ctx.log)
+            self._ocr_probe = ocr
+            providers = hud.ocr_providers(ocr)
+            with contextlib.suppress(Exception):
+                ctx.log(f"[journal] OCR 后端自检：实际 provider {providers or '读不到'}")
+        except Exception as error:      # probe must never abort the run
+            with contextlib.suppress(Exception):
+                ctx.log(f"[journal] OCR 后端自检不可用：{type(error).__name__}: {error}")
 
     def request_stop(self) -> None:
         self._stop.set()
@@ -859,9 +1113,26 @@ class IdvAutoJournalRuntime:
         if self._sampler is not None:
             with contextlib.suppress(Exception):
                 self._sampler.stop()
+            # Bounded join: the badge sampler is a daemon thread polling every 20 ms;
+            # give it a short bound to exit instead of leaving a live background loop.
+            if hasattr(self._sampler, "is_alive") and self._sampler.is_alive():
+                with contextlib.suppress(Exception):
+                    self._sampler.join(2.0)
+            self._sampler = None
         if self.motion is not None:
             with contextlib.suppress(Exception):
                 self.motion.close()
+        if self.input is not None:
+            with contextlib.suppress(Exception):
+                self.input.close()
+        if self.settings.release_adapters_on_close:
+            # Drop task-held adapter references so the per-run OCR/frame/input
+            # objects can be collected.  The engine-owned capture session stays
+            # open for the process lifetime (that is normal and shared).
+            self.capture = None
+            self.input = None
+            self.motion = None
+            self._ocr_probe = None
         if self._previous_backend is not None:
             with contextlib.suppress(Exception):
                 self.engine_ctx.input.backend = self._previous_backend
@@ -870,7 +1141,8 @@ class IdvAutoJournalRuntime:
     def _say(self, message: str) -> None:
         ctx = self.journal_ctx
         if ctx is not None:
-            ctx.log(message)
+            with contextlib.redirect_stdout(sys.stderr):
+                ctx.log(message)
         else:
             print(message, file=sys.stderr, flush=True)
 
@@ -885,153 +1157,428 @@ class JournalTask(AutomationTask):
 
     def __init__(self, runtime_factory: Callable[[AutomationContext, JournalSettings], Any] | None = None,
                  *, clock: Callable[[], float] | None = None,
-                 sleep: Callable[[float], Any] | None = None) -> None:
+                 sleep: Callable[[float], Any] | None = None,
+                 reconnect_handler: Callable[[AutomationContext, TaskControl, tuple[float, float] | None], Any] | None = None,
+                 daily_runner_factory: Callable[[AutomationContext, TaskControl, float], Any] | None = None) -> None:
         self._runtime_factory = runtime_factory or IdvAutoJournalRuntime
         self._clock = clock or time.monotonic
         self._sleep = sleep or time.sleep
+        self._reconnect_handler = reconnect_handler
+        self._daily_runner_factory = daily_runner_factory or (
+            lambda c, ctrl, dl: JournalDailyRoutine(c, ctrl, dl)
+        )
         self.runtime = None
         self.stage = "prepare"
         self.cycles = 0
+        self._base_cycles = 0
+        # ★ 2026-12-19 b41：轮间领取「今日前三场战斗」奖励的记账（D006 可回退）。
+        #   `_claim_attempts` 达到 2 后不再尝试（领到即置 99）。
+        self._claim_attempts = 0
+        self._last_claim_cycles = 0
+        self._sell_runner: ChapterSellRunner | None = None
+        self._last_sell_cycles = 0
+
+    async def _maybe_run_journal_daily(
+        self,
+        ctx: AutomationContext,
+        control: TaskControl,
+        settings: JournalSettings,
+    ) -> None:
+        if not (settings.journal_checkin or settings.journal_rewards):
+            return
+        try:
+            runner = self._daily_runner_factory(ctx, control, self._clock() + 45.0)
+            await runner.run()
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            await self._log(ctx, "warning", f"加页手记日常签到/领取跳过：{error}")
+
+    async def _recover_from_disconnect(
+        self,
+        ctx: AutomationContext,
+        control: TaskControl,
+        button_point: tuple[float, float] | None,
+    ) -> None:
+        if self._reconnect_handler is not None:
+            result = self._reconnect_handler(ctx, control, button_point)
+            if asyncio.iscoroutine(result):
+                await result
+            return
+        ui = UiAutomation(ctx, control, self._clock() + 30.0, "journal_reconnect")
+        target = Point(*button_point) if button_point is not None else Point(960.0, 560.0)
+        await ui.click_reference(target, "journal_reconnect_click")
+        await ui.sleep(3.0)
+        login_res = await LoginLobbyTask().run(ctx, control)
+        if login_res is not TaskFinishReason.COMPLETED:
+            raise RuntimeError(f"断线重连后回归大厅失败：{login_res.value}")
+        await ensure_mode_entry(ctx, control, "journal")
+
+    def _build_sell_runner(self, ctx: AutomationContext, control: TaskControl) -> ChapterSellRunner:
+        """Build a chapter-sell runner whose UI budget starts now.
+
+        ``UiAutomation`` compares an absolute ``deadline`` against
+        ``time.monotonic()``, so a runner built when the task starts has already
+        expired by the time a round settles minutes (or hours) later — every sell
+        then fails instantly with ``TimeoutError: ui_routine``. Rebuild the runner
+        immediately before each sell attempt so the 120 s budget is fresh.
+        """
+        sell_raw = ctx.config.journal.model_dump() if hasattr(ctx.config, "journal") else {}
+        return ChapterSellRunner(
+            UiAutomation(ctx, control, self._clock() + 120.0, "chapter_sell"),
+            ChapterSellSettings.from_journal(sell_raw),
+        )
 
     async def run(self, ctx: AutomationContext, control: TaskControl) -> TaskFinishReason:
         settings = JournalSettings.from_config(ctx.config)
+        self._base_cycles = 0
+        self.cycles = 0
+        self._last_sell_cycles = 0
+        self._sell_runner = self._build_sell_runner(ctx, control)
         await self._log(ctx, "info",
-                        f"journal 启动：难度 {settings.difficulty}，预算 {int(settings.sec)}s，"
-                        f"循环 {settings.loop} 局，live_snap={'on' if settings.live_snap else 'off'}")
-        runtime = self._runtime_factory(ctx, settings)
-        self.runtime = runtime
-        stop = threading.Event()
+                        f"journal 启动：地图 {settings.map}，难度 {settings.map_difficulty}，"
+                        f"职业 {settings.role}，奔跑键 {settings.run_key}，"
+                        f"{_budget_text(settings.sec)}，"
+                        f"{_loop_text(settings.loop)}，live_snap={'on' if settings.live_snap else 'off'}")
+        entry = await ensure_mode_entry(ctx, control, "journal")
+        if entry.status == "unknown":
+            await self._log(ctx, "warning", f"加页手记入口预检未确定：{entry.detail}，按现有界面继续")
+        await self._maybe_run_journal_daily(ctx, control, settings)
+
         started = self._clock()
+        self.last_error_message: str | None = None
+        self.last_error_traceback: str | None = None
+        reconnects = 0
+        reason = TaskFinishReason.ENGINE_ERROR
+        last_runtime: Any = None
+        with ProtocolStdoutGuard():
+            while True:
+                session_settings = settings
+                if settings.loop > 0:
+                    session_settings = replace(settings, loop=max(1, settings.loop - self._base_cycles))
+                if settings.sec > 0:
+                    remain_sec = max(1.0, settings.sec - (self._clock() - started - control.paused_seconds))
+                    session_settings = replace(settings, sec=remain_sec)
+                runtime = self._runtime_factory(ctx, session_settings)
+                self.runtime = runtime
+                last_runtime = runtime
+                reason, disconnected = await self._run_fsm_session(ctx, control, runtime, settings, started)
+                if not disconnected or control.cancelled.is_set():
+                    break
+                if reconnects >= settings.disconnect_max_reconnects:
+                    reason = await self._fail(
+                        ctx, ErrorCode.ENGINE_CRASHED,
+                        RuntimeError(f"服务器连续断线重连已达上限（{settings.disconnect_max_reconnects} 次）"),
+                        runtime=runtime,
+                    )
+                    break
+                reconnects += 1
+                self._base_cycles = self.cycles
+                await self._log(
+                    ctx, "warning",
+                    f"检测到服务器断线弹窗，开始第 {reconnects}/{settings.disconnect_max_reconnects} 次点击「重新连接」并自动重进加页手记",
+                )
+                try:
+                    await self._recover_from_disconnect(ctx, control, getattr(runtime, "disconnect_point", None))
+                except asyncio.CancelledError:
+                    reason = TaskFinishReason.USER_STOPPED
+                    break
+                except Exception as error:
+                    reason = await self._fail(ctx, ErrorCode.ENGINE_CRASHED, error, runtime=runtime)
+                    break
+
+        final_message = f"journal 结束：{reason.value}"
+        await self._log(ctx, "info", final_message)
+        if last_runtime is not None:
+            self._say_safe(last_runtime, f"[journal] {final_message}")
+        if reason is TaskFinishReason.COMPLETED:
+            await self._maybe_claim_battle_rewards(ctx, last_runtime, control)
+        return reason
+
+    async def _run_fsm_session(
+        self,
+        ctx: AutomationContext,
+        control: TaskControl,
+        runtime: Any,
+        settings: JournalSettings,
+        started: float,
+    ) -> tuple[TaskFinishReason, bool]:
+        stop = threading.Event()
         last_state: str | None = None
         last_emit = 0.0
         reason = TaskFinishReason.ENGINE_ERROR
+        disconnected = False
         thread: threading.Thread | None = None
-
-        with ProtocolStdoutGuard():
-            try:
-                await asyncio.to_thread(runtime.prepare)
-                await self._progress(ctx, runtime, settings, started, control)
-                thread = threading.Thread(target=self._fsm_loop,
-                                          args=(runtime, control, stop, settings, started),
-                                          name="journal-fsm", daemon=True)
-                thread.start()
-                while True:
-                    if control.cancelled.is_set():
-                        if hasattr(runtime, "request_stop"):
-                            runtime.request_stop()
+        try:
+            await asyncio.to_thread(runtime.prepare)
+            await self._progress(ctx, runtime, settings, started, control)
+            thread = threading.Thread(
+                target=self._fsm_loop,
+                args=(runtime, control, stop, settings, started),
+                name="journal-fsm", daemon=True,
+            )
+            thread.start()
+            while True:
+                if control.cancelled.is_set():
+                    if hasattr(runtime, "request_stop"):
+                        runtime.request_stop()
+                    reason = TaskFinishReason.USER_STOPPED
+                    break
+                finish = getattr(runtime, "finish_reason", None)
+                if finish:
+                    if finish == "disconnected":
+                        disconnected = True
+                        reason = TaskFinishReason.ENGINE_ERROR
+                    elif finish == "error":
+                        reason = await self._fail(
+                            ctx, ErrorCode.ENGINE_CRASHED,
+                            getattr(runtime, "error", None) or RuntimeError("journal runtime failed"),
+                            runtime=runtime,
+                        )
+                    elif finish == "foreground_lost":
+                        reason = await self._fail(
+                            ctx, ErrorCode.INPUT_FAILED,
+                            getattr(runtime, "error", None) or ForegroundLostError("目标游戏窗口不在前台"),
+                            runtime=runtime,
+                        )
+                    elif finish == "stopped":
                         reason = TaskFinishReason.USER_STOPPED
-                        break
-                    finish = getattr(runtime, "finish_reason", None)
-                    if finish:
-                        if finish == "error":
-                            reason = await self._fail(
-                                ctx, ErrorCode.ENGINE_CRASHED,
-                                getattr(runtime, "error", None) or RuntimeError("journal runtime failed"))
-                        elif finish == "foreground_lost":
-                            reason = await self._fail(
-                                ctx, ErrorCode.INPUT_FAILED,
-                                getattr(runtime, "error", None)
-                                or ForegroundLostError("目标游戏窗口不在前台"))
-                        else:
-                            reason = self._reason_for(finish)
-                        break
-                    if thread is not None and not thread.is_alive():
-                        reason = (TaskFinishReason.ENGINE_ERROR
-                                  if getattr(runtime, "error", None) else TaskFinishReason.COMPLETED)
-                        break
-                    snapshot = runtime.snapshot()
-                    state_key = snapshot.get("fsm_state")
-                    if state_key != last_state or time.monotonic() - last_emit >= 2.0:
-                        await self._progress(ctx, runtime, settings, started, control)
-                        last_state = state_key
-                        last_emit = time.monotonic()
-                    await asyncio.sleep(0.05)
-            except JournalResolutionError as error:
-                reason = await self._fail(ctx, ErrorCode.RESOLUTION_UNSUPPORTED, error)
-            except JournalWindowLost as error:
-                reason = TaskFinishReason.WINDOW_LOST
-                await self._log(ctx, "warning", f"窗口丢失：{error}")
-            except ForegroundLostError as error:
-                reason = await self._fail(ctx, ErrorCode.INPUT_FAILED, error)
-            except JournalResourcesMissing as error:
-                reason = await self._fail(ctx, ErrorCode.JOURNAL_RESOURCES_MISSING, error)
+                    else:
+                        reason = self._reason_for(finish)
+                    break
+                if thread is not None and not thread.is_alive():
+                    reason = await self._handle_thread_exit(ctx, runtime, settings)
+                    break
+                snapshot = runtime.snapshot()
+                state_key = snapshot.get("fsm_state")
+                cycles_now = self._base_cycles + int(snapshot.get("completed_cycles", 0) or 0)
+                if state_key != last_state or time.monotonic() - last_emit >= 2.0:
+                    await self._progress(ctx, runtime, settings, started, control)
+                    last_state = state_key
+                    last_emit = time.monotonic()
+                if self._sell_runner is not None and cycles_now > self._last_sell_cycles:
+                    self._last_sell_cycles = cycles_now
+                    self._sell_runner = self._build_sell_runner(ctx, control)
+                    await self._sell_runner.run_after_settle(cycles_now)
+                # ★ 2026-12-19 b41（D006 可回退）：轮间领取对局奖励。
+                #   12-18 夜 loop=150 使 `_maybe_claim_battle_rewards`（只在 COMPLETED
+                #   调用）永不触发 ⇒ 3 局后不领奖。这里在每局 Settle 回大厅后的
+                #   第一个 tick（completed_cycles 递增瞬间）检查门槛并领一次。
+                if (self._claim_attempts < 2
+                        and bool(getattr(settings, "battle_claim_midrun_enabled", True))):
+                    claim_ok, min_matches = self._claim_gate(ctx)
+                    override = int(getattr(settings, "battle_claim_midrun_min_matches", 0) or 0)
+                    if override > 0:
+                        min_matches = override
+                    if (claim_ok and min_matches > 0 and cycles_now >= min_matches
+                            and cycles_now > self._last_claim_cycles):
+                        self._last_claim_cycles = cycles_now
+                        await self._claim_battle_rewards_midrun(ctx, control, cycles_now)
+                await asyncio.sleep(0.05)
+        except JournalResolutionError as error:
+            reason = await self._fail(ctx, ErrorCode.RESOLUTION_UNSUPPORTED, error, runtime=runtime)
+        except JournalWindowLost as error:
+            reason = TaskFinishReason.WINDOW_LOST
+            await self._log(ctx, "warning", f"窗口丢失：{error}")
+        except ForegroundLostError as error:
+            reason = await self._fail(ctx, ErrorCode.INPUT_FAILED, error, runtime=runtime)
+        except JournalResourcesMissing as error:
+            reason = await self._fail(ctx, ErrorCode.JOURNAL_RESOURCES_MISSING, error, runtime=runtime)
+        except asyncio.CancelledError:
+            reason = TaskFinishReason.USER_STOPPED
+        except BaseException as error:      # noqa: BLE001
+            reason = await self._fail(ctx, ErrorCode.ENGINE_CRASHED, error, runtime=runtime)
+        finally:
+            stop.set()
+            if hasattr(runtime, "request_stop"):
+                runtime.request_stop()
+            await self._release(runtime)
+            if thread is not None:
+                await self._join(thread)
+            await self._release(runtime)
+            will_retry = disconnected and not control.cancelled.is_set()
+            self.stage = "reconnect" if will_retry else (
+                "finished" if reason is TaskFinishReason.COMPLETED else "stopped"
+            )
+            try:
+                await asyncio.to_thread(runtime.close)
             except asyncio.CancelledError:
-                # stop_task cancels the runner after setting control.cancelled;
-                # finish the cleanup and report USER_STOPPED like a normal stop.
-                reason = TaskFinishReason.USER_STOPPED
-            except BaseException as error:      # noqa: BLE001 - surface, never swallow
-                reason = await self._fail(ctx, ErrorCode.ENGINE_CRASHED, error)
-            finally:
-                stop.set()
-                if hasattr(runtime, "request_stop"):
-                    runtime.request_stop()
-                await self._release(runtime)
-                if thread is not None:
-                    await self._join(thread)
-                await self._release(runtime)      # in-flight tick may have pressed a key
-                self.stage = "finished" if reason is TaskFinishReason.COMPLETED else "stopped"
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(runtime.close)
-                with contextlib.suppress(Exception):
-                    await self._progress(ctx, runtime, settings, started, control, final=True)
+                raise
+            except Exception:
+                pass
+            try:
+                await self._progress(ctx, runtime, settings, started, control, final=not will_retry)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+        return reason, disconnected
 
-        await self._log(ctx, "info", f"journal 结束：{reason.value}")
-        return reason
+    def _claim_gate(self, ctx: AutomationContext) -> tuple[bool, int]:
+        """返回 (是否启用对局奖励领取, 最低局数)。
+
+        ★ 2026-12-19 b41：轮间领取与收工领取共用同一判据，避免两套口径。
+        """
+        automation = getattr(getattr(ctx, "config", None), "automation", None)
+        routine_cfg = getattr(automation, "login_routine", None)
+        if routine_cfg is None or not (
+            getattr(routine_cfg, "enabled", False)
+            and getattr(routine_cfg, "battle_stats", True)
+            and getattr(routine_cfg, "battle_stats_after_matches", True)
+        ):
+            return False, 0
+        return True, max(1, int(getattr(routine_cfg, "battle_stats_min_matches", 3) or 3))
+
+    async def _claim_battle_rewards_midrun(
+        self,
+        ctx: AutomationContext,
+        control: TaskControl,
+        cycles_now: int,
+    ) -> None:
+        """轮间领取「今日前三场战斗」奖励。
+
+        ★ 2026-12-19 b41（D006 回退：`battle_claim_midrun_enabled=False`）。
+        为什么必须挂起 FSM：领取流程在**大厅**（推理之径→对战统计）点击 OCR 文本，
+        与 FSM 的 `Prepare` 采购点击共用同一窗口，同时跑会互相抢焦点/误点。
+        这里复用 FSM 自带的暂停闸（`control.resumed`）：清标志 → FSM 下一拍
+        `release_all()` 并原地等待 → 领完恢复。领取本身有 120s 硬 deadline，
+        失败只记 warning，绝不影响下一局。
+        """
+        was_resumed = control.resumed.is_set()
+        await self._log(
+            ctx, "info",
+            f"已完成 {cycles_now} 局，暂停 FSM 前往推理之径领取对局奖励",
+        )
+        status = "failed"
+        message = ""
+        if was_resumed:
+            control.resumed.clear()
+            await asyncio.sleep(0.8)     # 让 FSM 走到暂停分支并释放按键
+        try:
+            runner = LoginRoutineRunner(ctx, control, time.monotonic() + 120)
+            result = await runner.run_battle_stats_only(return_home=True)
+            status = str(getattr(result, "status", "failed") or "failed")
+            message = str(getattr(result, "message", "") or "")
+            await self._log(
+                ctx, "info" if status in ("done", "skipped_already") else "warning",
+                f"轮间领取对局奖励：{status} {message}".strip(),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:      # noqa: BLE001 - 领取失败不影响下一局
+            await self._log(ctx, "warning", f"轮间领取对局奖励失败：{error}")
+        finally:
+            if was_resumed:
+                control.resumed.set()
+        self._claim_attempts += 1
+        if status in ("done", "skipped_already"):
+            self._claim_attempts = 99
+
+    async def _maybe_claim_battle_rewards(
+        self,
+        ctx: AutomationContext,
+        runtime: Any,
+        control: TaskControl,
+    ) -> None:
+        enabled, min_matches = self._claim_gate(ctx)
+        if not enabled:
+            return
+        rounds_today = getattr(getattr(runtime, "quota", None), "rounds_today", None)
+        if rounds_today is None:
+            rounds_today = self.cycles
+        if int(rounds_today or 0) < min_matches:
+            return
+        try:
+            runner = LoginRoutineRunner(ctx, control, time.monotonic() + 90)
+            await runner.run_battle_stats_only(return_home=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            await self._log(ctx, "warning", f"对局后自动领取每日奖励跳过：{error}")
+
+    async def _handle_thread_exit(self, ctx: AutomationContext, runtime: Any,
+                                  settings: JournalSettings) -> TaskFinishReason:
+        """FSM thread exited without a recorded finish reason.
+
+        Distinguish a stored exception from a silent death.  A silent death
+        (no error object) used to fall back to COMPLETED, which hid the real
+        defect; with the D006 switch on it is reported as an explicit
+        ``fsm_exit`` engine error with a synthetic traceback note.
+        """
+        error = getattr(runtime, "error", None)
+        if error is not None:
+            return await self._fail(ctx, ErrorCode.ENGINE_CRASHED, error, runtime=runtime)
+        if not settings.report_error_traceback:
+            return TaskFinishReason.COMPLETED
+        synthetic = RuntimeError(
+            "FSM 线程已退出但未记录结束原因（采样/采集/输入线程可能静默死亡）")
+        runtime._record_error("fsm_exit", synthetic, where="main:thread_exit")
+        return await self._fail(ctx, ErrorCode.ENGINE_CRASHED, synthetic, runtime=runtime)
 
     # ---- thread loop ----
     def _fsm_loop(self, runtime: Any, control: TaskControl, stop: threading.Event,
                   settings: JournalSettings, started: float) -> None:
         paused = False
-        while not stop.is_set():
-            if control.cancelled.is_set():
-                if hasattr(runtime, "request_stop"):
-                    runtime.request_stop()
-                break
-            if not control.resumed.is_set():
-                if not paused:
-                    paused = True
-                    self._safe_release(runtime)
-                    self._say_safe(runtime, "[journal] 暂停：已先释放所有按键")
-                stop.wait(0.03)
-                continue
-            if paused:
-                paused = False
-                self._say_safe(runtime, "[journal] 恢复：继续 tick")
-            if getattr(runtime, "finished", False):
-                break
-            active = self._clock() - started - control.paused_seconds
-            if active >= settings.sec:
-                runtime.mark_finished("budget")
-                break
-            snapshot = runtime.snapshot()
-            if int(snapshot.get("completed_cycles", 0) or 0) >= settings.loop:
-                runtime.mark_finished("rounds")
-                break
-            try:
-                runtime.tick()
-            except JournalAborted:
-                break
-            except ForegroundLostError as error:
-                if not self._startup_foreground_phase(runtime, settings):
-                    # Outside the startup window (or the wait is disabled): keep
-                    # the exact pre-change path, which marked a generic "error".
-                    runtime.mark_finished("error", error)
-                    break
-                if self._wait_for_startup_foreground(runtime, control, stop, settings):
-                    continue
+        try:
+            while not stop.is_set():
                 if control.cancelled.is_set():
-                    break
-                runtime.mark_finished(
-                    "foreground_lost",
-                    ForegroundLostError(
-                        f"游戏窗口始终不在前台（等待 {settings.foreground_wait_sec:g}s）"))
-                break
-            except JournalWindowLost as error:
-                runtime.mark_finished("window_lost", error)
-                break
-            except BaseException as error:      # noqa: BLE001
-                runtime.mark_finished("error", error)
-                break
+                    if hasattr(runtime, "request_stop"):
+                        runtime.request_stop()
+                    runtime.mark_finished("stopped")
+                    return
+                if not control.resumed.is_set():
+                    if not paused:
+                        paused = True
+                        self._safe_release(runtime)
+                        self._say_safe(runtime, "[journal] 暂停：已先释放所有按键")
+                    stop.wait(0.03)
+                    continue
+                if paused:
+                    paused = False
+                    self._say_safe(runtime, "[journal] 恢复：继续 tick")
+                if getattr(runtime, "finished", False):
+                    return
+                active = self._clock() - started - control.paused_seconds
+                if settings.sec > 0 and active >= settings.sec:
+                    runtime.mark_finished("budget")
+                    return
+                snapshot = runtime.snapshot()
+                if settings.loop > 0 and int(snapshot.get("completed_cycles", 0) or 0) >= settings.loop:
+                    runtime.mark_finished("rounds")
+                    return
+                try:
+                    runtime.tick()
+                except JournalAborted:
+                    # Aborted by a stop request: record a clean stop, not an error.
+                    if control.cancelled.is_set() or stop.is_set() or runtime._should_stop():
+                        runtime.mark_finished("stopped")
+                    return
+                except ForegroundLostError as error:
+                    if not self._startup_foreground_phase(runtime, settings):
+                        runtime._record_error("error", error, where="fsm:foreground")
+                        return
+                    if self._wait_for_startup_foreground(runtime, control, stop, settings):
+                        continue
+                    if control.cancelled.is_set():
+                        runtime.mark_finished("stopped")
+                        return
+                    runtime._record_error(
+                        "foreground_lost",
+                        ForegroundLostError(
+                            f"游戏窗口始终不在前台（等待 {settings.foreground_wait_sec:g}s）"),
+                        where="fsm:foreground_wait")
+                    return
+                except JournalWindowLost as error:
+                    runtime._record_error("window_lost", error, where="fsm:window")
+                    return
+                except BaseException as error:      # noqa: BLE001
+                    runtime._record_error("error", error, where="fsm:tick")
+                    return
+        except BaseException as outer:      # noqa: BLE001 - handler must not die silently
+            try:
+                runtime._record_error("error", outer, where="fsm_loop:outer")
+            except Exception:
+                pass
 
     # ---- helpers ----
     def _startup_foreground_phase(self, runtime: Any, settings: JournalSettings) -> bool:
@@ -1068,18 +1615,36 @@ class JournalTask(AutomationTask):
         return {
             "rounds": TaskFinishReason.COMPLETED,
             "budget": TaskFinishReason.COMPLETED,
+            "stopped": TaskFinishReason.USER_STOPPED,
             "window_lost": TaskFinishReason.WINDOW_LOST,
             "capture_failed": TaskFinishReason.ENGINE_ERROR,
+            "fsm_exit": TaskFinishReason.ENGINE_ERROR,
             "error": TaskFinishReason.ENGINE_ERROR,
         }.get(finish, TaskFinishReason.COMPLETED)
 
     async def _fail(self, ctx: AutomationContext, code: ErrorCode,
-                    error: BaseException) -> TaskFinishReason:
-        message = f"{type(error).__name__}: {error}"
-        await self._log(ctx, "error", message)
+                    error: BaseException, runtime: Any = None) -> TaskFinishReason:
+        summary = f"{type(error).__name__}: {error}"
+        traceback_text: str | None = None
+        if runtime is not None and getattr(runtime, "error_traceback", None):
+            traceback_text = runtime.error_traceback
+        elif error is not None:
+            with contextlib.suppress(Exception):
+                traceback_text = traceback.format_exc()
+        self.last_error_message = summary
+        self.last_error_traceback = traceback_text
+        await self._log(ctx, "error", summary)
+        # Mirror the failure into the journal task log file (ctx.log), so the
+        # cause is visible even when the event stream is consumed separately.
+        if runtime is not None:
+            runtime._say(f"[journal][错误] 结束上报：{summary}")
+            if traceback_text:
+                for line in traceback_text.rstrip().splitlines():
+                    runtime._say(f"[journal][错误] {line}")
         with contextlib.suppress(Exception):
-            await ctx.emit("error", code=code.value, message=message,
-                           recoverable=False, details={"source": self.task_id})
+            await ctx.emit("error", code=code.value, message=summary,
+                           recoverable=False, details={"source": self.task_id,
+                                                       "traceback": traceback_text})
         return TaskFinishReason.ENGINE_ERROR
 
     async def _log(self, ctx: AutomationContext, level: str, message: str) -> None:
@@ -1091,7 +1656,8 @@ class JournalTask(AutomationTask):
                         started: float, control: TaskControl, final: bool = False) -> None:
         snapshot = runtime.snapshot()
         self.stage = str(snapshot.get("stage", self.stage))
-        self.cycles = int(snapshot.get("completed_cycles", self.cycles) or 0)
+        snap_cycles = snapshot.get("completed_cycles")
+        self.cycles = (self._base_cycles + int(snap_cycles)) if snap_cycles is not None else self.cycles
         active = max(0.0, self._clock() - started - control.paused_seconds)
         bag_value = snapshot.get("bag_value")
         purple_confirmed = snapshot.get("purple_confirmed")
@@ -1113,6 +1679,7 @@ class JournalTask(AutomationTask):
             "purple_max": 2 if purple_max is None else purple_max,
             "muse_done": muse_done if isinstance(muse_done, bool) else False,
             "evac_remain_sec": snapshot.get("evac_remain_sec"),
+            "sell_chapter": self._sell_runner.last_status if self._sell_runner else "skipped",
             "final": final,
         }
         with contextlib.suppress(Exception):
@@ -1146,3 +1713,4 @@ class JournalTask(AutomationTask):
             await asyncio.to_thread(thread.join, 10.0)
         except asyncio.CancelledError:
             await asyncio.to_thread(thread.join, 5.0)
+

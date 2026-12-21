@@ -97,3 +97,4 @@ class WindowsMessageInput(InputBackend):
 
 def _point_lparam(point: Point) -> int:
     return (point.x & 0xFFFF) | ((point.y & 0xFFFF) << 16)
+

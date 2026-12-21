@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """嗅盒策略（提神嗅盒）：**只在负重时自动开** + 开了就跑。
 
-主人的 ground truth（原话；跨 2026-09-27 / 2026-09-29 三次）：
+用户的 ground truth（原话；跨 2026-09-27 / 2026-09-29 三次）：
   · 「**123 都是提神嗅盒，4 是武器**」 —— 槽位语义，**每局固定**
   · 「手持嗅盒时**点左键 = 启用 / 取消嗅盒**，**不是攻击**」
   · 「**切武器会把嗅盒 buff 顶掉**（加速 / 免体力消失）→ 接战后要重新启用」
@@ -28,8 +28,8 @@
        （真机上**没有任何按键**也翻了 12 次）；单看一拍动手＝拿噪声当信号。
      · `hold_sec`：刚开成功后的冷却期内**绝不重复按** —— 真机日志里
        `✔ 已启用` → 1 秒后 `buff 在 → 没了` → 立刻又 `换上嗅盒（按 1）`，
-       而**按槽位键会切手持**（主人 ground truth：「切武器会把嗅盒 buff 顶掉」）
-       ⇒ 开→被自己顶掉→再开，**白烧嗅盒**（主人原话：「嗅盒也浪费了」）。
+       而**按槽位键会切手持**（用户 ground truth：「切武器会把嗅盒 buff 顶掉」）
+       ⇒ 开→被自己顶掉→再开，**白烧嗅盒**（用户原话：「嗅盒也浪费了」）。
      实证与完整推导见 `config.SNIFF` 那段注释（含四条独立验证 + 抖动时间线）。
 
 ⚠️ 与 `tools/assist.py::plan_load_sniff` / `_enable_sniff_for_load` **同源** ——
@@ -37,14 +37,14 @@
    两边各留一份回归（`tools/selftest.py` 的 `[38]` 段 / assist 的 `test_load_sniff`），
    **合并是待办**（理由同 MEMORY 里 `try_interact` 那条：两份等价实现迟早漂移）。
    ⚠️ 两边**已漂移**：本模块的 `min_enter_sec` / `load_confirm` 两道闸 assist 那份**没有**
-      （它是"主人手动按开关"的原型，不存在开局窗口问题）。
+      （它是"用户手动按开关"的原型，不存在开局窗口问题）。
 """
 
 import time
 
 import config
 
-# ---- 常量（来源：tools/assist.py，主人指定）----
+# ---- 常量（来源：tools/assist.py，用户指定）----
 SNIFF_SLOTS = ("1", "2", "3")     # 提神嗅盒（4 = 武器、alt = 夜视仪）
 WEAPON_SLOT = "4"
 ATTACK_PT = (960, 500)            # 点左键的落点：屏幕中央，避开底部技能栏 (y>960) 与右侧 UI
@@ -95,7 +95,7 @@ def plan_load_sniff(load, sniff, tiers=("heavy", "medium"), weapon_slot=WEAPON_S
     ★ 为什么"已开着 → 不碰"写死在触发档判断之后、动手之前：这是危险方向的**结构性封堵**，
       只要嗅盒开着，本函数就不可能返回 act=True。
 
-    ★★ 2026-09-29 新增**两道"别开局开"的闸**（主人原话：「**嗅盒还是别开局开**，
+    ★★ 2026-09-29 新增**两道"别开局开"的闸**（用户原话：「**嗅盒还是别开局开**，
       只有负重的时候再开」）—— 都由调用方喂状态，本函数保持纯：
         · `load_streak` / `load_confirm`：负重档必须**连续** `load_confirm` 次读到同一档。
           为什么：`LoadReader` 在**非局内画面**上会误报 `medium`（离线复扫：大厅
@@ -131,7 +131,7 @@ def plan_load_sniff(load, sniff, tiers=("heavy", "medium"), weapon_slot=WEAPON_S
         return False, None, ("三个嗅盒槽**全耗尽**（%s）→ 换上去也没用：不空按；"
                              "**绝不误按武器槽 %s** —— 该去大厅点「维修全部」"
                              % ((sniff or {}).get("depleted") or "无条", weapon_slot))
-    slot = usable[0]        # 三个槽是同一件道具（主人确认）→ 用第一个能用的
+    slot = usable[0]        # 三个槽是同一件道具（用户确认）→ 用第一个能用的
     return True, slot, ("负重=%s → 换上嗅盒（按 %s）并点左键启用，抵消体力消耗"
                         % (lv, slot))
 
@@ -149,7 +149,7 @@ class SniffPolicy:
         # ★ 2026-09-29 真机实测新增（见 config.SNIFF 那段长注释）：
         self.off_confirm = int(off_confirm)  # `active` 连续报 False 这么多次才算"真没了"
         self.hold_sec = float(hold_sec)      # 成功开起来后的冷却（期内不重复按）
-        # ★★ 2026-09-29 主人第三次修正（「别开局开，只有负重的时候再开」）新增：
+        # ★★ 2026-09-29 用户第三次修正（「别开局开，只有负重的时候再开」）新增：
         self.load_confirm = int(load_confirm)      # 负重档必须连续同档这么多次才算数
         self.min_enter_sec = float(min_enter_sec)  # 进局后前这么多秒一律不开
         self.tiers = tuple(tiers)
@@ -266,7 +266,7 @@ class SniffPolicy:
         #   `state` 就地在 active/none 之间翻 —— 真机上**没有任何按键**也翻（10:32:20~42 翻 12 次）。
         self._off_streak = 0 if self.active else self._off_streak + 1
 
-        # ---- ★ 去抖：负重档**连续同档**的拍数（2026-09-29 主人「别开局开」）----
+        # ---- ★ 去抖：负重档**连续同档**的拍数（2026-09-29 用户「别开局开」）----
         #   `light` 也要计（它是"确实没负重"的**有效**读数）—— 只有换档才归零重数。
         #   注意：只在 `load_confirm` 开着时才需要，但计数本身很便宜（纯比较）。
         lv = (load or {}).get("load")
@@ -336,7 +336,7 @@ class SniffPolicy:
             self.disabled = True
             if self.log:
                 self.log("[嗅盒] ✗ 连续 %d 次没生效 → **停用嗅盒链**（其余动作照常）。"
-                         "请主人看一眼手持物与底部 1/2/3 槽的黄条" % self._nochange)
+                         "请用户看一眼手持物与底部 1/2/3 槽的黄条" % self._nochange)
         return True, ""
 
 

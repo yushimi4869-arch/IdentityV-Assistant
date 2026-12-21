@@ -1,12 +1,18 @@
 import { messageLanguage } from "./messageLanguage";
-import { useEffect, useRef, useState } from "react";
-import { bridge, type Announcement, type LauncherStatus, type ComponentUpdateInfo, type ComponentUpdateProgress } from "./bridge";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
+import { createPortal } from "react-dom";
+import { useDialog } from "./useDialog";
+import { bridge, type LauncherStatus, type ComponentUpdateInfo, type ComponentUpdateProgress, type LoginAccountList } from "./bridge";
 import ComponentUpdateDialog from "./ComponentUpdateDialog";
 import type { Settings } from "./types";
 import Icon from "./Icon";
 import "./launcher.css";
+import "./updates.css";
 
 const skippedUpdatesKey = "idv-assistant:skipped-component-updates";
+const heroKey = "idv-assistant:launcher-hero";
+const lastLaunchKey = "idv-assistant:last-launch";
+const defaultHero = "/launcher/hero-default.jpg";
 const updateIds = (info: ComponentUpdateInfo) => [
   ...(info.available ? [`release:${info.version}`] : []),
 ];
@@ -16,6 +22,34 @@ const readSkippedUpdates = (): string[] => {
     return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
   } catch { return []; }
 };
+const readStoredHero = () => {
+  try { return localStorage.getItem(heroKey) || defaultHero; } catch { return defaultHero; }
+};
+const readLastLaunch = (): number | null => {
+  try {
+    const value = Number(localStorage.getItem(lastLaunchKey));
+    return Number.isFinite(value) && value > 0 ? value : null;
+  } catch { return null; }
+};
+const heroFromFile = (file: File): Promise<string> => new Promise((resolve, reject) => {
+  const url = URL.createObjectURL(file);
+  const image = new Image();
+  image.onload = () => {
+    const maxWidth = 1800;
+    const maxHeight = 620;
+    const scale = Math.min(1, maxWidth / image.width, maxHeight / image.height);
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(image.width * scale));
+    canvas.height = Math.max(1, Math.round(image.height * scale));
+    const context = canvas.getContext("2d");
+    if (!context) { URL.revokeObjectURL(url); reject(new Error("canvas unavailable")); return; }
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    URL.revokeObjectURL(url);
+    try { resolve(canvas.toDataURL("image/jpeg", 0.86)); } catch (error) { reject(error); }
+  };
+  image.onerror = () => { URL.revokeObjectURL(url); reject(new Error("image decode failed")); };
+  image.src = url;
+});
 
 function LauncherNotice({message, language}: {message: string; language: Settings["app"]["language"]}) {
   const [visible, setVisible] = useState<{message: string} | null>(null);
@@ -54,19 +88,61 @@ function LauncherNotice({message, language}: {message: string; language: Setting
   </div>;
 }
 
-export default function GameLauncher({ language, appSettings, onAppSettingsChange, executablePath, onExecutableChange, onLog }: {
+function IdvOccupancyDialog({ detail, language, onCancel, onConfirm }: {
+  detail: string;
+  language: Settings["app"]["language"];
+  onCancel: () => void;
+  onConfirm: (remember: boolean) => void;
+}) {
+  const zh = language === "zh-CN";
+  const [remember, setRemember] = useState(false);
+  const confirmed = useRef(false);
+  const { dialog, closing, close } = useDialog(true, () => {
+    if (confirmed.current) onConfirm(remember);
+    else onCancel();
+  });
+  return createPortal(<dialog ref={dialog} data-closing={closing || undefined} className="update-dialog" aria-labelledby="idv-occupancy-title"
+    onCancel={(event) => { event.preventDefault(); if (!closing) close(); }}>
+    <button className="update-dialog-close" aria-label={zh ? "关闭占用清理提示" : "Dismiss occupancy prompt"} onClick={() => close()}>×</button>
+    <header className="update-dialog-heading phase-error">
+      <span className="update-state-icon" aria-hidden="true"><Icon name="game" /></span>
+      <div>
+        <h2 id="idv-occupancy-title">{zh ? "登录工具还在运行" : "Login tool is still running"}</h2>
+        <p>{zh ? "清除占用后会自动重新启动游戏。" : "The game relaunches automatically after cleanup."}</p>
+      </div>
+    </header>
+    <dl className="update-facts">
+      <div><dt>{zh ? "占用详情" : "Details"}</dt><dd>{detail}</dd></div>
+    </dl>
+    <p>{zh
+      ? "IDV-LOGIN 未退出会占用 127.0.0.1:443 与本地 DNS（53），助手无法接管登录代理。清除会结束该进程、删除它的 NRPT 劫持规则并归档 lockfile。"
+      : "A running IDV-LOGIN holds 127.0.0.1:443 and local DNS (53), so the assistant cannot take over the login proxy. Cleanup stops the process, removes its NRPT rules and archives the lockfile."}</p>
+    <label className="check-label update-skip">
+      <input type="checkbox" checked={remember} onChange={(event) => setRemember(event.target.checked)} />
+      {zh ? "以后不再询问（可在设置中关闭）" : "Don't ask again (toggle it off in Settings)"}
+    </label>
+    <footer className="update-actions">
+      <button onClick={() => close()}>{zh ? "取消" : "Cancel"}</button>
+      <button className="primary" autoFocus onClick={() => { confirmed.current = true; close(); }}>{zh ? "清除占用并启动游戏" : "Clear and launch"}</button>
+    </footer>
+  </dialog>, document.body);
+}
+
+export default function GameLauncher({ language, appSettings, onAppSettingsChange, automationSettings, onAutomationChange, gameWindow, onGameWindowChange, executablePath, onExecutableChange, onLog, hostLaunchRequest, onHostLaunchHandled }: {
   language: Settings["app"]["language"];
   executablePath: string;
   onExecutableChange: (path: string) => void;
   onLog: (message: string) => void;
   appSettings: Settings["app"];
   onAppSettingsChange: (app: Settings["app"]) => void;
+  automationSettings: Settings["automation"];
+  onAutomationChange: (automation: Settings["automation"]) => void;
+  gameWindow: Settings["game_window"];
+  onGameWindowChange: (window: Settings["game_window"]) => void;
+  hostLaunchRequest?: number;
+  onHostLaunchHandled?: () => void;
 }) {
   const zh = language === "zh-CN";
-  const [news, setNews] = useState<Announcement[]>([]);
-  const [newsState, setNewsState] = useState<"loading" | "ready" | "error">("loading");
-  const [retry, setRetry] = useState(0);
-  const [linkError, setLinkError] = useState(false);
   const [gamePath, setGamePath] = useState("");
   const [locating, setLocating] = useState(true);
   const [choosing, setChoosing] = useState(false);
@@ -76,6 +152,8 @@ export default function GameLauncher({ language, appSettings, onAppSettingsChang
   const [launchError, setLaunchError] = useState("");
   const [checkWarning, setCheckWarning] = useState("");
   const [launching, setLaunching] = useState(false);
+  const [cleaning, setCleaning] = useState(false);
+  const [conflictDetail, setConflictDetail] = useState<string | null>(null);
   const [configuring, setConfiguring] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [setup, setSetup] = useState(false);
@@ -108,6 +186,30 @@ export default function GameLauncher({ language, appSettings, onAppSettingsChang
   const [skipUpdates, setSkipUpdates] = useState(false);
   const [preferenceError, setPreferenceError] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<ComponentUpdateProgress | null>(null);
+  const [accounts, setAccounts] = useState<LoginAccountList | null>(null);
+  const [accountsError, setAccountsError] = useState("");
+  const [accountsBusy, setAccountsBusy] = useState(false);
+  const [accountSaving, setAccountSaving] = useState(false);
+  const [accountNotice, setAccountNotice] = useState("");
+  const [hero, setHero] = useState<string>(readStoredHero);
+  const [heroError, setHeroError] = useState("");
+  const [heroMenu, setHeroMenu] = useState<{ x: number; y: number } | null>(null);
+  const launcherSection = useRef<HTMLElement>(null);
+  const [lastLaunch, setLastLaunch] = useState<number | null>(readLastLaunch);
+  const heroInput = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (!heroMenu) return;
+    const close = () => setHeroMenu(null);
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setHeroMenu(null); };
+    window.addEventListener("pointerdown", close);
+    window.addEventListener("blur", close);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointerdown", close);
+      window.removeEventListener("blur", close);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [heroMenu]);
   const continueAfterUpdate = useRef(false);
   const checkPending = useRef<{cancelled: boolean} | null>(null);
   useEffect(() => () => {
@@ -116,12 +218,65 @@ export default function GameLauncher({ language, appSettings, onAppSettingsChang
       void bridge.cancelGameLaunch().catch(() => {});
     }
   }, []);
-  const starting = launching || (updatePhase === "checking" && continueAfterUpdate.current) || status?.phase === "starting";
-  const installing = configuring || status?.phase === "configuring";
-  const busy = starting || installing || updatePhase !== "idle" || status?.phase === "stopping";
-  const proxyPhase = cancelling ? "stopping" : updatePhase !== "idle" ? "updating" : statusError ? "error" : status?.proxy_phase || status?.phase || "checking";
+  const refreshAccounts = async () => {
+    setAccountsBusy(true);
+    setAccountsError("");
+    try {
+      const list = await bridge.listLoginAccounts();
+      setAccounts(list);
+      // If the persisted UUID disappeared, fall back to IDV-LOGIN's default.
+      if (list.selectedUuid && !list.accounts.some((account) => account.uuid === list.selectedUuid)) {
+        onAutomationChange({...automationSettings, login_account_uuid: "", login_account_name: ""});
+      }
+    } catch (error) {
+      setAccounts(null);
+      setAccountsError(String(error));
+    } finally {
+      setAccountsBusy(false);
+    }
+  };
+  useEffect(() => { void refreshAccounts(); }, []);
+  const syncAccounts = async () => {
+    setAccountsBusy(true);
+    setAccountsError("");
+    setAccountNotice("");
+    try {
+      const result = await bridge.syncLoginAccounts();
+      const list = await bridge.listLoginAccounts();
+      setAccounts(list);
+      setAccountNotice(result.imported > 0
+        ? (zh ? `已从原生工具同步 ${result.imported} 个账号，助手账号库现有 ${result.localTotal} 个。` : `Imported ${result.imported} account(s); ${result.localTotal} available.`)
+        : (zh ? `助手账号库已与原生工具一致（${result.localTotal} 个）。` : `Account store already matches IDV-LOGIN (${result.localTotal}).`));
+    } catch (error) {
+      setAccountsError(String(error));
+    } finally {
+      setAccountsBusy(false);
+    }
+  };
+  const chooseAccount = async (uuid: string) => {
+    const account = accounts?.accounts.find((item) => item.uuid === uuid);
+    setAccountSaving(true);
+    setAccountsError("");
+    try {
+      await bridge.selectLoginAccount(uuid, account?.name ?? "");
+      onAutomationChange({
+        ...automationSettings,
+        login_account_uuid: uuid,
+        login_account_name: account?.name ?? "",
+      });
+      setAccounts((current) => current && {...current, selectedUuid: uuid});
+    } catch (error) {
+      setAccountsError(String(error));
+    } finally {
+      setAccountSaving(false);
+    }
+  };
+  const starting = launching || (updatePhase === "checking" && continueAfterUpdate.current) || status?.phase === "starting";  const installing = configuring || status?.phase === "configuring";
+  const busy = starting || installing || cleaning || updatePhase !== "idle" || status?.phase === "stopping";
+  const proxyPhase = cleaning ? "cleaning" : cancelling ? "stopping" : updatePhase !== "idle" ? "updating" : statusError ? "error" : status?.proxy_phase || status?.phase || "checking";
   const proxyLabels: Record<string, [string, string]> = {
     idle: ["登录代理未启动", "Login proxy stopped"],
+    cleaning: ["正在清理登录工具占用", "Clearing stale login tool"],
     starting: ["正在启动代理", "Starting proxy"],
     configuring: ["正在配置组件", "Configuring component"],
     initializing: ["代理初始化中", "Initializing proxy"],
@@ -149,6 +304,39 @@ export default function GameLauncher({ language, appSettings, onAppSettingsChang
     void poll();
     return () => { active = false; clearTimeout(timer); };
   }, []);
+  const clearOccupancyIfNeeded = async () => {
+    if (status?.phase === "ready") return true;   // 助手已接管登录代理，无需清理
+    let conflict: Awaited<ReturnType<typeof bridge.checkIdvLoginConflict>> | null = null;
+    try { conflict = await bridge.checkIdvLoginConflict(); }
+    catch { return true; }                        // 检测失败不阻塞正常启动
+    if (!conflict.running) return true;
+    if (!appSettings.idv_login_auto_clean) {
+      setConflictDetail(conflict.detail);
+      return false;
+    }
+    setCleaning(true);
+    setLaunchError("");
+    onLog(zh ? `检测到 IDV-LOGIN 占用（${conflict.detail}），正在自动清理…` : `IDV-LOGIN is holding the login proxy (${conflict.detail}); cleaning automatically…`);
+    try {
+      await bridge.clearIdvLoginOccupancy();
+      return true;
+    } catch (error) {
+      setLaunchError(String(error));
+      return false;
+    } finally { setCleaning(false); }
+  };
+  const cleanAndLaunch = async (remember: boolean) => {
+    if (remember) onAppSettingsChange({ ...appSettings, idv_login_auto_clean: true });
+    setConflictDetail(null);
+    setCleaning(true);
+    setLaunchError("");
+    try {
+      await bridge.clearIdvLoginOccupancy();
+      try { setStatus(await bridge.getLauncherStatus()); } catch (error) { setStatusError(String(error)); }
+      await checkUpdates(true);
+    } catch (error) { setLaunchError(String(error)); }
+    finally { setCleaning(false); }
+  };
   const launch = async () => {
     if (starting || installing) {
       if (checkPending.current) checkPending.current.cancelled = true;
@@ -159,9 +347,21 @@ export default function GameLauncher({ language, appSettings, onAppSettingsChang
       finally { setCancelling(false); }
       return;
     }
+    if (cleaning) return;
     if (!status?.component_path) { setSetup(true); return; }
+    if (!(await clearOccupancyIfNeeded())) return;
     await checkUpdates(true);
   };
+  const launchRef = useRef(launch);
+  launchRef.current = launch;
+  const hostLaunchHandledRef = useRef(onHostLaunchHandled);
+  hostLaunchHandledRef.current = onHostLaunchHandled;
+  useEffect(() => {
+    if (!hostLaunchRequest) return;
+    // 消费掉宿主菜单的一次性请求，避免离开再回到启动页时重复拉起。
+    hostLaunchHandledRef.current?.();
+    void launchRef.current();
+  }, [hostLaunchRequest]);
   const startGame = async () => {
     onLog(zh ? "正在准备游戏并检查登录代理…" : "Preparing the game and checking the login proxy…");
     setLaunching(true);
@@ -175,6 +375,11 @@ export default function GameLauncher({ language, appSettings, onAppSettingsChang
     setLaunchError(message);
     setCheckWarning("");
     setLaunching(false);
+    if (!message) {
+      const stamp = Date.now();
+      setLastLaunch(stamp);
+      try { localStorage.setItem(lastLaunchKey, String(stamp)); } catch { /* storage unavailable */ }
+    }
   };
   const checkUpdates = async (forLaunch: boolean) => {
     if (checkPending.current) return;
@@ -292,20 +497,42 @@ export default function GameLauncher({ language, appSettings, onAppSettingsChang
     } catch (error) { setGameError(String(error)); }
     finally { setChoosing(false); }
   };
-  useEffect(() => {
-    let active = true;
-    setNewsState("loading");
-    bridge.getGameAnnouncements().then((items) => {
-      if (active) { setNews(items); setNewsState("ready"); }
-    }).catch(() => { if (active) setNewsState("error"); });
-    return () => { active = false; };
-  }, [retry]);
-  const openNews = async (url: string) => {
-    setLinkError(false);
-    try { await bridge.openGameAnnouncement(url); }
-    catch { setLinkError(true); }
+  const pickHero = () => heroInput.current?.click();
+  const openHeroMenu = (event: MouseEvent) => {
+    event.preventDefault();
+    const rect = launcherSection.current?.getBoundingClientRect();
+    if (!rect) return;
+    setHeroMenu({
+      x: Math.min(Math.max(8, event.clientX - rect.left), Math.max(8, rect.width - 164 - 8)),
+      y: Math.min(Math.max(8, event.clientY - rect.top), Math.max(8, rect.height - 78 - 8)),
+    });
   };
-  return <section className="game-launcher" aria-label={zh ? "游戏启动" : "Game launch"}>
+  const applyHero = async (file: File | undefined) => {
+    if (!file) return;
+    setHeroError("");
+    if (!file.type.startsWith("image/")) { setHeroError(zh ? "请选择 PNG 或 JPG 图片。" : "Choose a PNG or JPG image."); return; }
+    if (file.size > 5 * 1024 * 1024) { setHeroError(zh ? "头图不能超过 5 MB。" : "The hero image must be 5 MB or smaller."); return; }
+    try {
+      const dataUrl = await heroFromFile(file);
+      setHero(dataUrl);
+      try { localStorage.setItem(heroKey, dataUrl); } catch { setHeroError(zh ? "头图已应用，但体积过大无法记住；重启后会恢复默认。" : "Applied, but too large to remember; the default returns after restart."); }
+    } catch (error) { setHeroError(String(error)); }
+    finally { if (heroInput.current) heroInput.current.value = ""; }
+  };
+  const resetHero = () => {
+    setHero(defaultHero);
+    setHeroError("");
+    try { localStorage.removeItem(heroKey); } catch { /* storage unavailable */ }
+  };
+  const accountName = accounts?.accounts.find((item) => item.uuid === automationSettings.login_account_uuid)?.name;
+  const gameFileName = gamePath ? gamePath.split(/[\\/]/).pop() : "";
+  const componentName = status?.component_path ? status.component_path.split(/[\\/]/).pop() : "";
+  const lastLaunchLabel = lastLaunch
+    ? new Date(lastLaunch).toLocaleString(language, { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })
+    : (zh ? "尚未启动" : "Not launched yet");
+  return <section ref={launcherSection} className="game-launcher" aria-label={zh ? "游戏启动" : "Game launch"}>
+    {conflictDetail !== null && <IdvOccupancyDialog detail={conflictDetail} language={language}
+      onCancel={() => setConflictDetail(null)} onConfirm={(remember) => { void cleanAndLaunch(remember); }} />}
     {updateOpen && <ComponentUpdateDialog info={updateInfo} error={updateError} phase={updatePhase} progress={updateProgress} source={appSettings.update_source} language={language} continuing={continueAfterUpdate.current}
       skipUpdates={skipUpdates} preferenceError={preferenceError} onSkipUpdates={saveUpdatePreference}
       onSource={(source) => onAppSettingsChange({...appSettings, update_source: source})} onClose={() => closeUpdate()} onContinue={() => closeUpdate(true)} onCheck={() => void checkUpdates(continueAfterUpdate.current)} onInstall={() => void installUpdate()}
@@ -314,43 +541,130 @@ export default function GameLauncher({ language, appSettings, onAppSettingsChang
         setCancelling(true);
         void bridge.cancelGameLaunch().catch(error => { setUpdateError(String(error)); setCancelling(false); });
       }} />}
-    <img className="launcher-logo" src="/launcher/logo.png" alt={zh ? "第五人格" : "Identity V"} draggable={false} />
-    <div className="engine-status launcher-proxy-status launcher-status" role="status" aria-live="polite" title={status?.message ? messageLanguage(status.message, language) : undefined}>
-      <span className={`dot ${proxyDot}`} aria-hidden="true" /><span className="launcher-proxy-label" key={proxyPhase}>{proxyLabel}</span>
-    </div>
-    <div className="launcher-bottom">
-      <section className="launcher-news" aria-labelledby="launcher-news-title">
-        <div className="launcher-news-heading">
-          <h2 id="launcher-news-title">{zh ? "活动与公告" : "News and events"}</h2>
-          <button onClick={() => void openNews("https://id5.163.com/news/official/")}>{zh ? "更多" : "More"}</button>
+
+    <section
+      className="launcher-hero"
+      tabIndex={0}
+      onContextMenu={openHeroMenu}
+      aria-label={zh ? "游戏头图，右键更换" : "Game hero; right-click to change"}
+      onKeyDown={(event) => {
+        if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+        event.preventDefault();
+        const rect = launcherSection.current?.getBoundingClientRect();
+        if (rect) setHeroMenu({ x: Math.max(8, (rect.width - 164) / 2), y: 24 });
+      }}
+    >
+      <img src={hero} alt={zh ? "第五人格 · 庄园头图" : "Identity V hero"} draggable={false} />
+      <div className="launcher-veil" aria-hidden="true" />
+      <div className="launcher-hero-status" role="status" aria-live="polite" title={status?.message ? messageLanguage(status.message, language) : undefined}>
+        <span className={`dot ${proxyDot}`} aria-hidden="true" />
+        <span className="launcher-proxy-label" key={proxyPhase}>{proxyLabel}</span>
+      </div>
+      <span className="launcher-hero-tip">{zh ? "右键更换头图" : "Right-click to change hero"}</span>
+      <input ref={heroInput} type="file" accept="image/png,image/jpeg" hidden onChange={(event) => void applyHero(event.target.files?.[0])} />
+    </section>
+    {heroMenu && <div className="launcher-context-menu" role="menu" style={{ left: heroMenu.x, top: heroMenu.y }} onPointerDown={(event) => event.stopPropagation()}>
+      <button role="menuitem" onClick={() => { setHeroMenu(null); pickHero(); }}>{zh ? "更换头图…" : "Change hero…"}</button>
+      <button role="menuitem" disabled={hero === defaultHero} onClick={() => { setHeroMenu(null); resetHero(); }}>{zh ? "恢复默认头图" : "Restore default hero"}</button>
+    </div>}
+
+    <section className="launcher-panel">
+      <div className="launcher-cols">
+        <div className="launcher-col">
+          <div className="launcher-col-head"><span>{zh ? "启动配置" : "Launch setup"}</span><span className="launcher-count">4</span></div>
+          <div className="launcher-row is-first">
+            <div className="launcher-row-copy"><span className="launcher-row-title">{zh ? "游戏分辨率" : "Resolution"}</span><span className="launcher-row-hint">{zh ? "开启引擎时应用" : "Applied when the engine starts"}</span></div>
+            <div className="launcher-row-control">
+              <select value={gameWindow.resolution} disabled={busy} onChange={(event) => onGameWindowChange({ ...gameWindow, resolution: event.target.value as Settings["game_window"]["resolution"] })}>
+                {["2560x1440", "1920x1080", "1600x900", "1280x720"].map((value) => <option key={value} value={value}>{value.replace("x", " × ")}</option>)}
+              </select>
+            </div>
+          </div>
+          <div className="launcher-row">
+            <div className="launcher-row-copy"><span className="launcher-row-title">{zh ? "窗口位置" : "Window position"}</span><span className="launcher-row-hint">{zh ? "多屏时按主屏定位" : "Positioned against the main screen"}</span></div>
+            <div className="launcher-row-control">
+              <select value={gameWindow.position} disabled={busy} onChange={(event) => onGameWindowChange({ ...gameWindow, position: event.target.value as Settings["game_window"]["position"] })}>
+                {Object.entries({
+                  center: zh ? "居中" : "Center",
+                  unrestricted: zh ? "不限制" : "Unrestricted",
+                  top_left: zh ? "左上" : "Top left",
+                  top_right: zh ? "右上" : "Top right",
+                  bottom_left: zh ? "左下" : "Bottom left",
+                  bottom_right: zh ? "右下" : "Bottom right",
+                }).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </select>
+            </div>
+          </div>
+          <div className="launcher-row">
+            <div className="launcher-row-copy"><span className="launcher-row-title">{zh ? "无边框布局" : "Borderless layout"}</span><span className="launcher-row-hint">{zh ? "隐藏标题栏并铺满画面" : "Hide the frame and fill the screen"}</span></div>
+            <div className="launcher-row-control">
+              <label className="launcher-switch"><input type="checkbox" role="switch" checked={gameWindow.borderless_layout} disabled={busy} onChange={(event) => onGameWindowChange({ ...gameWindow, borderless_layout: event.target.checked })} /></label>
+            </div>
+          </div>
+          <div className="launcher-row">
+            <div className="launcher-row-copy"><span className="launcher-row-title">{zh ? "启动后聚焦游戏" : "Focus game after launch"}</span><span className="launcher-row-hint">{zh ? "启动完成把焦点交给游戏" : "Hand focus to the game after launch"}</span></div>
+            <div className="launcher-row-control">
+              <label className="launcher-switch"><input type="checkbox" role="switch" checked={gameWindow.focus_game_on_start} disabled={busy} onChange={(event) => onGameWindowChange({ ...gameWindow, focus_game_on_start: event.target.checked })} /></label>
+            </div>
+          </div>
         </div>
-        {newsState === "loading" && <p role="status">{zh ? "正在加载公告…" : "Loading announcements…"}</p>}
-        {newsState === "error" && <div role="status"><p>{zh ? "公告暂时无法加载，请检查网络后重试。" : "Announcements are unavailable. Check your connection and retry."}</p><button className="launcher-news-retry" onClick={() => setRetry((value) => value + 1)}>{zh ? "重试" : "Retry"}</button></div>}
-        {newsState === "ready" && (news.length ? <ul>{news.map((item) => <li key={item.url}>
-          <button title={item.title} onClick={() => void openNews(item.url)}>{item.title}</button>
-          <time>{new Date(item.release_time * 1000).toLocaleDateString(language, { month: "2-digit", day: "2-digit", timeZone: "Asia/Shanghai" })}</time>
-        </li>)}</ul> : <p>{zh ? "暂无公告" : "No announcements yet"}</p>)}
-        {linkError && <p role="alert">{zh ? "无法打开公告，请检查默认浏览器。" : "Could not open the announcement. Check your default browser."}</p>}
-      </section>
-      <div className="launcher-actions">
-        {(setup || setupMounted) && <section ref={setupPanel} role="dialog" className={`launcher-setup${setupVisible ? " is-visible" : ""}`} aria-labelledby="launcher-setup-title" onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); setSetup(false); } }}>
-          <div className="launcher-setup-heading"><h2 id="launcher-setup-title">{zh ? "启动设置" : "Launch settings"}</h2><button onClick={() => setSetup(false)} aria-label={zh ? "关闭启动设置" : "Close launch settings"}>×</button></div>
-          <p>{zh ? "第五人格游戏程序" : "Identity V executable"}</p>
-          <div className="launcher-setup-path" title={gamePath}>{gamePath || (zh ? "未找到游戏" : "Game not found")}</div>
-          <button disabled={choosing || locating || busy} onClick={() => void chooseGame()}>{zh ? "选择游戏程序" : "Choose game executable"}</button>
-          <p>{zh ? "官方登录组件" : "Official login component"}</p>
-          <div className="launcher-setup-path" title={status?.component_path || undefined}>{status?.component_path || (zh ? "尚未设置" : "Not configured")}</div>
-          <div className="launcher-setup-buttons"><button disabled={choosing || busy || status?.phase === "ready"} onClick={() => void chooseComponent()}>{zh ? "选择登录组件" : "Choose component"}</button><button disabled={choosing || busy || status?.phase === "ready"} onClick={() => void configureComponent(true)}>{zh ? "官方下载" : "Official download"}</button><button disabled={choosing || busy || status?.phase === "ready"} onClick={() => void configureComponent(false)}>{zh ? "自动配置" : "Auto configure"}</button></div>
-          <p className="launcher-setup-note" title={zh ? "自动配置扫描已有组件；官方下载按所选源安装到助手目录。也可选择包含“点我启动工具.bat”的文件夹。退出助手仅关闭自有代理，保留游戏。" : "Scan an existing component or download to the assistant directory using the selected source. You can also select its startup BAT folder. Quitting closes only the owned proxy and keeps the game open."}>{zh ? "自动扫描或按所选源下载配置。组件需安装证书，首次使用需本人登录。" : "Scan or download using your selected source. Certificate installation and first sign-in are required."}</p>
-          <button disabled={busy || !status?.component_path} onClick={() => void checkUpdates(false)}>{zh ? "检查组件更新" : "Check component updates"}</button>
-        </section>}
-        <p className="launcher-game-path" title={gamePath} role="status">{locating ? (zh ? "正在定位游戏…" : "Locating game…") : gamePath || (zh ? "请选择游戏程序" : "Choose the game executable")}</p>
-        <LauncherNotice message={gameError || launchError || statusError || checkWarning || (!busy && status?.message) || ""} language={language} />
-        <div className="launcher-launch-controls">
-          <button className="launcher-start" disabled={cancelling || status?.phase === "stopping" || (!starting && !installing && (choosing || locating || !gamePath || !status || !!statusError))} onClick={() => void launch()}>{cancelling ? (zh ? "正在取消…" : "Cancelling…") : installing ? (zh ? "取消配置" : "Cancel setup") : starting ? (zh ? "取消启动" : "Cancel launch") : (zh ? "启动游戏" : "Launch game")}</button>
-          <button ref={setupTrigger} className="launcher-choose" onClick={() => setSetup((open) => !open)} aria-expanded={setup} aria-label={zh ? "启动设置" : "Launch settings"} title={zh ? "启动设置" : "Launch settings"}><Icon name="settings" /></button>
+        <div className="launcher-vline" aria-hidden="true" />
+        <div className="launcher-col">
+          <div className="launcher-col-head"><span>{zh ? "账号配置" : "Account setup"}</span><span className="launcher-count">4</span></div>
+          <div className="launcher-row is-first">
+            <div className="launcher-row-copy"><span className="launcher-row-title">{zh ? "账号档案" : "Account profile"}</span><span className="launcher-row-hint">{accountName || (zh ? "跟随 IDV-LOGIN 默认账号" : "Use IDV-LOGIN default")}</span></div>
+            <div className="launcher-row-control">
+              <select aria-label={zh ? "启动账号" : "Launch account"} value={automationSettings.login_account_uuid ?? ""} disabled={accountsBusy || accountSaving || busy || !accounts}
+                onChange={(event) => void chooseAccount(event.target.value)}>
+                <option value="">{zh ? "默认账号" : "Default account"}</option>
+                {(accounts?.accounts ?? []).map((account) => <option key={account.uuid} value={account.uuid}>{account.name}{account.channel ? ` · ${account.channel}` : ""}</option>)}
+              </select>
+            </div>
+          </div>
+          <div className="launcher-row">
+            <div className="launcher-row-copy"><span className="launcher-row-title">{zh ? "账号同步" : "Account sync"}</span><span className="launcher-row-hint">{accountNotice || accountsError || (zh ? "从原生工具拉取账号" : "Import accounts from the native tool")}</span></div>
+            <div className="launcher-row-control">
+              <button disabled={accountsBusy || accountSaving || busy} onClick={() => void syncAccounts()}>{accountsBusy ? (zh ? "读取中…" : "Loading…") : (zh ? "同步原生" : "Sync")}</button>
+              <button disabled={accountsBusy || accountSaving || busy} onClick={() => void refreshAccounts()}>{zh ? "刷新" : "Refresh"}</button>
+            </div>
+          </div>
+          <div className="launcher-row">
+            <div className="launcher-row-copy"><span className="launcher-row-title">{zh ? "自动清理登录工具" : "Auto-clean login tool"}</span><span className="launcher-row-hint">{zh ? "启动前清理残留的 IDV-LOGIN" : "Clear a leftover IDV-LOGIN before launch"}</span></div>
+            <div className="launcher-row-control">
+              <label className="launcher-switch"><input type="checkbox" role="switch" checked={appSettings.idv_login_auto_clean} disabled={busy} onChange={(event) => onAppSettingsChange({ ...appSettings, idv_login_auto_clean: event.target.checked })} /></label>
+            </div>
+          </div>
+          <div className="launcher-row">
+            <div className="launcher-row-copy"><span className="launcher-row-title">{zh ? "登录组件" : "Login component"}</span><span className="launcher-row-hint">{componentName || (zh ? "尚未配置" : "Not configured")}</span></div>
+            <div className="launcher-row-control">
+              <button ref={setupTrigger} disabled={choosing || busy} onClick={() => setSetup((open) => !open)} aria-expanded={setup}>{zh ? "配置" : "Configure"}</button>
+            </div>
+          </div>
         </div>
       </div>
-    </div>
+      <div className="launcher-path-row">
+        <span className="launcher-path-label">{zh ? "游戏程序" : "Game executable"}</span>
+        <span className="launcher-path" title={gamePath || undefined}>{locating ? (zh ? "正在定位游戏…" : "Locating…") : gamePath || (zh ? "未找到，请选择" : "Not found; choose it")}</span>
+        <button disabled={choosing || locating || busy} onClick={() => void chooseGame()}>{zh ? "选择游戏程序" : "Choose executable"}</button>
+        <span className="launcher-file-name">{gameFileName}</span>
+      </div>
+      {(setup || setupMounted) && <section ref={setupPanel} role="dialog" className={`launcher-setup${setupVisible ? " is-visible" : ""}`} aria-labelledby="launcher-setup-title" onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); setSetup(false); } }}>
+        <div className="launcher-setup-heading"><h2 id="launcher-setup-title">{zh ? "启动设置" : "Launch settings"}</h2><button onClick={() => setSetup(false)} aria-label={zh ? "关闭启动设置" : "Close launch settings"}>×</button></div>
+        <p>{zh ? "第五人格游戏程序" : "Identity V executable"}</p>
+        <div className="launcher-setup-path" title={gamePath}>{gamePath || (zh ? "未找到游戏" : "Game not found")}</div>
+        <div className="launcher-setup-buttons"><button disabled={choosing || locating || busy} onClick={() => void chooseGame()}>{zh ? "选择游戏程序" : "Choose game executable"}</button></div>
+        <p>{zh ? "官方登录组件" : "Official login component"}</p>
+        <div className="launcher-setup-path" title={status?.component_path || undefined}>{status?.component_path || (zh ? "尚未设置" : "Not configured")}</div>
+        <div className="launcher-setup-buttons"><button disabled={choosing || busy || status?.phase === "ready"} onClick={() => void chooseComponent()}>{zh ? "选择登录组件" : "Choose component"}</button><button disabled={choosing || busy || status?.phase === "ready"} onClick={() => void configureComponent(true)}>{zh ? "官方下载" : "Official download"}</button><button disabled={choosing || busy || status?.phase === "ready"} onClick={() => void configureComponent(false)}>{zh ? "自动配置" : "Auto configure"}</button></div>
+        <p className="launcher-setup-note" title={zh ? "自动配置扫描已有组件；官方下载按所选源安装到助手目录。也可选择包含“点我启动工具.bat”的文件夹。退出助手仅关闭自有代理，保留游戏。" : "Scan an existing component or download to the assistant directory using the selected source. You can also select its startup BAT folder. Quitting closes only the owned proxy and keeps the game open."}>{zh ? "自动扫描或按所选源下载配置。组件需安装证书，首次使用需本人登录。" : "Scan or download using your selected source. Certificate installation and first sign-in are required."}</p>
+        <div className="launcher-setup-buttons"><button disabled={busy || !status?.component_path} onClick={() => void checkUpdates(false)}>{zh ? "检查组件更新" : "Check component updates"}</button></div>
+      </section>}
+      <LauncherNotice message={heroError || gameError || launchError || statusError || checkWarning || (!busy && status?.message) || ""} language={language} />
+      <div className="launcher-actions">
+        <span className="launcher-last">{zh ? "上次启动：" : "Last launch: "}{lastLaunchLabel}</span>
+        <button className="launcher-secondary" disabled={busy} onClick={() => void checkUpdates(false)}>{zh ? "检查更新" : "Check updates"}</button>
+        <button className="launcher-start" disabled={cancelling || cleaning || status?.phase === "stopping" || (!starting && !installing && (choosing || locating || !gamePath || !status || !!statusError))} onClick={() => void launch()}>{cancelling ? (zh ? "正在取消…" : "Cancelling…") : cleaning ? (zh ? "正在清理登录工具…" : "Cleaning stale login tool…") : installing ? (zh ? "取消配置" : "Cancel setup") : starting ? (zh ? "取消启动" : "Cancel launch") : (zh ? "启动游戏" : "Launch game")}</button>
+      </div>
+    </section>
   </section>;
 }

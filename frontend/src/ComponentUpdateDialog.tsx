@@ -53,3 +53,4 @@ export default function ComponentUpdateDialog({ info, error, phase, progress, so
     </footer>
   </dialog>, document.body);
 }
+

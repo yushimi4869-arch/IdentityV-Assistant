@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """临时探测：从 V2 指引图提取红色闭环 + 绿色收尾段，生成航点表。
 
-主人澄清：绿色**不是起点**，是逆时针绕一圈回来后的收尾段（与红色去程区分）。
+用户澄清：绿色**不是起点**，是逆时针绕一圈回来后的收尾段（与红色去程区分）。
 ⇒ 闭环 = 红色主体 + 绿色收尾。起点在金盘处（图上底部）。
 
 方法：HSV 取红（两段 hue 合并）+ 绿 → 骨架 → BFS 按连通顺序排 → 等距重采样。
@@ -148,7 +148,7 @@ print(f"总长 {seg.sum():.0f} px   段长 min/max {seg.min():.1f}/{seg.max():.1
 
 json.dump(dict(
     source=os.path.basename(V2),
-    note="绿色=逆时针绕行后的收尾段（主人澄清，非起点）；红色=去程。闭环。",
+    note="绿色=逆时针绕行后的收尾段（用户澄清，非起点）；红色=去程。闭环。",
     start_map=[int(gx), int(gy)],
     step_px=30, n=len(ws),
     waypoints=[[round(float(x), 1), round(float(y), 1)] for x, y in ws],

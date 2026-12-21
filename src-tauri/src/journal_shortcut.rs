@@ -84,7 +84,7 @@ pub(crate) fn migrate(settings: &mut Value) {
     }
 }
 
-pub(crate) fn matches_game(settings: &Value, process: &str, title: &str, class: &str) -> bool {
+fn matches_game(settings: &Value, process: &str, title: &str, class: &str) -> bool {
     let window = &settings["game_window"];
     let names = window["process_names"].as_array();
     if let Some(names) = names.filter(|names| !names.is_empty()) {

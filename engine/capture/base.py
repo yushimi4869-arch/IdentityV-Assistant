@@ -23,3 +23,4 @@ class Frame:
 class CaptureBackend(ABC):
     @abstractmethod
     def capture(self, region: Rect | None = None, hwnd: int | None = None) -> Frame: ...
+

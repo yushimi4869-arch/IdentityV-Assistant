@@ -151,6 +151,17 @@ def test_click_variation_supports_negative_monitors_and_stays_in_button(monkeypa
     assert len(set(points)) > 100
 
 
+def test_absolute_screen_click_does_not_use_client_conversion() -> None:
+    class ScreenBackend(RecordingBackend):
+        def click_screen(self, point: Point, button: str = "left") -> None:
+            self.calls.append(f"click_screen:{point.x},{point.y}:{button}")
+
+    backend = ScreenBackend()
+    controller = InputController(backend)
+    controller.click_screen(Point(1075, 809))
+    assert backend.calls == ["click_screen:1075,809:left"]
+
+
 def test_login_click_does_not_snap_cursor_back(monkeypatch) -> None:
     position = [(50, 60)]
     moves = []
@@ -179,3 +190,4 @@ def test_login_click_does_not_snap_cursor_back(monkeypatch) -> None:
     assert messages[-2][1] == 0x0201 and messages[-1][1] == 0x0202
     assert len(moves) > 30
     assert max(abs(b[0] - a[0]) for a, b in zip(moves, moves[1:])) < 50
+

@@ -18,7 +18,7 @@ def item(text, x, y):
 
 def slots(n=6):
     names = [name for _, name in loadout.WANT]
-    # ⚠️ 2026-10-21：WANT 改为两件（主人拍板）⇒ 名字表比格子少，
+    # ⚠️ 2026-10-21：WANT 改为两件（用户拍板）⇒ 名字表比格子少，
     #   越界的格子一律 None（"占用但名字未读到"）。
     return {"anchor": (1572, 314), "slots": [
         {"n": i + 1, "occupied": i < n,

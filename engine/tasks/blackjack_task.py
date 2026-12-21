@@ -12,6 +12,7 @@ from core.models import CoordinateSpace, Point, Rect
 from input.mouse_path import curved_route, route_duration
 from input.windows_sendinput import ForegroundLostError, WindowsSendInput
 from tasks.base import AutomationTask, TaskControl, await_with_workers, cancel_tasks
+from tasks.mode_entry import ensure_mode_entry
 from vision.blackjack_detector import BlackjackDetector, MARKS
 from vision.home_detector import detect_home_book
 
@@ -69,6 +70,10 @@ class BlackjackTask(AutomationTask):
             await self._capture(ctx, control)
             window = await self._input_window(ctx, control)
             ctx.input.backend = WindowsSendInput(window.hwnd)
+            entry = await ensure_mode_entry(ctx, control, "blackjack")
+            if entry.status == "closed":
+                await self._log(ctx, "warning", f"黑杰克入口不可用：{entry.detail}")
+                return TaskFinishReason.COMPLETED
             while True:
                 try:
                     await self._cycle(ctx, control)

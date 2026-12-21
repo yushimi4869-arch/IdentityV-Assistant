@@ -154,3 +154,4 @@ class WindowsGraphicsCapture(CaptureBackend):
                 f"client crop {left},{top},{right},{bottom} exceeds captured frame {width}x{height}"
             )
         return image[top:bottom, left:right]
+

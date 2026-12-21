@@ -5,7 +5,7 @@
   `core/input.py:115` 写着：
       run="shift",   # 奔跑（长按）—— 比旧方案的"点按 toggle"合理得多
   它**断言 shift 是长按**、还特意否定了 toggle。
-  而主人 2026-09-30 明确说：**按一次 shift 就开始跑，再按一次取消**（toggle 语义）。
+  而用户 2026-09-30 明确说：**按一次 shift 就开始跑，再按一次取消**（toggle 语义）。
 
   这两者实现完全相反，而且**若真是 toggle，现有代码是错的**：
     `motion.move(run=True)` 发的是 `key_down(shift)` … 一段脉冲后 `key_up(shift)`。
@@ -566,7 +566,7 @@ def main():
     ap.add_argument("--start", default="790,540", help="测速起点（base 坐标 x,y）")
     ap.add_argument("--loadout", choices=("on", "off"), default="on",
                     help="进局前是否买六件套。本工具后半段要进楼探索产出，"
-                         "按主人「等室内我们再买道具」的指令默认 **on**；"
+                         "按用户「等室内我们再买道具」的指令默认 **on**；"
                          "只想测速不想花墨迹就传 --loadout off")
     ap.add_argument("--entry-node", choices=("on", "off"), default="on",
                     help="首入楼节点总闸（回退开关，不必改代码）")

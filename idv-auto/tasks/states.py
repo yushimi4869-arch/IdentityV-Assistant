@@ -9,7 +9,7 @@
      ② 该动作的坐标是否已标定
      任一不过 → 不发输入，把"想做但被拦"记进 `ctx.intents`（**observe 阶段的主要产物**）。
      这正是灰度 observe 模式该有的样子：状态机在真实画面上**完整地跑**，
-     但一根手指都不伸出去，主人拿到的是一张"它打算干什么"的清单。
+     但一根手指都不伸出去，用户拿到的是一张"它打算干什么"的清单。
 
   ── 当前能真正执行的动作 ───────────────────────────────────────
       · `MapNav` 点「导航至出口」：坐标两次独立采集吻合 1px，
@@ -35,12 +35,14 @@
         · **点 UI** = 触摸（`lobby.py` 那套"OCR 认出框再点框中心"的铁律）。
 """
 import time
+from contextlib import contextmanager
 
 import cv2
 import numpy as np
 
 import config
 from core import state as st, vision
+from core.motion import trigger_run_toggle
 
 # ---------------------------------------------------------------- 闸门开关
 # 各动作的坐标标定状态。**False → act() 只记录意图、绝不发输入。**
@@ -61,7 +63,7 @@ READY = dict(
     #      （照样横跳 → 走路一顿一顿）→ 已重标 `off_k=40`（≈1.8s，见 `config.GUIDE_DEBOUNCE`）。
     #   ⚠️ 转向（turn_ready）仍是 2026-09-27 F4 那一次标定，本次**没重验**。
     motion=True,
-    # 按 G 开地图。★ 2026-09-29 **开闸**（主人指定"先做产出、然后保证撤离链稳定"）。
+    # 按 G 开地图。★ 2026-09-29 **开闸**（用户指定"先做产出、然后保证撤离链稳定"）。
     #   键位 2026-09-27 实测通过（`tools/key_probe.py --key g`），且 `NavBrain` 已经
     #   在**同一局真机**里用 G 开/关图几十次（`logs/live/run_nosniff.log`
     #   的 `导航：开地图(定位)` / `导航：关地图(g)`）⇒ 数据源与动作都验过了。
@@ -100,7 +102,7 @@ READY = dict(
     submit_click=True,
     # 提交后按 L「揭示真相」（**撤离链的最后一环**：L → 真相揭示判决 → 结算）。
     # ★ 2026-09-29 **开闸**（D006 灰度晋级）。此前只知语义（D027）、不知按下去发生什么；
-    #   主人手采了 7 帧真彩样本（归档 `pngshots/p0_L_sample/`，来源
+    #   用户手采了 7 帧真彩样本（归档 `pngshots/p0_L_sample/`，来源
     #   `…/Screenshots/按下L揭示真相后的样本画面`）把整条链路钉成实证：
     #     L1 提交清单·已提交态（可带出辞章 6/6，按钮已消失）
     #       ──按 L──▶ L2「真相揭示」判决页（`本局提交 39700` + `点击任意区域继续`）
@@ -115,13 +117,13 @@ READY = dict(
     #   · 箱子 `hud.InteractBadgeReader` 世界锚定，模板匹配，空档 [0.605, 0.875] → 阈 0.75
     #   · 触发方式（门=边沿 / 箱=电平）由 `core.interact.InteractPolicy` 管，
     #     行为等价于 `tools/assist.py::try_interact`（selftest [31] 已钉 11 条）。
-    # ★ 2026-09-29 00:2x **主人点头 → 开闸**（"123一起做了吧"）。
+    # ★ 2026-09-29 00:2x **用户点头 → 开闸**（"123一起做了吧"）。
     #   selftest [31]/[33] 已把行为钉死（门=边沿 / 箱=电平 / 进度环不按 / 已开门禁按 /
     #   拾取面板护栏 / 连按 6 次收手 8s）。开闸即真发 `key_tap("f")`。
     #   ⚠️ 门是**边沿触发**：`_door_armed` 记忆挂在 ctx 上（跨状态），不要改回 per-state。
     interact=True,
     # 开局维修物品（`core.lobby.LobbyRepair` 的 OCR→点图标→校验 链）。
-    # ★ 2026-09-29 开闸：主人原话流程（背包→维修全部→确认→返回）。
+    # ★ 2026-09-29 开闸：用户原话流程（背包→维修全部→确认→返回）。
     #   每一步都先 OCR 认出界面才点，认不出**一个点击都不发**（D008 不盲点）。
     repair=True,
     # 导航决策层（`core.nav.NavBrain`）用的**纯 UI 动作**：开/关地图(G)、切「我的位置」视图。
@@ -133,7 +135,7 @@ READY = dict(
     #   ⚠️ 本闸之外的**总闸**是 `config.NAV["enabled"]` —— 关着时 NavBrain 根本不被调用。
     nav_map=True,
     # 提神嗅盒（`core/sniff.py`）：按 1/2/3 换手持（**幂等**）+ 点左键启用（**toggle**）。
-    # ★ 2026-09-29 主人指定「全自动：自动开 + 开了就跑」→ 开闸。
+    # ★ 2026-09-29 用户指定「全自动：自动开 + 开了就跑」→ 开闸。
     #   本链有**两道**结构保护（都在 `core/sniff.py` 里，且有离线断言）：
     #     ① `plan_load_sniff` 在嗅盒**已开着**时**必返回不动作** ——
     #        唯一危险方向（盲按 toggle 把开着的 buff 关掉）被结构性封死；
@@ -143,7 +145,7 @@ READY = dict(
     #   ⚠️ 同源实现 `tools/assist.py::_enable_sniff_for_load` 真机跑过；本版是"搬进主链"的
     #      版本 → **首次真机使用必须盯 `[嗅盒]` 日志行**，确认读数与实况一致。
     sniff=True,
-    # 开局手持 = **4 号位武器**（`config.WEAPON_ON_ENTRY`，主人 2026-09-29 指定）。
+    # 开局手持 = **4 号位武器**（`config.WEAPON_ON_ENTRY`，用户 2026-09-29 指定）。
     #   按槽位键是**幂等**的（只是"选槽"）→ 不存在"按错把东西换掉"的风险；
     #   唯一副作用是"会顶掉嗅盒 buff"，而此刻**还没开嗅盒**（开局 light + 冷却）
     #   ⇒ 这一拍做最安全。见 `_Base._arm_weapon` 那段注释。
@@ -173,6 +175,44 @@ def _motion(ctx):
     if ctx.motion is None:
         raise RuntimeError("ctx.motion 未接（core.motion.KeyMotion 未创建）")
     return ctx.motion
+
+
+def _rel_mouse_set(ctx, enable, reason):
+    """软调用 engine 侧 `ctx.relative_mouse(enable: bool) -> bool`。
+
+    缺失/不可调用 → 视为不支持，继续旧行为（vendored 旧版不能崩）；
+    调用失败吞异常并记日志，绝不抛到状态机。返回是否成功置位。
+    """
+    fn = getattr(ctx, "relative_mouse", None)
+    if not callable(fn):
+        return False
+    try:
+        ok = bool(fn(bool(enable)))
+    except Exception as e:                      # noqa: BLE001
+        try:
+            ctx.log(f"relative_mouse {'on' if enable else 'off'} 失败: "
+                    f"{type(e).__name__}: {e}")
+        except Exception:                       # noqa: BLE001
+            pass
+        return False
+    try:
+        ctx.log(f"relative_mouse {'on' if enable else 'off'} reason={reason}")
+    except Exception:                           # noqa: BLE001
+        pass
+    return ok
+
+
+@contextmanager
+def _relative_mouse(ctx, reason):
+    """转向窗口：进入前开相对鼠标，finally 一律关（含任何异常兜底路径）。"""
+    activated = False
+    if callable(getattr(ctx, "relative_mouse", None)):
+        activated = _rel_mouse_set(ctx, True, reason)
+    try:
+        yield
+    finally:
+        if activated:
+            _rel_mouse_set(ctx, False, reason)
 
 
 def _begin_round(ctx, origin):
@@ -317,7 +357,7 @@ def _sniff_tick(ctx, now, act):
 def _sniff_active():
     """嗅盒此刻在不在生效 —— 供移动处决定**要不要按住 shift 跑**。
 
-    主人原话：「**开启嗅盒时应该要跑动才对，不然浪费了**」（2026-09-29 真机反馈）。
+    用户原话：「**开启嗅盒时应该要跑动才对，不然浪费了**」（2026-09-29 真机反馈）。
     `core/motion.py::Motion.move(..., run=True)` 早就能跑，只是从来没人调用过。
     """
     if not (getattr(config, "SNIFF", {}) or {}).get("enabled", False):
@@ -382,7 +422,7 @@ def _policy(ctx):
                              pickup_enabled=c.get("pickup_enabled", False),
                              pickup_cd=_pickup_cd,
                              pickup_give_up=c.get("pickup_give_up", 6),
-                             # ★ 2026-10-03（主人"进室内后就别出门"）：大门只在撤离时开。
+                             # ★ 2026-10-03（用户"进室内后就别出门"）：大门只在撤离时开。
                              #   `.get` 兜底：老配置没有该键时按**开**（= 新默认行为）。
                              gate_only_when_evac=c.get("gate_only_when_evac", True),
                              log=None)
@@ -404,7 +444,7 @@ def _policy(ctx):
 def request_entry_if_needed(ctx, enabled=True):
     """中途接管时**补进楼请求**（纯函数，钉子直接测它）。
 
-    ★ 2026-10-03（主人："角色在室外晃悠好几圈"）
+    ★ 2026-10-03（用户："角色在室外晃悠好几圈"）
     真因：`entry_node_requested` **只在 `LobbyWait._release()`（门开放行）置位**
     ⇒ **中途接管的局根本不经过它** ⇒ EntryNode 永不触发 ⇒ 角色一直在室外盲扫
     （`logs/_p16.stdout.log` 实锤：EntryNode **零动作**、Explore 盲扫 8 分钟、Loot 0）。
@@ -461,6 +501,58 @@ class _Base(st.State):
 
     def exit(self, ctx):
         self.release(ctx)
+        # 状态出局兜底：相对鼠标回到 false（try/finally 之外的出边也不漏关）。
+        _rel_mouse_set(ctx, False, "state_exit")
+
+    # ---------------- ★ 停止终闸（2026-12-11 · D006 可回退） ----------------
+    @staticmethod
+    def _stop_gate_cfg():
+        return getattr(config, "STOP_GATE", None) or {}
+
+    def _stop_requested(self, ctx):
+        """读跨进程停止信号。
+
+        契约（与 IVA 生命周期子代理对齐）：`ctx.task_stop_requested` 是无参
+        可调用、返回 bool；属性缺失 / 调用抛异常一律按「未停止」处理 —— 这样
+        IDV-auto 单独跑（无该属性）时行为不变。
+        """
+        sig = getattr(ctx, "task_stop_requested", None)
+        if sig is None:
+            return False
+        if callable(sig):
+            try:
+                return bool(sig())
+            except Exception:              # noqa: BLE001
+                return False
+        return bool(sig)
+
+    def _release_on_stop(self, ctx):
+        """停止时先释放：`motion.stop()` → `inp.release_all()`，顺序在任何转向之前。
+
+        幂等：重复调用安全；单个通道失败只记日志、不抛 —— 停止路径上再抛异常
+        会掩盖原始停止信号。
+        """
+        m = getattr(ctx, "motion", None)
+        if m is not None:
+            try:
+                m.stop()
+            except Exception as e:          # noqa: BLE001
+                try:
+                    ctx.log(f"[停止闸] motion.stop 失败: {type(e).__name__}: {e}")
+                except Exception:           # noqa: BLE001
+                    pass
+        inp = getattr(ctx, "inp", None)
+        release_all = getattr(inp, "release_all", None)
+        if callable(release_all):
+            try:
+                release_all()
+            except Exception as e:          # noqa: BLE001
+                try:
+                    ctx.log(f"[停止闸] inp.release_all 失败: {type(e).__name__}: {e}")
+                except Exception:           # noqa: BLE001
+                    pass
+        # 停止兜底：相对鼠标一并回到 false。
+        _rel_mouse_set(ctx, False, "task_stop")
 
     # ---------- 开局：每局一次「切到 4 号位武器」----------
     # ⚠️ 类级默认 **True** = "当作已经做过" —— 与 `Explore._prep_hold` 的取向一致：
@@ -501,7 +593,7 @@ class _Base(st.State):
             pass
         wcfg = getattr(config, "WEAPON_ON_ENTRY", None) or {}
         wslot = wcfg.get("slot") if wcfg.get("enabled", True) else None
-        # ★★★ 方案 A（2026-10-21 主人拍板"做方案 A"）：**优先用开局前实测的槽位**。
+        # ★★★ 方案 A（2026-10-21 用户拍板"做方案 A"）：**优先用开局前实测的槽位**。
         #   为什么必须这样：`WEAPON_ON_ENTRY["slot"]` 是**配置里的猜测**，
         #   而局内物品栏的槽位顺序是**上一局的遗留状态**（真机 `logs/_cf.png`：
         #   槽1=谎言之眼、槽2=谎言之眼、槽3=被遗忘的信仰 ⇒ 按"槽1"切到的是**夜视仪**，
@@ -594,6 +686,33 @@ class _Base(st.State):
                         return
             except Exception:
                 pass
+        # ★ 2026-12-07 b33（统一可配置奔跑切换键 · D006 可回退）：
+        #   跑键 = RUN_ON_ENTRY["key"]（shift/capslock/c/mouse_right/mouse_middle/
+        #   mouse_x1/mouse_x2 ...），None/"" 回退 method。False = 逐字节旧行为
+        #   （只认 method 的三个右键别名，其余走 shift 回退）。
+        if bool(rcfg.get("run_key_unified_enabled", True)):
+            _run_label = ("开局②奔跑态(先关图防右键被地图吞)"
+                          if closed_for_run else
+                          "开局②奔跑态(点一次鼠标右键，状态切换保持)")
+            ok, available = trigger_run_toggle(
+                ctx, self.act, READY.get("motion", False), _run_label,
+                rcfg=rcfg, with_xy=True)
+            if available:
+                # 鼠标右键/中键/侧键/键盘键同一口径：动作真的发出去才置位。
+                if ok:
+                    try:
+                        ctx.run_armed = True
+                    except Exception:
+                        pass
+                return
+            try:
+                ctx.log("[arm] 当前输入层无右键（IPC/MuMu）→ 回退按一次 shift")
+            except Exception:
+                pass
+            self.act(ctx, "开局②奔跑态(回退：按一次shift，状态切换保持)",
+                     READY.get("motion", False), ctx.inp.key_tap,
+                     (getattr(config, "IDV_KEYS", None) or {}).get("run", "shift"))
+            return
         method = str(rcfg.get("method", "right_click") or "right_click").lower()
         if method in ("right_click", "right", "mouse_right"):
             right_click = getattr(ctx.inp, "right_click", None)
@@ -623,10 +742,10 @@ class _Base(st.State):
                  (getattr(config, "IDV_KEYS", None) or {}).get("run", "shift"))
 
     # ---------- 画面僵死看门狗（core/watchdog.py）----------
-    # ★ 2026-09-29 主人 ground truth：「进入等待房间开始的时候卡在门的边缘，
+    # ★ 2026-09-29 用户 ground truth：「进入等待房间开始的时候卡在门的边缘，
     #   在那个角度进不去。加一个卡死检测，如果当前画面**超过 N 秒没有变化**，
     #   就进入下一步或者说**重新感知画面进行调整**。」
-    # ⚠️ 放在 `_Base` 上而不是只放 `Explore`：主人踩到的正是"顶着门框一路按 W"，
+    # ⚠️ 放在 `_Base` 上而不是只放 `Explore`：用户踩到的正是"顶着门框一路按 W"，
     #   那一刻状态机停在 **FollowLine**（指引线还在），`Explore._stuck_check`
     #   根本轮不到跑 ⇒ 必须全状态共享。
     _stall_lvl = 0
@@ -741,7 +860,7 @@ class _Base(st.State):
             return True
 
         if lvl <= 1:
-            # L1 **退开半步 + 侧移 + 微转** —— 主人的原话是"在那个角度进不去"，
+            # L1 **退开半步 + 侧移 + 微转** —— 用户的原话是"在那个角度进不去"，
             #    所以第一反应不是硬顶，而是**先换角度、先退出门框**再重进。
             self.act(ctx, "僵死L1：退开半步+侧移+微转（脱离门框/墙角）", True,
                      _drive, ctx, 0.6, -1)
@@ -752,8 +871,8 @@ class _Base(st.State):
             self.act(ctx, "僵死L2：后退一大步", True, _drive, ctx, 0.0, -1)
             wd.maneuver_left = 30                        # ≈1.3s
         else:
-            # L3 **换角 + 长走 + 重感知** —— 主人要的"进入下一步 / 重新感知画面调整"。
-            # ★★ 2026-09-29 夜场 C 班（**主人指定的修法**）：转角改**单调同向累积**。
+            # L3 **换角 + 长走 + 重感知** —— 用户要的"进入下一步 / 重新感知画面调整"。
+            # ★★ 2026-09-29 夜场 C 班（**用户指定的修法**）：转角改**单调同向累积**。
             #   原来每次 L3 都掉头 180°，连续触发会**互相抵消**（掉头→前进→松键→静止→
             #   又判僵死→再掉头 180° 转回原朝向）⇒ **净位移 ≈ 0**（真机 150s 僵死 17 次、产出 0）。
             #   现在：**首次 180°、之后每次同向 90°**（3 次 270°、4 次 360°，净旋转真的累积）。
@@ -803,7 +922,7 @@ class _Base(st.State):
     def push_locked(self, ctx):
         """★ 「禁止继续前进」—— 看门狗已自救到 `lock_level`（=**真卡住**，不是误判）。
 
-        2026-09-29 主人 ground truth（真机）：卡死后看门狗 L1/L2/L3 都触发了，
+        2026-09-29 用户 ground truth（真机）：卡死后看门狗 L1/L2/L3 都触发了，
         可"跟线/寻路"一拿回控制权就朝同一方向继续按 W → 又撞回同一堵墙，
         帧差恒 0.05、角色零位移（`logs/run.log` 17:56:53~17:57:10）。
 
@@ -836,6 +955,14 @@ class _Base(st.State):
         `ctx.strict=True`（进 dry_run 之后）才改成抛异常，
         因为那时"该动却动不了"确实是故障。
         """
+        # ★★★ 停止终闸（D006 可回退）：任务已停止 → 先释放再拒绝，绝不发任何原语。
+        #   `STOP_GATE.enabled=False` 时整段跳过，与旧行为逐字节等价。
+        if (bool(self._stop_gate_cfg().get("enabled", True))
+                and self._stop_requested(ctx)):
+            self._release_on_stop(ctx)
+            ctx.record_intent(self.name, what, "task_stop_requested")
+            ctx.log(f"[act] 已停止，拒绝动作: {what}")
+            return False
         q = ctx.quota
         if q is not None:
             ok, why = q.can_act()
@@ -868,7 +995,7 @@ class _Uncalibrated(_Base):
 class Prepare(_Base):
     """备战大厅（选装备 / 修耐久 / 选智者 / 难度 / 开始游玩）。
 
-    ✅ **判据已实测**（`hud.UiModeReader`，基于主人给的三张 1920x1080 截图）：
+    ✅ **判据已实测**（`hud.UiModeReader`，基于用户给的三张 1920x1080 截图）：
        OCR 读界面文字 → `lobby`（命中「开始推演」）/ `prepare`（「准备倒计时」）/
        `in_raid`（「探索目标」「揭示真相」）。判决顺序 lobby → prepare → in_raid。
        这比 `in_match()` 的"局内特征投票"硬得多 —— 后者从来没见过大厅长什么样。
@@ -916,6 +1043,9 @@ class Prepare(_Base):
     _start_clicks = 0          # 累计点了几次（允许重试，但设上限）
     _first_click_t = 0.0       # 第一次点按钮的时间（兜底时间闸的基准）
     _loadout_retry_t = 0.0     # 开局补齐失败后的下一次重试时间戳
+    _loadout_block_log_t = None
+    _loadout_blocked_at = None
+    _loadout_recover_rounds = 0
 
     def enter(self, ctx):
         super().enter(ctx)
@@ -927,6 +1057,9 @@ class Prepare(_Base):
         self._clicked_start = False
         self._click_attempt_t = 0.0
         self._loadout_retry_t = 0.0
+        self._loadout_block_log_t = None
+        self._loadout_blocked_at = None
+        self._loadout_recover_rounds = 0
         # 大厅/备战阶段的画面长时间静止是**正常**的（菜单不动）→ 清掉僵死窗口，
         # 别让上一局残留的计数在大厅里触发自救（大厅里乱按会点坏东西）。
         if getattr(ctx, "stall", None) is not None:
@@ -978,7 +1111,7 @@ class Prepare(_Base):
             _ir.route(cfg=getattr(config, "INDOOR_ROUTE", None)).reset()
         except Exception:
             pass
-        # ★★ 2026-10-01（主人真机反馈"室外的路走得一顿一顿"后裁决 A2）：
+        # ★★ 2026-10-01（用户真机反馈"室外的路走得一顿一顿"后裁决 A2）：
         #   「开局直走」窗口改为**一局只走一次** —— 标记挂在 `ctx`（同 `loadout_armed` 先例），
         #   在这里（`Prepare.enter()`，新一局的入口）复位。
         #   为什么必须改（实证，`logs/run_gpu_test.log` 23:17 那局）：
@@ -1050,6 +1183,8 @@ class Prepare(_Base):
             ctx._explore_prep_reentry_count = 0
             ctx._explore_prep_reentry_at = 0.0
             ctx._explore_prep_reentry_pending = False
+            # ★ 2026-12-07 b37 P0-5：准备房间指纹时刻跨局复位（Explore 的禁直走闸读它）。
+            ctx._prep_room_seen_at = 0.0
         except Exception:
             pass
         # ★ 2026-12-04 Step6 P0：新一局把交互策略的室内/撤离记忆一并复位。
@@ -1187,7 +1322,7 @@ class Prepare(_Base):
     def _run_loadout(self, ctx):
         """跑一次**开局补齐道具**流程（`core.loadout.LoadoutFiller`，**阻塞** 约 20~40s）。
 
-        ★★ 需求源头（主人 2026-09-30 凌晨原话）：
+        ★★ 需求源头（用户 2026-09-30 凌晨原话）：
             「购买的六件套肯定是正常的，肯定是因为你**输了一局又清空背包了**，
               **你每次输掉一局都得补**」
 
@@ -1345,8 +1480,8 @@ class Prepare(_Base):
                 # 维修跑完（阻塞）后，界面刚从背包切回大厅 → **这一拍不点按钮**，
                 # 等下一拍 OCR 稳定再点（避免点在动画中间）。
                 return None
-            # ★★ 2026-09-30：**开局补齐道具**（主人 ground truth：「**每次输掉一局都得补**」）。
-            #   需求源头（主人原话）：
+            # ★★ 2026-09-30：**开局补齐道具**（用户 ground truth：「**每次输掉一局都得补**」）。
+            #   需求源头（用户原话）：
             #     「购买的六件套肯定是正常的，肯定是因为你**输了一局又清空背包了**，
             #       **你每次输掉一局都得补**」
             #   位置与维修同一条：确认在大厅之后、点「开始推演」之前，**整局只做一次**。
@@ -1409,8 +1544,36 @@ class Prepare(_Base):
                 return None
             if (loadout_on and require_ok
                     and getattr(ctx, "_idv_loadout_ok", None) is False):
-                self._note(ctx, "[Prepare] ✗ 道具未购齐（require_success=True），拦截「开始推演」防空背包开局")
+                log_gap = max(0.0, float(
+                    loadout_cfg.get("fail_block_log_interval_sec", 15.0) or 0.0))
+                rec_sec = max(0.0, float(
+                    loadout_cfg.get("fail_recover_retry_sec", 30.0) or 0.0))
+                rec_max = max(0, int(
+                    loadout_cfg.get("fail_recover_max_rounds", 3) or 0))
+                if getattr(self, "_loadout_blocked_at", None) is None:
+                    self._loadout_blocked_at = now
+                if (rec_sec > 0.0 and rec_max > 0
+                        and getattr(self, "_loadout_recover_rounds", 0) < rec_max
+                        and (now - self._loadout_blocked_at) >= rec_sec):
+                    self._loadout_recover_rounds = int(
+                        getattr(self, "_loadout_recover_rounds", 0)) + 1
+                    self._loadout_blocked_at = None
+                    self._loadout_retry_t = 0.0
+                    try:
+                        ctx._idv_loadout_done = False
+                        ctx._idv_loadout_ok = None
+                        ctx._idv_loadout_attempts = 0
+                    except Exception:
+                        pass
+                    self._note(ctx, "[Prepare] ↻ 采购拦截 %.0fs 超时，触发自愈重购（第 %d/%d 轮）"
+                               % (rec_sec, self._loadout_recover_rounds, rec_max))
+                    return None
+                last_log = getattr(self, "_loadout_block_log_t", None)
+                if log_gap <= 0.0 or last_log is None or (now - last_log) >= log_gap:
+                    self._loadout_block_log_t = now
+                    self._note(ctx, "[Prepare] ✗ 道具未购齐（require_success=True），拦截「开始推演」防空背包开局")
                 return None
+            self._loadout_blocked_at = None
             # ★ 2026-09-28 新增：全自动点「开始推演」
             # ★ 2026-09-29 改：**允许重试**。原版 `_clicked_start=True` 之后就永不再点 ——
             #   万一第一次点击被 toast / 界面动画吃掉，会**永久卡在大厅**（真机暴露）。
@@ -1488,7 +1651,7 @@ class LobbyWait(_Base):
         ② `in_raid` 必须**连续 `CONFIRM_N` 次新鲜 OCR** 都点头 → 杀单帧丢字误判；
         ③ 连击**只在刷新 OCR 的那一拍**计数（否则 22.5Hz 主循环会在 4s 内自己凑满连击）。
 
-    ★★ 2026-09-29 **第三次**修「倒计时里就开走」——这次按**主人的 ground truth** 重写闸门：
+    ★★ 2026-09-29 **第三次**修「倒计时里就开走」——这次按**用户的 ground truth** 重写闸门：
        「在整备房间里**得等倒计时结束再穿门**，这样稳定一些；穿过门后按 G 打开地图，
         就会有角色标记了。很多次在准备大厅直接卡死在房间角落。」
        前两次的毛病都出在**拿「探索目标」当进局判据**（它是**正判据**，而「探索目标」
@@ -1559,7 +1722,7 @@ class LobbyWait(_Base):
     def update(self, ctx):
         now = time.time()
 
-        # ==== ① 门开没开 —— **主人 ground truth 的主判据**（窄带，两侧判据）====
+        # ==== ① 门开没开 —— **用户 ground truth 的主判据**（窄带，两侧判据）====
         #  ⚠️ 这条**先于**全屏模式 OCR。旧的全屏那条是"概率性丢字"的，只留作"退回大厅"用。
         if now - self._last_prep >= self.PREP_EVERY:
             self._last_prep = now
@@ -1614,7 +1777,7 @@ class LobbyWait(_Base):
 class EnterGate(_Base):
     """开局**对准大门再走** —— 「等倒计时结束」之后的第一步。
 
-    ★★ 2026-09-29 主人 ground truth（需求源头，原话）：
+    ★★ 2026-09-29 用户 ground truth（需求源头，原话）：
        「开局的应对方式我认为还是**等倒计时结束了再走**，然后走之前**以准心为基准
         对准大门再走**，不然老是撞角落。」
        · 「等倒计时结束再走」= `LobbyWait` 的三重闸（已落地）+ 本状态里的
@@ -1690,6 +1853,7 @@ class EnterGate(_Base):
     _t0 = 0.0
     _last_prep = 0.0
     _prep_hold = True           # ★ 初值保守：还没读数 → 先当"门没开"，一步不走
+    _prep_false_streak = 0      # ★ C. 连续 `prep=False` 采样计数（三连闸，见 config.STOP_GATE）
     _last_msg = ""
     _just_turned = False        # ★ 刚发过转向 ⇒ 下一拍先等画面稳定（修震荡）
     # ★ 2026-12-07 b32 P0-2（D006 可回退）：ALIGN 丢门宽限 + SEEK 转向方向跟随。
@@ -1702,6 +1866,23 @@ class EnterGate(_Base):
     _ppd_prev_deg = None        # 上一条 ALIGN 命令的转角（°，None=无待收样本）
     _ppd_prev_box = None        # ★ b26：上一条命令发出时的门外接框（裁边样本过滤用）
     _ppd_prev_area = None       # ★ b26：上一条命令发出时的门面积（面积突变样本过滤用）
+    # ★ 2026-12-07 b37 P0-3（D006 可回退）：连续"转向零变化"拍数（enter 复位）。
+    _turn_no_effect_ticks = 0
+    # ★ b37 P0-3 加固：这条转向命令发出时的 off。零变化必须同时满足
+    #   「settle 首末不动」+「相对转向前的 off 也没动」，否则慢拍下"转完才进窗口"
+    #   会把每一次成功转向都误判成零变化（窗口首末都在新位置）。
+    _last_turn_off = None
+    # ★ 2026-12-07 b37 P0-4（D006 可回退）：本轮已完成"证伪回 SEEK / WALK 停步回 ALIGN"轮数。
+    _seek_rounds = 0
+    # ★★★ 2026-12-11 b38 P0（D006 可回退）：**穿门单向锁**。
+    #   过夜实测：穿门后蓝门从反侧重新出现，WALK 伺服反向追门又走回准备房。
+    #   `_walk_commit=True` 后本段 WALK 不再读门/转向，只保持 W 直到开图确认。
+    _walk_commit = False
+    _walk_commit_t0 = 0.0
+    _walk_commit_sent = False
+    _walk_prev_off = None
+    _walk_prev_area = None
+    _walk_seen_frames = 0
 
     @staticmethod
     def _cfg():
@@ -1747,7 +1928,10 @@ class EnterGate(_Base):
     def enter(self, ctx):
         super().enter(ctx)
         from core import hud as _hud
-        self._rd = _hud.PortalReader(log=getattr(ctx, "log", None))
+        c = self._cfg()
+        # ★ 2026-12-07 b37 P0-1：把 ENTER_GATE 段整体透传（PortalReader 只读它认识的键：
+        #   band/roi/min_area/union_*；未知键一律忽略，既有默认值不变）。
+        self._rd = _hud.PortalReader(cfg=c, log=getattr(ctx, "log", None))
         self._cx = int(_hud.CROSSHAIR_XY[0])
         # ★ 触发凭据**只在 enter 取一次**（然后立刻把 ctx 上的置回 False）。
         #   ⚠️ 不能在 update() 里每拍检查 `ctx.gate_pending` —— 那样第一拍消费掉、
@@ -1770,6 +1954,7 @@ class EnterGate(_Base):
         self._t0 = time.time()
         self._last_prep = 0.0
         self._prep_hold = True
+        self._prep_false_streak = 0
         self._last_msg = ""
         self._just_turned = False   # ★ 修震荡：enter 时复位"刚转过"标记
         # ★ 2026-12-07 b32 P0-2：宽限/方向跟随状态每次进本状态复位（不跨局沿用）。
@@ -1782,6 +1967,14 @@ class EnterGate(_Base):
         self._ppd_prev_deg = None
         self._ppd_prev_box = None   # ★ b26：裁边/面积突变过滤样本生命周期同 prev_deg
         self._ppd_prev_area = None
+        # ★ 2026-12-07 b37 P0-3/P0-4：零变化守卫计数 + 轮次双闸计数（每轮 enter 复位）。
+        self._turn_no_effect_ticks = 0
+        self._seek_rounds = 0
+        self._last_turn_off = None
+        # ★ b50 P0-3：转向实测遥测的"每条命令只打一次"签名（每局复位）。
+        self._b50_tele_sig = None
+        # ★ b38：穿门单向锁每局/每段 WALK 复位。
+        self._reset_walk_commit()
         # ★ 2026-12-05 夜（b17）：交接**双确认**的计数（enter 复位）。
         self._handoff_ok = 0
         # ★ 每局复位"切到 4 号位武器"闩 —— 本状态是全流程**第一个发转向拖动**的地方，
@@ -1790,6 +1983,73 @@ class EnterGate(_Base):
         # 本状态里"原地等倒计时/对方向"都是**预期**行为，别被看门狗当成卡死
         if getattr(ctx, "stall", None) is not None:
             ctx.stall.reset()
+
+    def _reset_walk_commit(self):
+        """复位一段 WALK 的穿门单向锁（进入 WALK / 回 ALIGN / 重试时调用）。"""
+        self._walk_commit = False
+        self._walk_commit_t0 = 0.0
+        self._walk_commit_sent = False
+        self._walk_prev_off = None
+        self._walk_prev_area = None
+        self._walk_seen_frames = 0
+
+    def _maybe_begin_walk_commit(self, ctx, c, off_px, area, now):
+        """WALK 中判断"已经穿门"并锁单向前进（b38，D006 可回退）。
+
+        两种独立证据，任一命中即锁：
+          ① 门偏反侧跳变（+31→-245 / +338→-172）——同一扇门从正面滑到背面；
+          ② 门面积骤降（130k→17k）——门框已被身体/门洞遮掉大半。
+        锁定后不再让 PortalReader 参与转向；走满 `walk_commit_hold_sec` 后由
+        `_finish_walk` 开图三态确认（True=出门 / False=回 SEEK / None=交还）。
+        """
+        if not bool(c.get("walk_commit_enabled", True)):
+            return False
+        if self._walk_t0 <= 0:
+            return False
+        min_fwd = float(c.get("walk_commit_min_forward_sec", 0.45) or 0.0)
+        if now - self._walk_t0 < min_fwd:
+            self._walk_prev_off = float(off_px)
+            self._walk_prev_area = int(area)
+            self._walk_seen_frames += 1
+            return False
+
+        min_frames = int(c.get("walk_commit_min_frames", 1) or 0)
+        prev_off = self._walk_prev_off
+        prev_area = self._walk_prev_area
+        reason = None
+        if self._walk_seen_frames >= min_frames and prev_off is not None:
+            flip_px = float(c.get("walk_commit_flip_px", 120.0) or 0.0)
+            d_off = float(off_px) - float(prev_off)
+            if (flip_px > 0.0 and float(prev_off) * float(off_px) < 0.0
+                    and abs(d_off) >= flip_px):
+                reason = ("反侧跳变 %+d→%+dpx（Δ%d）"
+                          % (int(prev_off), int(off_px), int(d_off)))
+        if (reason is None and self._walk_seen_frames >= min_frames
+                and prev_area is not None):
+            min_area = float(c.get("walk_commit_min_area", 20000.0) or 0.0)
+            ratio = float(c.get("walk_commit_area_drop_ratio", 0.5) or 0.0)
+            if (min_area > 0.0 and ratio > 0.0
+                    and float(prev_area) >= min_area
+                    and float(area) <= float(prev_area) * ratio):
+                reason = ("面积骤降 %d→%d（%.0f%%）"
+                          % (int(prev_area), int(area),
+                             100.0 * float(area) / max(float(prev_area), 1.0)))
+        if reason is not None:
+            self._walk_commit = True
+            self._walk_commit_t0 = now
+            self._lost = 0
+            self._lost_mono_t0 = 0.0
+            self._last_cmd = None
+            self._last_servo_t = 0.0
+            hold = float(c.get("walk_commit_hold_sec", 0.9) or 0.0)
+            ctx.log("[对准大门] 已穿门：%s → 锁定前进 %.2fs，不再反向追门"
+                    % (reason, hold))
+            return True
+
+        self._walk_prev_off = float(off_px)
+        self._walk_prev_area = int(area)
+        self._walk_seen_frames += 1
+        return False
 
     def _note(self, ctx, msg):
         """同一结论只打一次日志（这一状态会每拍调，别刷屏）。"""
@@ -1818,8 +2078,15 @@ class EnterGate(_Base):
             return
         tol = float(c.get("align_settle_tol", 4.0))
         poll = max(0.02, float(c.get("align_settle_poll", 0.10)))
+        # ★ 2026-12-07 b37 P0-3（D006 可回退）：转向零变化守卫的**窗口首末读数**。
+        #   只有"进 settle 时门已在视野"（was_found=True）的窗口才计数：
+        #   `was_found=False`（刚发 -30° 转向、门还没进视野）的窗口按旧路径返回。
+        guard_on = bool(c.get("align_zero_change_guard_enabled", True))
         t0 = time.monotonic()
         prev = None
+        first_x = None
+        last_x = None
+        valid_n = 0
         was_found = bool((r or {}).get("found"))
         while time.monotonic() - t0 < settle:
             time.sleep(poll)
@@ -1834,11 +2101,38 @@ class EnterGate(_Base):
                 #   不能在第 1 次 0.10s 轮询就提前退，等满 settle 或等到门进视野再交上层。
                 if not was_found:
                     continue
-                return                          # 门转出视野 → 让上层回 SEEK
+                return                          # 门转出视野 → 让上层回 SEEK（本窗口不计入）
             x = int(cur["center"][0])
+            if first_x is None:
+                first_x = x
+            last_x = x
+            valid_n += 1
             if prev is not None and abs(x - prev) <= tol:
+                # 稳定判据成立 ⇒ 本窗口结束。首末零变化 = 转向很可能没生效。
+                # ⚠️ 还必须和「转向前的 off」比：慢拍下转向已经完成、窗口首末都在
+                #   新位置时，只看首末会把每一次成功转向都误判成零变化。
+                if (guard_on and was_found and valid_n >= 2
+                        and first_x is not None and last_x is not None
+                        and self._last_turn_off is not None
+                        and abs((first_x - self._cx) - float(self._last_turn_off)) <= tol):
+                    if abs(last_x - first_x) <= 1:
+                        self._turn_no_effect_ticks += 1
+                    else:
+                        self._turn_no_effect_ticks = 0
+                elif guard_on:
+                    self._turn_no_effect_ticks = 0
                 return                          # 稳定了
             prev = x
+        if (guard_on and was_found and valid_n >= 2
+                and first_x is not None and last_x is not None
+                and self._last_turn_off is not None
+                and abs((first_x - self._cx) - float(self._last_turn_off)) <= tol):
+            if abs(last_x - first_x) <= 1:
+                self._turn_no_effect_ticks += 1
+            else:
+                self._turn_no_effect_ticks = 0
+        elif guard_on:
+            self._turn_no_effect_ticks = 0
 
     def _align_lost(self, ctx, c):
         """★ 2026-12-07 b32 P0-2（D006 可回退）：ALIGN 里「门不见了」的统一出口。
@@ -1862,6 +2156,9 @@ class EnterGate(_Base):
                     pass
             return None
         self._align_lost_streak = 0
+        # ★ b37 P0-3：回 SEEK 换向 ⇒ 零变化计数清零（下一段对准从干净状态起）。
+        self._turn_no_effect_ticks = 0
+        self._last_turn_off = None
         if (bool(c.get("seek_follow_last_turn_dir_enabled", True))
                 and self._last_align_deg != 0.0):
             self._seek_dir = -1.0 if self._last_align_deg < 0.0 else 1.0
@@ -1875,16 +2172,49 @@ class EnterGate(_Base):
         if not self._armed:
             ctx.log("[对准大门] 缺『刚离开准备房间』的凭据（gate_pending=False）"
                     "→ 跳过对准，直接交还 Explore")
+            self._turn_no_effect_ticks = 0
             return "Explore"
         if not c.get("enabled", True):
+            self._turn_no_effect_ticks = 0
+            return "Explore"
+
+        # ==== ★ 停止终闸（D006 可回退）：停止后不进 SEEK/ALIGN、不发扫视/对准转向 ====
+        #   每拍开头复查同一停止信号；已停止则先释放，再走既有超时交还分支
+        #   （`return "Explore"`，与兜底超时同一出边，不新造状态转移）。
+        sg = self._stop_gate_cfg()
+        if (bool(sg.get("enabled", True))
+                and bool(sg.get("entry_gate_stop_guard_enabled", True))
+                and self._stop_requested(ctx)):
+            self._release_on_stop(ctx)
+            self._note(ctx, "任务已停止 → 交还 Explore（不再对准/转向）")
             return "Explore"
 
         now = time.time()
-        if now - self._t0 >= float(c.get("max_sec", 12.0)):
-            self._note(ctx, "兜底超时 %.0fs → 交还 Explore（绝不无限走）" % (now - self._t0))
+        # ★★★ 2026-12-07 b37 P0-4（D006 可回退）：**轮次 + 墙钟双闸** ★★★
+        #   事故（`journal_20261207_221931.log`）：`max_sec=28` 按墙钟一刀切，
+        #   本局 4 次对准+WALK 已烧 25s，第 1/3 轮重试刚开头（22:50:25）就被切走。
+        #   现在：`max_sec` 到点但 `_seek_rounds < verify_min_rounds` ⇒ 不交还，
+        #   继续完成下一轮；`max_sec_abs` 是绝对墙钟上限（防死循环），到点无条件交还。
+        #   ⚠️ D006：`verify_min_rounds=0` ⇒ 逐字节旧纯墙钟行为；
+        #      `max_sec_abs=0.0` ⇒ 不设绝对上限。
+        _elapsed = now - self._t0
+        _max_abs = float(c.get("max_sec_abs", 0.0) or 0.0)
+        if _max_abs > 0.0 and _elapsed >= _max_abs:
+            self._turn_no_effect_ticks = 0
+            self._note(ctx, "兜底超时 %.0fs → 交还 Explore（绝不无限走）" % _elapsed)
             return "Explore"
+        if _elapsed >= float(c.get("max_sec", 12.0)):
+            _min_rounds = int(c.get("verify_min_rounds", 0) or 0)
+            if _min_rounds <= 0 or self._seek_rounds >= _min_rounds:
+                self._turn_no_effect_ticks = 0
+                self._note(ctx, "兜底超时 %.0fs → 交还 Explore（绝不无限走）" % _elapsed)
+                return "Explore"
+            self._note(ctx, "墙钟已满 %.0fs 但仅完成 %d 轮 → 继续完成第 %d 轮"
+                       % (_elapsed, self._seek_rounds, self._seek_rounds + 1))
 
         # ==== ② 「准备」还在 → 门没开 → 一步都不走（与 LobbyWait 同一判据）====
+        prep_n = int((getattr(config, "STOP_GATE", None) or {})
+                     .get("entry_prep_confirm_n", 3) or 0)
         if now - self._last_prep >= self.PREP_EVERY:
             self._last_prep = now
             try:
@@ -1896,21 +2226,34 @@ class EnterGate(_Base):
                         % ("" if hold else "已不",
                            "**门未开 → 原地等倒计时**" if hold else "门已开 → 开始对准"))
             self._prep_hold = hold
-        if self._prep_hold:
+            # ★ C. 三连闸：prep=True 立即清零；prep=False 累计计数（D006：n≤1 旧行为）。
+            if hold:
+                self._prep_false_streak = 0
+            elif prep_n > 1:
+                self._prep_false_streak += 1
+        # 放行判据：旧行为（prep_n≤1）只看 hold；新行为要求连续 n 次 prep=False。
+        released = (self._prep_false_streak >= prep_n) if prep_n > 1 \
+            else (not self._prep_hold)
+        if not released:
             if getattr(ctx, "stall", None) is not None:
                 ctx.stall.reset()               # 刻意原地等（画面当然不动）
+            if prep_n > 1:
+                ctx.log("[对准大门] prep_hold %d/%d · relative_mouse=off → 暂不放行，继续等待"
+                        % (self._prep_false_streak, prep_n))
             return None
 
         # ==== ③ 量门 + 相位推进 ====
         r = self._rd.read(getattr(ctx, "frame", None))
         found = bool(r["found"])
         area = int(r["area"])
+        # ★ b46 P0-3：准备房现场帧 + 读数落盘（默认关；绝不抛异常/不阻塞）。
+        self._prep_diag(ctx, c, r)
 
         # ★★ 2026-09-30 真机事故：**出手转向/走动之前，先把手持切到武器。**
         #   为什么必须在这里、而不是等 `Explore`：
         #     本状态是全流程**第一个发转向拖动**的地方（SEEK 的扫视 / ALIGN 的对准），
         #     而 `minitouch` 的短位移拖动会被 Android 读成**点击**；
-        #     无鼠标模式下点击 = **鼠标左键**；开局手持是**槽 1 嗅盒**（主人配的道具栏）
+        #     无鼠标模式下点击 = **鼠标左键**；开局手持是**槽 1 嗅盒**（用户配的道具栏）
         #     ⇒ 左键落在嗅盒上 = **打开嗅盒**，buff 一路烧、没人按 shift 跑
         #     ⇒ 一整盒 8000 墨迹的嗅盒被烧光（真机 14:44:45→14:45:46 实拍耐久条
         #        138px → 3px + 修理标记 0.989，`logs/_mapref/measure_bars_wide.txt`）。
@@ -1950,6 +2293,7 @@ class EnterGate(_Base):
             if self._steps >= int(c.get("look_max_steps", 11)):
                 self._note(ctx, "原地转了 %d 步仍看不到大门（门还没开？/ 不在视野）"
                            "→ 交还 Explore" % self._steps)
+                self._turn_no_effect_ticks = 0
                 return "Explore"
             # ★★★ 2026-12-07 b32 P0-2（D006 可回退）：**SEEK 跟随最近一次 ALIGN 转向方向**。
             #   现场（`journal_20261207_115303.log` L278-314）：ALIGN 刚向左转 -30°
@@ -1962,14 +2306,16 @@ class EnterGate(_Base):
                               if bool(c.get("seek_follow_last_turn_dir_enabled", True))
                               else 1.0)
             self._steps += 1
-            sent = self.act(ctx, "对准大门：扫视第 %d/%d 步（转 %+.0f°）"
-                            % (self._steps, int(c.get("look_max_steps", 11)), deg),
-                            READY["motion"], ctx.motion.turn_deg, deg)
+            with _relative_mouse(ctx, "enter_seek"):
+                sent = self.act(ctx, "对准大门：扫视第 %d/%d 步（转 %+.0f°）"
+                                % (self._steps, int(c.get("look_max_steps", 11)), deg),
+                                READY["motion"], ctx.motion.turn_deg, deg)
             # ★ 2026-12-06（b19）：扫视命令后也记"刚转过"。
             #   事故（`journal_20261206_102836.log` 10:30:26~28）：第 10 步（350°）看到门
             #   （x=1344），但相机**还在完成那 35° 扫视**，ALIGN 读到瞬时 +591px 又发 +17°
             #   ⇒ 两条命令叠加 ~52°，门直接转出视野 ⇒ 第 11 步再转空 ⇒ 交还 Explore。
             self._just_turned = bool(sent)
+            self._last_turn_off = None          # ★ b37 P0-3：SEEK 的转向不参与零变化判据
             return None
 
         if self._phase == self.ALIGN:
@@ -1995,15 +2341,103 @@ class EnterGate(_Base):
             #   受控 A/B（`logs/_mapref/exp_align_ab.py`，同一转偏起点）：
             #     连发 4 条 → 终点 −78px **未收敛**；等稳定 **2 条 0.59s 收敛**。
             #   ⚠️ `align_settle_sec=0` ⇒ 一步都不等（恢复旧行为，D006）。
+            _b50_r0_cx = (r.get("center") or [None])[0] if bool(r.get("found")) else None
             self._settle_align(ctx, r, c, now)
             r = self._rd.read(getattr(ctx, "frame", None))
             if not r["found"]:
                 return self._align_lost(ctx, c)
             self._align_lost_streak = 0
             off = int(r["center"][0]) - self._cx      # >0 = 门在准心右边
+            # ★★★ 2026-12-20 b50 P0-2（D006 可回退）：**同拍读数跳变 → 再等一次重读** ★★★
+            #   b49 真机 prep_diag 实录（journal_20261220_220822.log 22:09:57~59）：
+            #   同一拍里拍首读门 x=1117（off +157），`_settle_align` 复读却拿到 x=724
+            #   （off −236，0.45s 内跳 393px≈41°）⇒ 旧代码拿复读直接发转向 ⇒ 命令建在
+            #   "镜头还在动"的读数上 ⇒「越转越远守卫」随即判失效 → 停转直接走 → WALK
+            #   0.45s 又 rebreak 回 ALIGN……循环直到丢门。
+            #   现在：复读与拍首读数相差 > `align_read_jump_px` ⇒ sleep + grab + 重读
+            #   （最多 `align_read_jump_tries` 次）；重读稳定就按新读数算，仍跳变也照常
+            #   往下走（有界，绝不死等）。`align_read_jump_reread_enabled=False` ⇒ 旧行为。
+            if (bool(c.get("align_read_jump_reread_enabled", True))
+                    and _b50_r0_cx is not None):
+                _b50_jpx = float(c.get("align_read_jump_px", 160.0) or 0.0)
+                _b50_jump = abs(off - (int(_b50_r0_cx) - self._cx))
+                if _b50_jpx > 0.0 and _b50_jump > _b50_jpx:
+                    _b50_tries = max(1, int(c.get("align_read_jump_tries", 2) or 1))
+                    _b50_wait = max(0.05, float(c.get("align_read_jump_wait_sec", 0.25) or 0.25))
+                    ctx.log("[对准大门] 同拍读数跳变 %dpx（拍首 %+d → 复读 %+d，> %.0fpx）"
+                            "→ 再等 %.2fs 重读（最多 %d 次）"
+                            % (_b50_jump, int(_b50_r0_cx) - self._cx, off, _b50_jpx,
+                               _b50_wait, _b50_tries))
+                    for _b50_k in range(_b50_tries):
+                        time.sleep(_b50_wait)
+                        if callable(getattr(ctx, "grab", None)):
+                            try:
+                                ctx.grab()
+                            except Exception:          # noqa: BLE001
+                                pass
+                        _b50_r2 = self._rd.read(getattr(ctx, "frame", None))
+                        if not _b50_r2["found"]:
+                            return self._align_lost(ctx, c)
+                        r = _b50_r2
+                        off = int(r["center"][0]) - self._cx
+                        if abs(off - (int(_b50_r0_cx) - self._cx)) <= _b50_jpx:
+                            break
+                    ctx.log("[对准大门] 重读后偏差 %+dpx（拍首 %+dpx）"
+                            % (off, int(_b50_r0_cx) - self._cx))
+            # ★★★ 2026-12-20 b50 P0-3（D006 可回退）：**转向实测遥测** ★★★
+            #   b49 两局 ALIGN 的「命令角 vs 实际门移」只有"转过/没转"的定性日志，
+            #   事后无法判定转向通道到底给了多少位移。这里每条命令**只用一次**：
+            #   `转向实测：命令 −15° · off −472 → −561（Δ−89px，预期 +240px）`。
+            #   `align_turn_telemetry_enabled=False` ⇒ 不打（旧行为）。
+            _b50_pv_deg = getattr(self, "_b46_prev_deg", None)
+            _b50_pv_off = getattr(self, "_b46_prev_off", None)
+            if (bool(c.get("align_turn_telemetry_enabled", True))
+                    and _b50_pv_deg is not None and _b50_pv_off is not None):
+                _b50_sig = (float(_b50_pv_deg), float(_b50_pv_off))
+                if getattr(self, "_b50_tele_sig", None) != _b50_sig:
+                    self._b50_tele_sig = _b50_sig
+                    try:
+                        _b50_pd = self._base_px_per_deg(ctx, c)
+                        if bool(c.get("align_auto_calib", True)) and self._ppd_est:
+                            _b50_pd = float(self._ppd_est)
+                        _b50_exp = int(round(-float(_b50_pv_deg) * float(_b50_pd)))
+                        ctx.log("[对准大门] 转向实测：命令 %+.0f° · off %+d → %+d"
+                                "（Δ%+dpx，预期 %+dpx）"
+                                % (float(_b50_pv_deg), int(_b50_pv_off), off,
+                                   off - int(_b50_pv_off), _b50_exp))
+                    except Exception:                  # noqa: BLE001
+                        pass
             # ★ 2026-12-06（b19）：**转向比例自标定**（下面 `_update_ppd` 有真机依据）。
             #   先消费上一条命令的样本，再决定这一拍转多少。
             self._update_ppd(ctx, c, off, r=r)
+            # ★★★ 2026-12-20 b46 P0-1（D006 可回退）：**确定性放行** ★★★
+            #   用户红线：「加页手记蓝门为**固定位置**，需**确定性对准**，不得依赖蓝检测/
+            #   自标定随机发挥」。真机 17:22:29：SEEK 首读门在 x=950（准心 960，偏差 −10px，
+            #   **本来就正对**），ALIGN 复读却拿到 −100px ⇒ 发 −6° ⇒ −366px ⇒ −524px
+            #   ⇒ 门转出视野 ⇒ 11 步扫空 ⇒ 角色卡在准备房（用户肉眼确认）。
+            #   根因＝**读数反馈不可信时还在按反馈转**。蓝门实测宽 ≈213px（面积 45357），
+            #   宽容差内**一步都不转**、直接按 W 走。
+            _walk_off = float(c.get("align_walk_off_px", 0.0) or 0.0)
+            if (bool(c.get("align_walk_off_enabled", False)) and _walk_off > 0.0
+                    and abs(off) <= _walk_off):
+                self._note(ctx, "门在宽容差内（偏差 %+dpx ≤ %.0fpx）→ 蓝门固定位置，"
+                                "**不转直接走**" % (off, _walk_off))
+                self._enter_walk_b46(ctx, c, now)
+                return None
+            # ★★★ b46 P0-2：**越转越远守卫** ★★★
+            #   上一条转向命令发出后 |off| 反而比发令时涨了 > `align_worsen_px`
+            #   ⇒ 反馈方向与命令不符（视角漂移 / 读数跳变 / 检测换了块），继续转只会把门
+            #   彻底转出视野 ⇒ **立刻停转、直接走**。
+            _prev_deg = getattr(self, "_b46_prev_deg", None)
+            _prev_off = getattr(self, "_b46_prev_off", None)
+            if (bool(c.get("align_worsen_guard_enabled", False))
+                    and _prev_deg is not None and _prev_off is not None
+                    and abs(off) > abs(_prev_off) + float(c.get("align_worsen_px", 120.0) or 120.0)):
+                self._note(ctx, "转向后偏差反而变大（%+.0f° → |%+d|px > |%+d|px）"
+                                "→ 反馈不可信，**停转直接走**"
+                           % (_prev_deg, off, _prev_off))
+                self._enter_walk_b46(ctx, c, now)
+                return None
             dead = int(c.get("align_dead_px", 70))
             lim = float(c.get("align_max_step_deg", 30.0))
             # ★★ 2026-09-29 夜场 C 班：**量纲修正**（真机实锤，见 `config.ENTER_GATE` 注释）。
@@ -2065,6 +2499,9 @@ class EnterGate(_Base):
                 self._seek_dir = 1.0
                 self._last_align_deg = 0.0
                 self._align_lost_streak = 0
+                self._turn_no_effect_ticks = 0      # ★ b37 P0-3：进 WALK 清零变化计数
+                self._last_turn_off = None
+                self._reset_walk_commit()       # ★ b38：新一段 WALK，单向锁从头
                 # ★ 2026-12-06（b26）P0-3b：ALIGN 已找到门并切 WALK ⇒ 重置 SEEK 步数。
                 #   旧逻辑 `_steps` 跨轮累计（前 3 次已耗满 11/11），第 4 次闪丢 1 帧回
                 #   SEEK 就"0 步秒退"。总耗时仍由 `max_sec`/`verify_max_rounds` 封顶。
@@ -2086,6 +2523,9 @@ class EnterGate(_Base):
                 self._seek_dir = 1.0
                 self._last_align_deg = 0.0
                 self._align_lost_streak = 0
+                self._turn_no_effect_ticks = 0      # ★ b37 P0-3：兜底进 WALK 同样清
+                self._last_turn_off = None
+                self._reset_walk_commit()       # ★ b38：兜底进 WALK 同样从头
                 # ★ 2026-12-06（b26）P0-3b：`align_max_ticks` 兜底进 WALK 同样要清步数
                 #   （否则兜底边也会把 SEEK 额度带进下一次重扫，复现"0 步秒退"）。
                 if bool(c.get("reset_seek_steps_on_walk_enabled", True)):
@@ -2095,26 +2535,60 @@ class EnterGate(_Base):
                 return None
             # 符号：`motion.turn` 正 = 右转（顺时针）→ 画面里的东西**往左**移。
             #       门在准心右边（off>0）→ 右转 → 门左移靠向准心 ⇒ 转角符号同 off。✔
+            # ★★★ 2026-12-07 b37 P0-3（D006 可回退）：**转向零变化守卫** ★★★
+            #   事故（`journal_20261207_221931.log` 22:50:14–18）：连续 5 拍发 -9°，
+            #   偏差 -438/-439/-439/-440/-427 纹丝不动 —— 转向被吞/延迟时画面本来就
+            #   不动，`_settle_align` 误判"稳定"后用同一读数再发同角指令。
+            #   现在：settle 首末读数零变化 ⇒ 计一拍；下一拍按指数增益放大转角
+            #   （仍受 `align_max_step_deg` 封顶）；连续 `align_zero_change_max_ticks`
+            #   拍仍零变化 ⇒ 回 SEEK 换向重扫（绝不直接交还 Explore，避免丢失出门路径）。
+            guard_on = bool(c.get("align_zero_change_guard_enabled", True))
             gain = float(c.get("align_gain", 1.0))
-            if str(c.get("align_mode", "px")).lower() == "legacy":
+            if guard_on and self._turn_no_effect_ticks > 0:
+                max_zero = int(c.get("align_zero_change_max_ticks", 3) or 0)
+                if max_zero > 0 and self._turn_no_effect_ticks >= max_zero:
+                    ctx.log("[对准大门] 转向通道疑似失效（连续 %d 拍零变化）→ 回 SEEK 换向重扫"
+                            % self._turn_no_effect_ticks)
+                    # `_align_lost` 的宽限只针对"门不见了"；这里门仍在视野，强制直接进 SEEK。
+                    self._align_lost_streak = max(
+                        self._align_lost_streak,
+                        int(c.get("align_lost_grace_ticks", 2) or 0))
+                    return self._align_lost(ctx, c)
+                gain_mult = float(c.get("align_zero_change_gain", 1.6) or 1.0) ** \
+                    int(self._turn_no_effect_ticks)
+                ctx.log("[对准大门] 转向疑似未生效（连续 %d 拍零变化）→ 增益 ×%.1f"
+                        % (self._turn_no_effect_ticks, gain_mult))
+                gain *= gain_mult
+            _is_legacy = str(c.get("align_mode", "px")).lower() == "legacy"
+            if _is_legacy:
                 deg_raw = off * float(getattr(ctx.motion, "deg_per_px", 0.092))
+                # D006：legacy 分支必须保持旧行为（旧配置上限 30°），
+                # 不能被 b38 的 15° 近距防过冲上限改变。
+                _lim_cmd = 30.0
             else:
                 deg_raw = (off / px_per_deg) * gain
-            deg = max(-lim, min(lim, deg_raw))
+                _lim_cmd = lim
+            deg = max(-_lim_cmd, min(_lim_cmd, deg_raw))
             # ★ b24 P0-1：抬升"会被硬件死区静默丢弃"的转角（只在守卫生效时）。
             #   保证 `KeyMotion.turn_deg()` 绝不静默丢包：1 拍即落入 ±eff_dead。
             if (min_step_deg > 0.0 and deg != 0.0
                     and int(round(abs(deg) / dpd)) < dz_px):
                 import math as _math
-                deg = _math.copysign(min(lim, min_step_deg), deg)
-            sent = self.act(ctx, "对准大门：转 %+.0f°（偏差 %+dpx%s）"
-                            % (deg, off, "" if str(c.get("align_mode", "px")).lower() != "legacy"
-                               else "·legacy"),
-                            READY["motion"], ctx.motion.turn_deg, deg)
+                deg = _math.copysign(min(_lim_cmd, min_step_deg), deg)
+            with _relative_mouse(ctx, "enter_align"):
+                sent = self.act(ctx, "对准大门：转 %+.0f°（偏差 %+dpx%s）"
+                                % (deg, off, "" if str(c.get("align_mode", "px")).lower() != "legacy"
+                                   else "·legacy"),
+                                READY["motion"], ctx.motion.turn_deg, deg)
             # ★ 2026-12-07 b32 P0-2：记下最近一条真正发出的 ALIGN 转角 —— 丢门时
             #   SEEK 按它的符号继续转（-30° → -35°），绝不反手 +35° ping-pong。
             if sent:
                 self._last_align_deg = float(deg)
+                # ★ b37 P0-3 加固：记下这条命令发出时的 off（settle 零变化判据的基准）。
+                self._last_turn_off = float(off)
+                # ★ b46 P0-2：记下「发令时的 off/deg」，下一拍用它判「越转越远」。
+                self._b46_prev_off = float(off)
+                self._b46_prev_deg = float(deg)
             # ★ b19：记下"这条命令发出时的 off/deg"，下一拍稳定后算实测 px/°。
             if sent and str(c.get("align_mode", "px")).lower() != "legacy" \
                     and bool(c.get("align_auto_calib", True)):
@@ -2131,6 +2605,16 @@ class EnterGate(_Base):
         # ---- WALK：穿门。蓝带连续归 0 即"已进关卡" ----
         lost_need = int(c.get("lost_need", 2))
         off_px = None             # ★ 本拍的屏幕偏差 px（**只供日志**；不许把别的量冒充它）
+        # ★★★ 2026-12-11 b38 P0（D006 可回退）：**已锁穿门 ⇒ 只走不追门**。
+        #   锁定后连 PortalReader 都不再看：门外侧残留的蓝门（-245/-172）不再
+        #   触发 `_servo_cmd` 反向修正，保持 W 到 `walk_commit_hold_sec` 结束，
+        #   再由 `_finish_walk` 开图三态确认。
+        if self._walk_commit:
+            self._hold_walk(ctx)
+            if (now - self._walk_commit_t0
+                    >= float(c.get("walk_commit_hold_sec", 0.9) or 0.0)):
+                return self._finish_walk(ctx, c, why_lost=True, area=area)
+            return None
         if not found:
             self._lost += 1
             if self._lost == 1:
@@ -2197,6 +2681,11 @@ class EnterGate(_Base):
             self._lost_mono_t0 = 0.0
             cmd, cmd_deg = 0.0, None
             off_px = int(r["center"][0]) - self._cx
+            # ★★★ 2026-12-11 b38 P0：先判"是否已穿门"，再谈门偏急刹/伺服。
+            #   反侧跳变或面积骤降 ⇒ 锁单向前进，绝不让 PortalReader 把方向拉回去。
+            if self._maybe_begin_walk_commit(ctx, c, off_px, area, now):
+                self._hold_walk(ctx)
+                return None
             # ★★★ 2026-12-06（b19）：**门偏过大 → 停步回 ALIGN，不许继续擦过去**。
             #   本局实锤（`journal_20261206_102836.log` 10:30:14~18）：WALK 起步 +50px，
             #   随后 +146 / +267 / +482 —— 人从门左侧擦过、门滑出视野，地图确认仍在
@@ -2219,6 +2708,10 @@ class EnterGate(_Base):
                 self._seek_dir = 1.0
                 self._last_align_deg = 0.0
                 self._align_lost_streak = 0
+                self._turn_no_effect_ticks = 0      # ★ b37 P0-3：回 ALIGN 重新起算
+                self._last_turn_off = None
+                self._reset_walk_commit()           # ★ b38：回 ALIGN 清单向锁
+                self._seek_rounds += 1              # ★ b37 P0-4：WALK 停步回 ALIGN 计一轮
                 self._note(ctx, "门偏 %+dpx > %.0fpx（快走出画面）→ 停步重新对准"
                            % (off_px, brk))
                 return None
@@ -2250,6 +2743,14 @@ class EnterGate(_Base):
         return None
 
     # ---------------- P0-1：WALK 的两个新相位 ----------------
+    def _hold_walk(self, ctx):
+        """穿门单向锁激活后：只保持 W，不做任何转向（b38）。"""
+        if self._walk_commit_sent:
+            return
+        self._walk_commit_sent = True
+        self.act(ctx, "对准大门：已穿门保持直走", READY["motion"],
+                 _motion(ctx).move, forward=1)
+
     def _stop_walk(self, ctx):
         """停步（松 W）：WALK 中止/回 ALIGN 前必须调用，否则 W 是有状态按键会继续走。"""
         try:
@@ -2276,9 +2777,10 @@ class EnterGate(_Base):
         属"假日志"，会把后来人带进沟里。**不许再用别的量冒充它。**
         """
         if deg is not None:
-            sent = self.act(ctx, "对准大门：穿门微调 %+.1f°（门偏 %+dpx）"
-                            % (deg, int(off_px or 0)),
-                            READY["motion"], _motion(ctx).turn_deg, float(deg))
+            with _relative_mouse(ctx, "enter_walk_servo"):
+                sent = self.act(ctx, "对准大门：穿门微调 %+.1f°（门偏 %+dpx）"
+                                % (deg, int(off_px or 0)),
+                                READY["motion"], _motion(ctx).turn_deg, float(deg))
             if sent:
                 self._last_servo_t = time.time()   # 只在这条命令**真发出去**后才计节流
             self.act(ctx, "对准大门：穿门直走", READY["motion"],
@@ -2332,7 +2834,12 @@ class EnterGate(_Base):
         if bool(c.get("align_calib_filter_clipped_enabled", True)):
             roi = getattr(self._rd, "roi", None)
             if not (isinstance(roi, (list, tuple)) and len(roi) == 4):
-                roi = (300, 150, 1700, 900)
+                # ★ b50：回退值跟 `hud.PORTAL_ROI` 走（原先硬编码 300 左界，b50 起左界=0）。
+                try:
+                    from core import hud as _hud_roi
+                    roi = tuple(_hud_roi.PORTAL_ROI)
+                except Exception:                  # noqa: BLE001
+                    roi = (0, 150, 1700, 900)
             cur_box = r.get("box") if isinstance(r, dict) else None
             cur_area = r.get("area") if isinstance(r, dict) else None
             for box in (prev_box, cur_box):
@@ -2356,6 +2863,27 @@ class EnterGate(_Base):
         sample = abs(d_off) / abs(pg)
         if not (8.0 <= sample <= 60.0):
             return
+        # ★★★ 2026-12-07 b37 P0-2（D006 可回退）：**跳变样本闸** ★★★
+        #   事故（`journal_20261207_221931.log` 22:50:08~18）：+5° → Δoff=-221px
+        #   （44.2px/°）、+4° → Δoff=-218px（54.5px/°）全通过旧闸，`_ppd_est` 被毒化
+        #   到 **46–48**（22:50:08 自标定实测 18.3）⇒ 转角只剩 38%、eff_dead 放宽到 47px
+        #   （22:50:12 日志「偏差 -25px ≤ 47px」反推 ppd≈47.1–48.2，互相印证）。
+        #   三条闸（任一命中即丢）：
+        #     ① 中心跨准心（prev_off 与 off 异号）= 检测跳变，不是转向效果；
+        #     ② 单拍位移 > ratio×当前偏差本身 = 跳变（含首样本）；
+        #     ③ 样本偏离已收敛估计 > ratio 倍（`_ppd_est is None` 的首个样本不受约束）。
+        #   ⚠️ 必须放在既有 8~60 范围闸**之后**（旧范围语义不变）。
+        if bool(c.get("align_calib_reject_jump_enabled", True)):
+            _ratio = float(c.get("align_calib_jump_ratio", 2.0) or 0.0)
+            if _ratio > 0.0:
+                if float(prev_off) * float(off) < 0.0:
+                    return
+                if abs(d_off) > _ratio * max(abs(float(prev_off)), 1.0):
+                    return
+                if self._ppd_est is not None:
+                    _est = float(self._ppd_est)
+                    if sample > _est * _ratio or sample < _est / _ratio:
+                        return
         est = self._ppd_est
         if est is None:
             self._ppd_est = sample
@@ -2411,6 +2939,83 @@ class EnterGate(_Base):
             return 0.0, None
         return 0.0, deg
 
+    # --------------------------------------------------------------- b46
+    def _prep_diag(self, ctx, c, r):
+        """★ b46 P0-3：准备房对准诊断落盘（默认关 ⇒ 逐字节旧行为）。
+
+        每拍存一帧 JPG + `PortalReader` 原始读数，专供真机排查「越转越远」。
+        `live_snaps` 只在 `GlobalRoute` 里写，准备房**一张现场帧都没有**，
+        没有帧就只能靠日志猜。**绝不抛异常、绝不阻塞主循环**（写盘失败静默返回）。
+        """
+        if not bool(c.get("prep_diag_enabled", False)):
+            return False
+        try:
+            import json
+            import os
+
+            import cv2
+            frame = getattr(ctx, "frame", None)
+            if frame is None or not hasattr(frame, "shape"):
+                return False
+            n = int(getattr(self, "_prep_diag_n", 0)) + 1
+            if n > int(c.get("prep_diag_max_files", 160) or 160):
+                return False
+            d = str(c.get("prep_diag_dir") or "").strip() or os.path.join("logs", "prep_diag")
+            if not os.path.isdir(d):
+                os.makedirs(d, exist_ok=True)
+            if not getattr(self, "_prep_diag_logged", False):
+                self._prep_diag_logged = True
+                try:
+                    ctx.log("[对准大门] b46 诊断落盘目录 → %s" % os.path.abspath(d))
+                except Exception:                      # noqa: BLE001
+                    pass
+            self._prep_diag_n = n
+            ts = time.strftime("%H%M%S")
+            base = "%s_%03d_%s" % (ts, n, str(self._phase or "na"))
+            ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+            if ok:
+                with open(os.path.join(d, base + ".jpg"), "wb") as fh:
+                    fh.write(buf.tobytes())
+            meta = {
+                "t": ts, "phase": str(self._phase or ""),
+                "found": bool(r.get("found")), "center": r.get("center"),
+                "box": r.get("box"), "area": int(r.get("area") or 0),
+                "n": int(r.get("n") or 0), "cx": int(getattr(self, "_cx", 0) or 0),
+                "steps": int(getattr(self, "_steps", 0) or 0),
+                "align_ticks": int(getattr(self, "_align_ticks", 0) or 0),
+                "prev_deg": getattr(self, "_b46_prev_deg", None),
+                "prev_off": getattr(self, "_b46_prev_off", None),
+            }
+            with open(os.path.join(d, base + ".json"), "w", encoding="utf-8") as fh:
+                json.dump(meta, fh, ensure_ascii=False)
+            return True
+        except Exception:                              # noqa: BLE001
+            return False
+
+    def _enter_walk_b46(self, ctx, c, now):
+        """★ b46：进 WALK。
+
+        与既有 dead-zone / `align_max_ticks` 两个分支**同语义**，但**独立成方法**
+        —— 刻意不去动那两个旧分支（D006：旧路径一个字节都不变）。
+        """
+        self._phase = self.WALK
+        self._walk_t0 = now
+        self._last_cmd = None
+        self._ppd_prev_deg = None
+        self._ppd_prev_box = None
+        self._ppd_prev_area = None
+        self._lost_mono_t0 = 0.0
+        self._seek_dir = 1.0
+        self._last_align_deg = 0.0
+        self._align_lost_streak = 0
+        self._turn_no_effect_ticks = 0
+        self._last_turn_off = None
+        self._b46_prev_deg = None
+        self._b46_prev_off = None
+        self._reset_walk_commit()
+        if bool(c.get("reset_seek_steps_on_walk_enabled", True)):
+            self._steps = 0
+
     def _finish_walk(self, ctx, c, why_lost, area):
         """WALK 的唯一收口：**先独立确认，再决定去留**。返回下一个状态名或 None。
 
@@ -2451,9 +3056,20 @@ class EnterGate(_Base):
                 ctx.log("[对准大门] 出房间确认异常（不下结论）：%r" % (e,))
                 ok = None
             # ★ 确认期间图是开着的（`confirm_player` 自己关图），而**开图时不许发移动/转向**
-            #   （主人明令）⇒ 强制下一拍重发一次前进键，别以为"W 还按着"。
+            #   （用户明令）⇒ 强制下一拍重发一次前进键，别以为"W 还按着"。
             self._last_cmd = None
             self._last_servo_t = 0.0
+
+        # ★ 2026-12-07 b37 P0-5：出房间确认**明确证伪**（开图无玩家标记）⇒ 记下
+        #   "准备房间指纹"时刻，供 Explore 的「开局直走 / 切 FollowLine」闸立即生效
+        #   （否则 Explore 自己的定期探图要 15s 后才第一次看到）。开关关闭时该字段
+        #   无人读取，行为逐字节不变。
+        if ok is False and bool((getattr(config, "EXPLORE", {}) or {}).get(
+                "explore_block_walk_in_prep_enabled", True)):
+            try:
+                ctx._prep_room_seen_at = time.monotonic()
+            except Exception:                      # noqa: BLE001
+                pass
 
         if ok is True:
             # ★ 2026-12-05 夜（b17）：**交接双确认**（默认开）。
@@ -2471,14 +3087,18 @@ class EnterGate(_Base):
                 return None
             self._note(ctx, "✔ 已确认出了准备房间（开图读到玩家标记 ×%d）→ 交还 Explore"
                        % self._handoff_ok)
+            self._turn_no_effect_ticks = 0
             return "Explore"
 
         if ok is False:
+            self._reset_walk_commit()       # ★ b38：证伪回 SEEK / 再走一轮都从头计
             if why_lost:
                 # 旧路径：蓝带归 0 却被证伪 ⇒ 回 SEEK 重新对准大门（有界）
                 self._walk_rounds += 1
                 max_r = int(c.get("verify_max_rounds", 3))
                 if self._walk_rounds < max_r:
+                    # ★ b37 P0-4：蓝带归 0 被证伪 ⇒ 回 SEEK 重新对准 = 完成一轮。
+                    self._seek_rounds += 1
                     self._note(ctx, "⚠️ 蓝带归 0 但**地图上没有玩家标记** ⇒ 还在准备房间里！"
                                "→ 回 SEEK 重新对准大门（第 %d/%d 轮）"
                                % (self._walk_rounds, max_r))
@@ -2490,6 +3110,7 @@ class EnterGate(_Base):
                     return None
                 self._note(ctx, "⚠️ 走了 %d 轮仍确认不了已出房间 → 交还 Explore（别再耗在门口）"
                            % self._walk_rounds)
+                self._turn_no_effect_ticks = 0
                 return "Explore"
             # 新路径：一轮走满 + 确认"还在房间" ⇒ **再走一轮**（v6 的报废形态就是死在这）
             self._walk_extend += 1
@@ -2504,15 +3125,18 @@ class EnterGate(_Base):
                 return None
             self._note(ctx, "⚠️ 走了 %d 轮仍确认不了已出房间 → 交还 Explore（别再耗在门口）"
                        % (self._walk_extend + 1))
+            self._turn_no_effect_ticks = 0
             return "Explore"
 
         # ok is None —— 读不出
         if why_lost:
             self._note(ctx, "已穿过大门、进了关卡（蓝带连续 %d 拍归 0%s）→ 交还 Explore"
                        % (self._lost, "（⚠️ 出房间确认读不出，按旧逻辑走）"))
+            self._turn_no_effect_ticks = 0
             return "Explore"
         self._note(ctx, "已直走 %.1fs（门仍在视野，面积 %d；⚠️ 出房间确认读不出）"
                    "→ 交还 Explore 重判" % (self._drive_sec(ctx, c), area))
+        self._turn_no_effect_ticks = 0
         return "Explore"
 
     def _drive_sec(self, ctx, c):
@@ -2547,11 +3171,16 @@ class Explore(_Base):
     _peak = None                # **本人背包价值**的峰值（产出判据，唯一来源）
     # ★ 2026-12-07 b31 P0-3（D006 可回退）：背包价值单帧 OCR 毛刺的挂起值（enter 复位）。
     _bag_spike_pending = None
+    # ★ 2026-12-07 b37 P0-5（D006 可回退）：最近一次只读探图命中"准备房间指纹"的时刻
+    #   （monotonic 秒；0 = 本局还没见过）。权威副本挂 `ctx._prep_room_seen_at`
+    #   （`Prepare.enter` 跨局复位），实例上这份只做兜底/单测注入。
+    _prep_room_seen_at = 0.0
+    _prep_block_said = False
     # 顶部「探索目标 = 已提交/已放入（含队友）」的上一拍读数。
-    # ⚠️ **只用于日志去重**，绝不参与产出判据（主人 2026-09-29 明确纠正，见 update 里的注释）。
+    # ⚠️ **只用于日志去重**，绝不参与产出判据（用户 2026-09-29 明确纠正，见 update 里的注释）。
     _last_goal = None
     # ⚠️ 「开局切武器」的闩已上移到 `_Base._weapon_armed`（两个状态都要用，见那里的注释）。
-    # ★★ 2026-09-30：进本状态的时刻 —— 用于"开局先直走、别乱转"（主人 ground truth）。
+    # ★★ 2026-09-30：进本状态的时刻 —— 用于"开局先直走、别乱转"（用户 ground truth）。
     _enter_t = 0.0
     # ★★ 2026-09-30：**"开局直走"的计时起点**（`None` = 还没起算）。
     #   ⚠️ 刻意**不是 `enter()` 时刻**：真机实测 `enter()` 到"第一次真正决策"之间
@@ -2564,7 +3193,7 @@ class Explore(_Base):
     # ★★ 2026-10-20 深夜（Bug C）：规避停滞检测的状态（enter 复位，语义见规避分支）。
     _evade_t0 = None        # 本段规避的观察窗起点（None = 不在规避段）
     _evade_ref_r = None     # 观察窗起点时的 radius（窗首尾差 = 停滞判定量）
-    # ★★ 2026-10-21（主人拍板）：**遇怪直接打**开关——类级默认 True（宽松取向，
+    # ★★ 2026-10-21（用户拍板）：**遇怪直接打**开关——类级默认 True（宽松取向，
     #   同 `_prep_hold` 的先例）；`enter()` 按 `config.FIGHT["on"]` 覆盖。
     fight_on = True
     # ★ 2026-12-02 220447：设置页 ESC / 血量回血 的节流与冷却记忆（enter 复位）。
@@ -2585,6 +3214,8 @@ class Explore(_Base):
                       else None)   # P4：切态回来时接住全局峰值，避免清零后重开图遮挡背包
         # ★ b31 P0-3：每次进 Explore 清空毛刺挂起值（防上一段残留误确认）。
         self._bag_spike_pending = None
+        # ★ b37 P0-5：日志去重标记复位（指纹时刻本身**不**在这里清 —— 它属于本局）。
+        self._prep_block_said = False
         self._last_goal = None     # 顶部已提交量的上拍读数（只用于日志去重）
         self._weapon_armed = False  # ★ 每局复位"切武器"闩（定义在 `_Base`）
         # ★ 通知嗅盒策略"进局了"（`min_enter_sec` 开局冷却的时间基准）。
@@ -2613,22 +3244,22 @@ class Explore(_Base):
         self._last_settings = None
         self._last_hp = None
         self._last_heal_at = getattr(ctx, "_last_heal_at", None)
-        # ★★ 2026-10-21（主人拍板）：**遇怪直接打**开关（每局从 config 读，
+        # ★★ 2026-10-21（用户拍板）：**遇怪直接打**开关（每局从 config 读，
         #   测试可 patch config.FIGHT 控制行为；D006 = `FIGHT["on"]=False` 回规避）。
         self.fight_on = bool((getattr(config, "FIGHT", {}) or {}).get("on", True))
-        # ★★ 2026-09-30：本状态进入时刻 —— "开局直走"（主人 ground truth）用它计时。
+        # ★★ 2026-09-30：本状态进入时刻 —— "开局直走"（用户 ground truth）用它计时。
         #   ⚠️ 刻意**不在 enter 里重置成 0**，而是每次 enter 都刷新成"现在"：
         #     `Explore ⇄ FollowLine` 来回切时，每次回 Explore 都会重开这 6 秒直走窗口 ——
-        #     这是**有意的**：主人说的是"**进建筑物**的路一路按 W 就能到"，
+        #     这是**有意的**：用户说的是"**进建筑物**的路一路按 W 就能到"，
         #     而每次从跟线回来都意味着"刚被别的事打断过"，再直走一小段是安全的方向。
         #     （真机上表现为"走两步、看一眼、再走两步"—— 比"原地转圈 44 次"好得多。）
         self._enter_t = time.time()
         self._initial_walk_t0 = None    # ★ "开局直走"的计时起点：本状态里第一次真的决策时起算
-        # ★★★ 2026-10-03（主人："角色在室外晃悠好几圈"）：**中途接管也要进楼** ★★★
+        # ★★★ 2026-10-03（用户："角色在室外晃悠好几圈"）：**中途接管也要进楼** ★★★
         #   真因：`entry_node_requested` **只在 `LobbyWait._release()`（门开放行）置位**
         #   ⇒ **中途接管的局根本不经过它** ⇒ EntryNode 永不触发 ⇒ 角色一直在室外盲扫
         #   （`logs/_p16.stdout.log` 实锤：EntryNode **零动作**、Explore 盲扫 8 分钟、
-        #    Loot 0 次、背包 0 —— 主人观察"在室外晃悠好几圈"完全属实）。
+        #    Loot 0 次、背包 0 —— 用户观察"在室外晃悠好几圈"完全属实）。
         #   ⚠️ 我先前的"大门门禁"没错（防出门），但**修的不是这个主问题**：
         #      门禁要求 `entry_node_done=True` 才拦门，而这里压根**没进过楼**。
         #   ⚠️⚠️ **必须放 `enter()`（做一次），不能放 `update` 开头**（selftest 两轮当场
@@ -2822,6 +3453,20 @@ class Explore(_Base):
                 ctx.log("[Explore] 兜底探图读数异常：%s → 不判室内" % error)
             return False
 
+        # ★ 2026-12-07 b37 P0-5（D006 可回退）：**记录准备房间指纹**。
+        #   `map=True + player=None + panel=False` = 还在准备房间（用户 ground truth：
+        #   只有出了准备房间地图上才有黄色玩家标记）。供 `_prep_walk_block` 在
+        #   「开局直走 / 切 FollowLine」前拦一拍，避免在准备房间里把人带离门口
+        #   （`journal_20261207_221931.log` 22:50:30–36 的实锤：门面积 122306→6299）。
+        if (bool(map_data.get("found"))
+                and map_data.get("player") is None
+                and not bool(panel.get("found"))):
+            try:
+                self._prep_room_seen_at = time.monotonic()
+                ctx._prep_room_seen_at = self._prep_room_seen_at
+            except Exception:                      # noqa: BLE001
+                pass
+
         # ★ b24：`indoor_en` 为 False（只开了室外重拉）时，**绝不越权置**
         #   `entry_node_done=True` —— 室内/室外两条通路必须严格正交。
         indoor = (indoor_en
@@ -2920,6 +3565,90 @@ class Explore(_Base):
                        map_data.get("player") is not None,
                        bool(panel.get("found")), bool(lm.get("found"))))
         return False
+
+    # ------------------------------------------- b37 P0-5：准备房间禁直走闸
+    def _prep_walk_block(self, ctx, now):
+        """准备房间指纹新鲜期内，禁「开局直走 W」/切 `FollowLine`。
+
+        返回 `"EnterGate"` = 已置位并同拍让位（走 b26 `explore_prep_reentry` 通道，
+        计入其既有配额 `max` / 冷却 `cooldown_sec`）；`"HOLD"` = 配额/冷却不足，
+        原地待命（绝不再退回直走/跟线）；`None` = 没命中指纹（或开关关闭）⇒ 旧行为。
+
+        ⚠️ D006：`EXPLORE["explore_block_walk_in_prep_enabled"]=False` ⇒ 整闸不存在
+           （逐字节旧行为）；b26 通道关闭时本闸也不拦（否则只会原地罚站）。
+        """
+        exp = getattr(config, "EXPLORE", {}) or {}
+        if not bool(exp.get("explore_block_walk_in_prep_enabled", True)):
+            return None
+        eg_cfg = getattr(config, "ENTER_GATE", {}) or {}
+        if not (bool(eg_cfg.get("enabled", True))
+                and bool(eg_cfg.get("explore_prep_reentry_enabled", False))):
+            return None
+        if bool(getattr(ctx, "entry_node_done", False)):
+            return None
+        ts = getattr(ctx, "_prep_room_seen_at", None)
+        if ts is None:
+            ts = getattr(self, "_prep_room_seen_at", 0.0)
+        try:
+            ts = float(ts or 0.0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        ttl = float(exp.get("explore_block_walk_ttl_sec", 20.0) or 0.0)
+        try:
+            age = time.monotonic() - ts
+        except Exception:                          # noqa: BLE001
+            age = ttl + 1.0
+        if ts <= 0.0 or ttl <= 0.0 or age > ttl:
+            self._prep_block_said = False          # 指纹过期 ⇒ 允许下一次再报
+            return None
+        # 「准备」还在（门没开）/ 已到撤离阈值 ⇒ 不抢 b26 通道（各有各的闸）。
+        if bool(self._prep_hold):
+            return None
+        if self._peak is not None and self._peak >= config.EXTRACT_VALUE_THRESHOLD:
+            return None
+        prep_max = int(eg_cfg.get("explore_prep_reentry_max", 2) or 0)
+        prep_cnt = int(getattr(ctx, "_explore_prep_reentry_count", 0) or 0)
+        prep_cd = float(eg_cfg.get("explore_prep_reentry_cooldown_sec", 12.0) or 0.0)
+        last_re = float(getattr(ctx, "_explore_prep_reentry_at", 0.0) or 0.0)
+        failed_at = float(getattr(ctx, "_entry_failed_at", 0.0) or 0.0)
+        reason = ""
+        if prep_max <= 0 or prep_cnt >= prep_max:
+            reason = "quota"
+        elif last_re > 0.0 and (now - last_re) < prep_cd:
+            reason = "cooldown"
+        elif failed_at > 0.0 and (now - failed_at) < prep_cd:
+            reason = "cooldown"
+        if reason:
+            if not self._prep_block_said:
+                self._prep_block_said = True
+                if reason == "quota":
+                    ctx.log("[Explore] 准备房间禁直走：重返 EnterGate 配额已尽 → "
+                            "原地待命（不发 W）")
+                else:
+                    ctx.log("[Explore] 准备房间禁直走：重返 EnterGate 冷却中 → "
+                            "原地待命（不发 W）")
+            if getattr(ctx, "stall", None) is not None:
+                try:
+                    ctx.stall.reset()              # 刻意原地等 ⇒ 不许僵死看门狗抢动作
+                except Exception:                  # noqa: BLE001
+                    pass
+            return "HOLD"
+        try:
+            ctx._explore_prep_reentry_count = prep_cnt + 1
+            ctx._explore_prep_reentry_at = now
+            # 本闸同拍直接返回 EnterGate ⇒ pending 置 False（防下一次 Explore 误消费）。
+            ctx._explore_prep_reentry_pending = False
+            ctx.gate_pending = True
+            ctx.entry_node_controller = None
+            ctx.entry_node_requested = True
+            ctx.entry_node_pending = False
+        except Exception:                          # noqa: BLE001
+            return "HOLD"
+        self._prep_block_said = False
+        ctx.log("[Explore] 准备房间禁直走（%.0fs 内见准备房间指纹）→ 重返 EnterGate "
+                "穿门（第 %d/%d 次）" % (age, prep_cnt + 1, prep_max))
+        self.release(ctx)
+        return "EnterGate"
 
     # ------------------------------------------- P4 交互相位：僵死看门狗接口
     def _stall_exempt_by_global_route(self, ctx):
@@ -3028,11 +3757,11 @@ class Explore(_Base):
             return False
 
     def update(self, ctx):
-        # ★★★ 2026-10-03（主人："角色在室外晃悠好几圈"）：**中途接管也要进楼** ★★★
+        # ★★★ 2026-10-03（用户："角色在室外晃悠好几圈"）：**中途接管也要进楼** ★★★
         #   真因：`entry_node_requested` **只在 `LobbyWait._release()`（门开放行）置位**
         #   ⇒ **中途接管的局根本不经过它** ⇒ EntryNode 永不触发 ⇒ 角色一直在室外盲扫
         #   （`logs/_p16.stdout.log` 实锤：EntryNode **零动作**、Explore 盲扫 8 分钟，
-        #    Loot 0 次、背包 0 —— 主人观察"在室外晃悠好几圈"完全属实）。
+        #    Loot 0 次、背包 0 —— 用户观察"在室外晃悠好几圈"完全属实）。
         #   ⚠️ 我先前做的"大门门禁"没错（防出门），但它**修的不是这个主问题**：
         #      门禁要求 `entry_node_done=True` 才拦门，而这里压根**没进过楼**。
         #   ⇒ 这里补：只要还没进楼确认就**请求进楼**（见 `request_entry_if_needed`，
@@ -3056,7 +3785,7 @@ class Explore(_Base):
             #   这里是兜底：`--from Explore` / `gate_pending` 丢失等"没走 EnterGate"
             #   的入口也从这条走一次。
             self._arm_weapon(ctx)
-            # ★★ 2026-10-02（主人机制纠正）：**室外段切奔跑态**（按一次 shift 保持）。
+            # ★★ 2026-10-02（用户机制纠正）：**室外段切奔跑态**（按一次 shift 保持）。
             #   只在 EntryNode 起步时做（室外），一局一次（`ctx.run_armed` 防重按）。
             #   ⚠️ 顺带修认知：加页手记的奔跑是**状态切换**，不是"按住 shift"。
             self._arm_run(ctx)
@@ -3114,7 +3843,7 @@ class Explore(_Base):
         if _sniff_tick(ctx, now, self.act):
             return None
 
-        # ★★ 2026-09-29 主人 ground truth 的**兜底保险**：
+        # ★★ 2026-09-29 用户 ground truth 的**兜底保险**：
         #   「在整备房间里得等倒计时结束再穿门，这样稳定一些；很多次在准备大厅
         #    直接卡死在房间角落」。正常路径已由 `LobbyWait` 把关（读到「准备」就不放行）；
         #   这里再兜一层 —— **万一从准备房间中途起跑**（`--from Explore` / 退出重进 /
@@ -3138,7 +3867,7 @@ class Explore(_Base):
                            "**整备房间、门未开 → 原地等倒计时**（不做任何移动）"
                            if hold else "门已开 → 开始探索"))
             self._prep_hold = hold
-            # ⚠️⚠️ 顶部那条「探索目标 x/15000」**不是我的产出** —— 主人 2026-09-29 当面纠正：
+            # ⚠️⚠️ 顶部那条「探索目标 x/15000」**不是我的产出** —— 用户 2026-09-29 当面纠正：
             #   「顶部的计数**只算已提交的数量**，或者是你把东西**放进箱子没提交也会计数**。
             #     多人模式下**队友揭示真相、提交完辞章也会涨**，你的判断标准是**背包**才对。」
             #   ⇒ 它是**队伍已提交/已放入**的量。**产出判据只用背包**（`p.backpack_value`，
@@ -3159,7 +3888,7 @@ class Explore(_Base):
                 ctx.stall.reset()
             return None
 
-        # ★★ 开局：把手持切到 **4 号位武器**（主人 2026-09-29 指定：
+        # ★★ 开局：把手持切到 **4 号位武器**（用户 2026-09-29 指定：
         #    「开局默认检测道具选择 4 号位的武器」）。
         #    ⚠️⚠️ 2026-09-30 移到 `_Base._arm_weapon` 并**提前到本函数开头**
         #       （与首入节点路由同处）：原先它在这里（中后段），而正常路径
@@ -3253,8 +3982,8 @@ class Explore(_Base):
                                 f"（{hr.get('channel') or 'ocr'}）→ 按 E 回血")
                         return None
 
-        # ---- ★★ 夜视仪：**进楼后自动开一次**（主人 2026-10-01 指定）----
-        # 需求源头（主人原话）：「……**而且夜视仪没有打开**」。
+        # ---- ★★ 夜视仪：**进楼后自动开一次**（用户 2026-10-01 指定）----
+        # 需求源头（用户原话）：「……**而且夜视仪没有打开**」。
         # 离线复核：不是"没生效"，是**整条链此前根本不存在**（全仓扫 `.py` 只有
         #   键位表 / 只读判据 / 只跑样本的回归三类命中，局内零调用；
         #   `logs/_f11.log` 里 `alt`/`夜视` 零命中）。详见 `core/nightvision.py` 模块头。
@@ -3263,7 +3992,7 @@ class Explore(_Base):
         #   · `ENTRY_NODE["enabled"]=True` → `ctx.entry_node_done`。
         #     这是项目里**唯一**"已独立确认进楼"的信号，它的定义就是
         #     「门交互完成 **且** 开图已经**不是室外那张图**」（见
-        #     `EntryNodeState._verify_tick`，有 48 号回归钉着）—— 与主人这句话的
+        #     `EntryNodeState._verify_tick`，有 48 号回归钉着）—— 与用户这句话的
         #     "进楼"完全同义，所以**直接复用它**，不另造一个 indoor 判据（同源优先）。
         #   · `ENTRY_NODE["enabled"]=False` → 没有更细的信号可用 ⇒ 退化成
         #     `indoor=True`（"进局即开"）。**这是刻意的、写在注释里的退化**，不是漏判。
@@ -3281,10 +4010,10 @@ class Explore(_Base):
                 return None         # 这一拍已被夜视仪占用（采样/按键），让出
 
         # ---- 画面僵死看门狗（超过 N 秒不动 → 分级自救 / 重感知）----
-        # ★ 2026-09-29 主人：「卡在门的边缘，在那个角度进不去……超过 N 秒没有变化，
+        # ★ 2026-09-29 用户：「卡在门的边缘，在那个角度进不去……超过 N 秒没有变化，
         #   就进入下一步或者说重新感知画面进行调整」。放在**寻路之前**：真卡住了就先救，
         #   别让寻路/图脑在死角里空转。
-        # ★★ 2026-11-27（主人真机："走出准备房间后是直线，一路 W 就能进室内，
+        # ★★ 2026-11-27（用户真机："走出准备房间后是直线，一路 W 就能进室内，
         #   结果它开始转视角，方向全转没了"）：**开局直走窗口内禁止看门狗转向**。
         #   出房后 `EnterGate` 的朝向就是地面真值；头 4 秒画面几乎不变（人物还在
         #   门口/被门框挡一下）会被 L1/L2/L3 误判成卡死，先转 90°/180°，把正确
@@ -3338,7 +4067,7 @@ class Explore(_Base):
 
         # ---- 撤离判据（**只看背包**）----
         # ⚠️ 判据只有一个来源：`p.backpack_value`（`hud.BackpackReader`）。
-        #   顶部「探索目标」是**队伍已提交量（含队友）**，**不能**当产出 —— 主人纠正。
+        #   顶部「探索目标」是**队伍已提交量（含队友）**，**不能**当产出 —— 用户纠正。
         r = self._try_extract(ctx)
         if r:
             return r
@@ -3495,6 +4224,12 @@ class Explore(_Base):
             if self.push_locked(ctx):
                 self._note_push_lock(ctx, "Explore 暂停跟线")
             else:
+                # ★ 2026-12-07 b37 P0-5（D006 可回退）：准备房间指纹新鲜期内禁切 FollowLine。
+                _blk = self._prep_walk_block(ctx, now)
+                if _blk == "EnterGate":
+                    return "EnterGate"
+                if _blk == "HOLD":
+                    return None
                 self._search_mode = 0   # 见到线了就重置寻路
                 return "FollowLine"
 
@@ -3516,7 +4251,7 @@ class Explore(_Base):
             radius = p.threats.get("radius")
             if radius is not None and radius < 120:
                 self._search_mode = 0
-                # ★★★★ 2026-10-21（主人拍板）：**遇怪直接打**（怪不会自己走，
+                # ★★★★ 2026-10-21（用户拍板）：**遇怪直接打**（怪不会自己走，
                 #   规避死等无意义——_s48 点 76 停滞自救首触发即此教训）。
                 #   打怪自动化提取自 tools/assist.py（项目最初完成的打怪自动化）
                 #   → `core/fight.py`：切武器（槽 1）→ 视场锥闭环对准 → 技能 R
@@ -3576,11 +4311,11 @@ class Explore(_Base):
         else:
             self._evade_t0 = None       # ★ 威胁消失：规避段状态清零（下段重新起表）
             self._evade_ref_r = None
-            # ★★★ 2026-09-30 **主人 ground truth（原话）**：
+            # ★★★ 2026-09-30 **用户 ground truth（原话）**：
             #   「其实**进建筑物的路很好走，直接一路按 W 直走就能到**，不过**地图是从左到右的**」
             #   真机反证：本局 `寻路扫描` **44 次** vs `寻路前进` **3 次** —— 脚本绝大部分时间
             #   在**原地转圈**（`turn_px=180` ≈ 16.6°/次），把"刚出准备房间时本来正确的朝向"
-            #   **转没了** ⇒ 一路都走不到建筑物。这跟主人的话正好对上：**是它自己转坏的**。
+            #   **转没了** ⇒ 一路都走不到建筑物。这跟用户的话正好对上：**是它自己转坏的**。
             #   ⇒ 刚进本状态（= 刚出准备房间）**先直走** `initial_walk_sec` 秒，**这一步不扫描**。
             #   ⚠️ 只在"没线没怪"时直走 —— 有指引线就交给 `FollowLine`（线指向箱子/门）、
             #      有怪就规避（上面那条分支已经处理）。
@@ -3609,13 +4344,20 @@ class Explore(_Base):
                        else self._initial_walk_t0)
                 _in_window = (_t0 is not None and (now - _t0) < _iw)
                 if not (_once and _done) and (_in_window or _t0 is None):
+                    # ★ 2026-12-07 b37 P0-5（D006 可回退）：准备房间指纹新鲜期内
+                    #   禁「开局直走 W」（事故：在准备房间里直走 3s 把人带离门口）。
+                    _blk = self._prep_walk_block(ctx, now)
+                    if _blk == "EnterGate":
+                        return "EnterGate"
+                    if _blk == "HOLD":
+                        return None
                     if _t0 is None:
                         _t0 = now
                         if _once:
                             ctx.initial_walk_t0 = _t0
                         else:
                             self._initial_walk_t0 = _t0
-                    self.act(ctx, "开局直走（**先别乱转** —— 主人：一路按 W 就能到建筑物）",
+                    self.act(ctx, "开局直走（**先别乱转** —— 用户：一路按 W 就能到建筑物）",
                              READY["motion"], _drive, ctx, 0.0, 1)
                     if (now - _t0) >= _iw:
                         ctx.initial_walk_done = True     # 这局的直走配额用完
@@ -3629,7 +4371,7 @@ class Explore(_Base):
             #   `config.NAV["enabled"]=False` 时一个字都不变（纯盲扫），所以这是
             #   可回退的开关 —— 见 D006 灰度纪律。
             #
-            # ★★★ 2026-09-30 主人指定的**节点式**方向（`core/node_nav.MapWalker`）：
+            # ★★★ 2026-09-30 用户指定的**节点式**方向（`core/node_nav.MapWalker`）：
             #   机制**已真机验证**（地图开着按 WASD 闭环走位，184px→7px、生产模块 2 步收敛，
             #   证据 `logs/wasd_map_gt/`）。
             #   ✅ **已接入**——但**不在本函数里**：走的是**独立状态** `EntryNodeState`
@@ -3642,15 +4384,15 @@ class Explore(_Base):
             #   ⚠️ 下面这段 `NavBrain` 与盲扫**保持原样**：节点**不做**探索/开箱，
             #      它是"从准备房间走到建筑物内"那一段，出来之后仍然走这里的老逻辑。
             nav_on = bool((getattr(config, "NAV", {}) or {}).get("enabled", False))
-            # ★★★ 2026-10-02（主人："卡在大厅一直绕路，完全没有一点路线规划"）：
-            #   **室内路线导航**优先于 NavBrain/盲扫 —— 走主人手绘的 153 点闭环
+            # ★★★ 2026-10-02（用户："卡在大厅一直绕路，完全没有一点路线规划"）：
+            #   **室内路线导航**优先于 NavBrain/盲扫 —— 走用户手绘的 153 点闭环
             #   （`logs/route_guide/v2_waypoints.json`），配 `core/indoormap` 判死胡同。
             #   `config.INDOOR_ROUTE["enabled"]=False` ⇒ 本块直接跳过（回退口，D006）。
             # ★★★★ 2026-10-02 D 班补（真机 run_viewfix2 实锤的结构性缺陷）：**必须已进楼**
             #   事故链：EnterGate 对准大门超时 → 角色没穿门 → EntryNode 读不到玩家标记
             #     （准备房间开图 `player=None`，历史标定帧 `wasd_map_gt/01_prep_no_player.png`
             #      早就记录过这个事实）→ 节点两连败交还 Explore
-            #     → **室内路线在室外就按 153 点路点走位**（主人看到"走歪了"）。
+            #     → **室内路线在室外就按 153 点路点走位**（用户看到"走歪了"）。
             #   根因：本模块的设计前提是"人在楼内"，但 `enabled` 是唯一闸门，
             #     **从未检查"是否真的进楼了"**。route1~8 没暴露，只因当时
             #     EntryNode 都成功进楼后才轮到 Explore。
@@ -3681,7 +4423,7 @@ class Explore(_Base):
     def _evac_step(self, ctx, p):
         """★ 撤离链记忆的一拍决策（2026-09-29 修「打圈」；见 `config.EVAC`）。
 
-        需求源头（主人真机）：「撤离链会**打圈**空转，**永远走不到 Submit**」。
+        需求源头（用户真机）：「撤离链会**打圈**空转，**永远走不到 Submit**」。
         真机实锤 `logs/run.log` 17:26:49~17:27:41 五轮 —— 每轮都是
         `Explore(背包≥16000) → Extract(开图) → MapNav(点导航) → Evacuate`
         →（信号短暂丢失）→ `Explore` → **立刻又被达标判据弹回 Extract**。
@@ -3743,7 +4485,7 @@ class Explore(_Base):
         ★ 抽成方法是为了让"读表→判阈值"只有一处（`update` 里两个地方要判：
           进 `update` 时一次、TAB OCR 读完一次）。
         ⚠️ `_peak` 的**唯一来源是背包**（`p.backpack_value`）。别把顶部「探索目标」
-          接进来 —— 那是队伍已提交量，含队友的（主人 2026-09-29 明确纠正）。
+          接进来 —— 那是队伍已提交量，含队友的（用户 2026-09-29 明确纠正）。
         """
         if (getattr(config, "GLOBAL_ROUTE", {}) or {}).get("enabled", False):
             # P4：峰值挂 ctx，避免 Explore ⇄ Loot 切态时清零
@@ -3890,7 +4632,7 @@ class Explore(_Base):
                     self._search_tick = 0
                     self._search_turns = 0
                     return
-                # ★ 嗅盒生效中 → **按住 shift 跑**（主人：「开了嗅盒要跑动，不然浪费」）
+                # ★ 嗅盒生效中 → **按住 shift 跑**（用户：「开了嗅盒要跑动，不然浪费」）
                 _run = _sniff_active()
                 self.act(ctx, f"寻路前进({self._search_cycle}){'·奔跑' if _run else ''}",
                          READY["motion"], _drive, ctx, 0.0, 1, _run)
@@ -3908,7 +4650,7 @@ class Explore(_Base):
 
         if self._search_mode == 3:  # REST
             if _sniff_active():
-                # ★ 主人：「开了嗅盒要跑动，不然浪费」→ buff 在烧时**不休息**，立刻继续探索。
+                # ★ 用户：「开了嗅盒要跑动，不然浪费」→ buff 在烧时**不休息**，立刻继续探索。
                 #   原版这里会**站着歇 `rest_ticks` 拍**（≈5s），对限时 buff 是纯浪费。
                 ctx.log("[Explore] 嗅盒生效中 → 跳过休息，继续寻路")
                 self._search_mode = 1
@@ -3948,7 +4690,7 @@ class FollowLine(_Base):
         self._map_exempt_said = False   # ★「地图开着⇒豁免」去重位（同 Explore，独立位）
 
     def update(self, ctx):
-        # ★ 画面僵死看门狗（主人 2026-09-29：「卡在门的边缘，在那个角度进不去」）——
+        # ★ 画面僵死看门狗（用户 2026-09-29：「卡在门的边缘，在那个角度进不去」）——
         #   "顶着门框一路按 W"时指引线**还在画面上**，状态机会一直停在 FollowLine
         #   按着 W 顶到底：画面几乎不动，可 `Explore._stuck_check` 轮不到跑。
         #   ⇒ 这里必须**先**看一眼门狗，真卡住就先自救（退开/掉头/重感知）。
@@ -3987,8 +4729,9 @@ class FollowLine(_Base):
         if abs(cmd) > 0:
             # ★ 用 `_drive` 而不是 `_turn`：跟线必须**一边转一边往前走**，
             #   只转向不按前进键的话线会一直在视野里、人却不动（键盘模型下的坑）。
-            self.act(ctx, f"跟{g['kind']}线转向 {cmd:+.2f} 并前进",
-                     READY["motion"], _drive, ctx, cmd, 1)
+            with _relative_mouse(ctx, "follow_line"):
+                self.act(ctx, f"跟{g['kind']}线转向 {cmd:+.2f} 并前进",
+                         READY["motion"], _drive, ctx, cmd, 1)
         else:
             # 朝向已经对了 → 保持直行（按键状态是有状态的，这里别去动它）
             self.act(ctx, f"沿{g['kind']}线直行", READY["motion"], _drive, ctx, 0.0, 1)
@@ -4071,6 +4814,9 @@ class Loot(_Base):
     # ★ 2026-12-07 b30 P0-1（D006 可回退）：折叠「拾取列表」按 H 展开的配额/节流。
     _unfold_h_presses = 0     # 本次 Loot 已按 H 展开次数（上限 chest_unfold_pickup_h_max）
     _last_unfold_h = 0.0      # 上次按 H 的时刻（节流 0.8s，防连按把面板又折叠回去）
+    # ★ 2026-12-12 TODO-1212（D006 可回退）：贴身紫箱无 [F]/可拾取 的后撤/侧移重试。
+    _reposition = None        # core.interact.ChestRepositionPolicy（惰性建，enter 复位）
+    _committed_chest = False  # 进入 Loot 时是否确有紫箱目标（Q 票据 / 入态徽章）
 
     @property
     def MAX_TICKS(self):
@@ -4085,6 +4831,30 @@ class Loot(_Base):
         # 先经 `_Base.act()` 闸发 ESC 取消仍激活的交互（右上角「取消 ESC」），
         # 否则角色会被锁在开箱进度交互里，后续 WASD 全失效（D006 可回退）。
         it_cfg = getattr(config, "INTERACT", {}) or {}
+        # ★ 2026-12-16 b39（D006 可回退）：即使先前误把面板区 F 徽章当作已出拾取面板
+        #   （`_pickup_seen_after_chest=True`），若退出 Loot 前当前真帧右上角仍直接显示
+        #   「取消 ESC」且无拾取列表，说明交互仍被锁，必须强制按 ESC 解锁，绝不把锁态带回 Explore。
+        if (
+            bool(it_cfg.get("chest_cancel_esc_prompt_override_enabled", False))
+            and self._acts > 0
+            and not self._esc_sent
+        ):
+            frame = getattr(ctx, "frame", None)
+            has_cancel = False
+            if isinstance(frame, np.ndarray) and frame.size > 0:
+                try:
+                    from core import hud
+                    pr = hud.PickupReader().read(frame)
+                    has_cancel = hud.pickup_has_cancel_esc(pr)
+                except Exception:                      # noqa: BLE001
+                    has_cancel = False
+            if has_cancel:
+                self.act(ctx, "按ESC(取消开箱交互)", READY["interact"],
+                         ctx.inp.key_tap, "esc")
+                self._esc_sent = True
+                self._pickup_seen_after_chest = False
+                ctx.log(f"[Loot] 退出前实检「取消 ESC」提示 → 强制按 ESC 解锁（{why or '异常退出'}）")
+                return "Explore"
         if (
             bool(it_cfg.get("chest_cancel_esc_on_exit_enabled", False))
             and self._acts > 0
@@ -4194,6 +4964,108 @@ class Loot(_Base):
             pol.give_up(now)
         return self._leave_explore(ctx, why, allow_stay=False)
 
+    # ---------------- TODO-1212：贴身紫箱无按钮 → 后撤/侧移有界重试 ----------------
+    def _reposition_check(self, ctx, pol, p, badge, badge_in_panel, hint, now):
+        """贴身无提示：后撤/侧移有界重试闭环（D006 可回退）。
+
+        返回值口径：
+          · None     = 未介入，继续既有判据；
+          · "stay"   = 本拍已发移动步，留停等下一拍重抓帧重检；
+          · 状态名   = 已退出 Loot（转下一目标）。
+
+        介入条件（全部满足）：进入时确有紫箱目标、尚未按过箱子 F、未见拾取面板、
+        无门提示、无徽章/面板区徽章。每步移动后下一拍重抓帧重检；步数用尽仍无
+        提示 → 记 `chest_no_prompt` 诊断、转下一目标。动作一律走 `self.act()` 闸门。
+        """
+        it_cfg = getattr(config, "INTERACT", {}) or {}
+        if not bool(it_cfg.get("chest_reposition_enabled", False)):
+            return None
+        if not self._committed_chest:
+            return None
+        if self._acts > 0 or self._pickup_seen_after_chest:
+            return None
+        if bool((p.door or {}).get("present")):
+            return None
+        if bool(getattr(pol, "_pickup_open", False)):
+            return None
+        has_badge = (isinstance(badge, dict) and badge.get("found")
+                     and badge.get("center"))
+        if has_badge or badge_in_panel:
+            return None
+
+        from core.interact import ChestRepositionPolicy
+        if self._reposition is None:
+            side_hint = ChestRepositionPolicy.side_hint_from_badge(badge)
+            if not side_hint and isinstance(hint, dict) and hint.get("badge"):
+                side_hint = ChestRepositionPolicy.side_hint_from_badge(hint["badge"])
+            self._reposition = ChestRepositionPolicy(
+                max_steps=int(it_cfg.get("chest_reposition_max_steps", 3) or 0),
+                retreat_sec=float(it_cfg.get("chest_reposition_retreat_sec", 0.35) or 0.0),
+                side_sec=float(it_cfg.get("chest_reposition_side_sec", 0.2) or 0.0),
+                side_hint=side_hint,
+                log=ctx.log,
+            )
+        rep = self._reposition
+        plan = rep.plan()
+        if plan is None:
+            # 步数用尽仍无提示 → 记诊断、转下一目标。
+            # ⚠️ 禁止原地长按 F；禁止空按后不记诊断直接放弃。
+            try:
+                ctx._chest_no_prompt_count = int(
+                    getattr(ctx, "_chest_no_prompt_count", 0)) + 1
+            except Exception:                      # noqa: BLE001
+                pass
+            ctx.log("[Loot] chest_no_prompt: 后撤/侧移 %d 步后仍无 [F]/可拾取面板"
+                    " → 转下一目标" % rep.attempts)
+            if callable(getattr(pol, "give_up", None)):
+                pol.give_up(now)
+            return self._leave_explore(ctx, "贴身无按钮(chest_no_prompt)")
+
+        label = "后撤 S" if plan["kind"] == "retreat" else "侧移 %s" % plan["key"].upper()
+        sent = self.act(ctx, "贴身无按钮：%s %.2fs" % (label, plan["sec"]),
+                        READY["motion"], self._reposition_pulse, ctx,
+                        plan["key"], plan["sec"])
+        if sent:
+            rep.advance()
+        return "stay"
+
+    def _reposition_pulse(self, ctx, key, sec):
+        """按住单个 WASD 键一小步（后撤/侧移），结束兜底松键。
+
+        仅走 motion / 键盘通道；不发转向、不发 F。松键属清理动作，异常也必须执行。
+        """
+        inp = getattr(ctx, "inp", None)
+        motion = getattr(ctx, "motion", None)
+        pending = []
+        try:
+            if motion is not None:
+                motion.move(forward=int("w" == key) - int("s" == key),
+                            strafe=int("d" == key) - int("a" == key), run=False)
+            else:
+                if inp is None:
+                    raise RuntimeError("贴身重试移动缺少输入通道")
+                inp.key_down(key)
+                pending.append(key)
+            deadline = time.monotonic() + max(0.0, float(sec))
+            while time.monotonic() < deadline:
+                quota = getattr(ctx, "quota", None)
+                allowed = quota.can_act()[0] if quota is not None else True
+                if not allowed:
+                    break
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        finally:
+            if motion is not None:
+                try:
+                    motion.stop()
+                except Exception:              # noqa: BLE001
+                    pass
+            if inp is not None:
+                for k in pending:
+                    try:
+                        inp.key_up(k)
+                    except Exception:          # noqa: BLE001
+                        pass
+
     def enter(self, ctx):
         super().enter(ctx)
         self._ticks = 0
@@ -4214,6 +5086,14 @@ class Loot(_Base):
         # ★ 2026-12-07 b30 P0-1：折叠「拾取列表」展开配额/节流每次进入复位。
         self._unfold_h_presses = 0
         self._last_unfold_h = 0.0
+        # ★ 2026-12-12 TODO-1212：重试策略与「确有紫箱目标」标记每次进入复位。
+        self._reposition = None
+        hint = getattr(ctx, "q_loot_badge", None)
+        badge0 = ctx.badge() if callable(getattr(ctx, "badge", None)) else None
+        self._committed_chest = bool(
+            (isinstance(hint, dict) and hint.get("badge"))
+            or (isinstance(badge0, dict) and badge0.get("found") and badge0.get("center"))
+        )
         # ★ 154123：记下进入时的背包价值（只读 ctx.backpack_peak，零成本；不做 OCR）。
         peak = getattr(ctx, "backpack_peak", None)
         self._bag_val_enter = (int(peak)
@@ -4400,13 +5280,21 @@ class Loot(_Base):
             self._chest_gone_at = 0.0
             self._pickup_gone_at = 0.0
 
+        # ★ 2026-12-12 TODO-1212（D006 可回退）：贴身紫箱无 [F]/可拾取 → 后撤/侧移
+        #   有界重试。接在既有门/面板/徽章判据之后、decide 面板识别之前；不另起状态机。
+        _repos = self._reposition_check(ctx, pol, p, badge, _badge_in_panel, hint, now)
+        if _repos == "stay":
+            return None
+        if _repos is not None:
+            return _repos
+
         d = pol.decide(p.door, badge, now)
         acted = False
         chain_moved = False
         if d["act"]:
             acted = True
             # ★★★★★ 2026-10-05：**绿4 雕像 = 等外圈解锁**（不是连按箱子）★★★★★
-            #   主人流程 01→05：到雕像按 F → **等外圈转一圈**（流程 04，解锁完成的关键）
+            #   用户流程 01→05：到雕像按 F → **等外圈转一圈**（流程 04，解锁完成的关键）
             #   → 走几步 → 开 G → 刷了宝箱就去开、没刷就继续走 153 点路线。
             #   ⚠️ 现有 `decide` 把雕像 F 徽章当**箱子**（连按推进度）—— 语义不同：
             #      **连按会打断解锁进度**（同门的教训）⇒ 雕像走**独立分支**。
@@ -4697,7 +5585,7 @@ class EntryNodeState(_Base):
          与 `selftest.py::[48]` 的动态钉子都断言"能走回 Explore"。
     归因永远保留：`~/.dsh` 那次的教训是「回归全绿 ≠ 没缺陷，先问这条改动的断言在哪」。
 
-    ── 进楼判据（**主人 2026-09-30 原话**，这是验收标准）──────────────
+    ── 进楼判据（**用户 2026-09-30 原话**，这是验收标准）──────────────
         「**按下交互键转一圈即可认为进入建筑物，并且打开地图已经不是室外地图。**」
       ⇒ 两条**都要**成立才算进楼：
         ① 门进度环完成（`ctx.entry_node_interaction_complete`，由 `EntryNode` 置位）；
@@ -4779,7 +5667,7 @@ class EntryNodeState(_Base):
 
     # ---------------- 进楼确认相位 ----------------
     def _region_confirm(self, ctx):
-        """★ 并存兜底（主人 2026-10-04"并存"）：验证失败时用**区域识别**确认进楼。
+        """★ 并存兜底（用户 2026-10-04"并存"）：验证失败时用**区域识别**确认进楼。
 
         逻辑：认出"我在某个室内区域"（绿X/红X）⇒ 判定**已在室内** ⇒ 直接置
         `entry_node_done`，不再死等全局锚点（它在中途接管/角色不在锚点附近时会崩）。
@@ -4888,10 +5776,10 @@ class EntryNodeState(_Base):
             self._verify_stage = "closed"
             return None
         if status == "failed":
-            # ★★★ 2026-10-04（主人拍板"并存"）：**验证失败 → 区域识别兜底** ★★★
+            # ★★★ 2026-10-04（用户拍板"并存"）：**验证失败 → 区域识别兜底** ★★★
             #   真因（`logs/_q2.stdout.log`）：全局锚点「右墙双门形 响应 0.468 < 0.900」
             #   ⇒ 硬件级定位失败 ⇒ 交还 Explore，角色一直进不了楼。
-            #   主人的区域编号图给了第二条路：**认出"我在哪个区域"就能确认已在室内**。
+            #   用户的区域编号图给了第二条路：**认出"我在哪个区域"就能确认已在室内**。
             #   ⚠️ **并存**（不是替换）：锚点成功仍走锚点（精确、已验证）；
             #      区域识别精度 85.7% 不是 100% ⇒ 只在锚点**失败**时兜底。
             #   ⚠️ **可回退**：`region_fallback=False` ⇒ 逐字节旧行为（失败就交还）。
@@ -4969,7 +5857,7 @@ class Combat(_Uncalibrated):
 class Extract(_Base):
     """撤离决策点：打开地图。
 
-    ✅ **键位已实测通过**（2026-09-27，`tools/key_probe.py --key g`，主人在局内配合）：
+    ✅ **键位已实测通过**（2026-09-27，`tools/key_probe.py --key g`，用户在局内配合）：
        按 G → 地图打开（HUD 全灭 + OCR 读到地图图例「饮料瓶/秘言箱/容器/异象/出口」
        和「全览」「我的位置」）；**再按一次 G 关闭**并回到局内画面 —— 它是个 toggle。
        → 所以这里**用键盘**，不再需要触摸坐标。
@@ -4980,7 +5868,7 @@ class Extract(_Base):
        开窗时长**不稳**（一次 0.34s 就自关、一次稳开 5s+）⇒ 开图失败时会：
          · 读到局内画面 → 后面 `MapNav` 检不到按钮（白转一圈）；
          · 更糟：以为地图"开着"，`Evacuate` 一上来就发拖动 → 拖在**开着的地图**上
-           = 平移地图（主人原话「**脚本一直划到地图最左边**」）。
+           = 平移地图（用户原话「**脚本一直划到地图最左边**」）。
        ⇒ 改走 `core.nav.open_map()`（按 G → **轮询等地图闸真的为真**）。
          开不成 → 本拍作废重试；连 `MAX_FAIL` 次 → **交还 Explore**
          （绝不带着"地图状态未知"继续往下走）。
@@ -5034,12 +5922,12 @@ class MapNav(_Base):
       · 存在性：模板匹配，正样本最低 0.989 / 负样本最高 0.474 / 空档 0.515 → 阈值 0.60
       · `found=False` 时 `click` 直接是 None —— **想盲点也点不了**（接口层面兜住）
 
-    检不到按钮**绝不盲点**：主人 ground truth 说「人在建筑外时地图上就没有这个按钮」，
+    检不到按钮**绝不盲点**：用户 ground truth 说「人在建筑外时地图上就没有这个按钮」，
     所以"检不到"是**合法状态**（不是故障），停住等待、若干次后交还 Explore。
 
     ★★ 2026-09-29 真机后补一刀：**点完按钮必须把地图关掉**再交给 `Evacuate`。
        `Evacuate` 的 `_drive` 里带**触摸拖动转向** —— 地图是**不透明覆盖层**，
-       拖在开着的地图上 = **平移地图**（主人原话「脚本一直划到地图最左边」）。
+       拖在开着的地图上 = **平移地图**（用户原话「脚本一直划到地图最左边」）。
        关图走 `core.nav.close_map()`（闭环：**已经关着就绝不再按 G** —— 再按就是开图）。
     """
 
@@ -5103,7 +5991,7 @@ class Evacuate(_Base):
 
     ⚠️ **终点判定未标定**：没有"到了没有"的判据（"眼睛光标消失"是猜测，未验证）
        → 本状态**不会自己宣布撤离完成**。走到这一步就会停住并持续记录，
-         等人补标定（或主人确认终点表现）后再接 Submit。
+         等人补标定（或用户确认终点表现）后再接 Submit。
     ⚠️ 转向/前进走 `READY["motion"]`（`KeyMotion` 已真机验证，**2026-09-28 已开闸**）→ 会真的走。
     """
 
@@ -5124,7 +6012,7 @@ class Evacuate(_Base):
         self._lost_said = False
         # ★★ 防御性兜底：地图**绝不能**开着进本状态。
         #   下面的 `_drive` 里有**触摸拖动转向** —— 拖在开着的地图上就是**平移地图**
-        #   （主人真机症状：「脚本一直划到地图最左边」）。`MapNav` 已经关过一次，
+        #   （用户真机症状：「脚本一直划到地图最左边」）。`MapNav` 已经关过一次，
         #   这里再验一次是因为"关图"这一步本身可能失败（G 被吞），而验证很便宜。
         try:
             from core import nav as _navmod
@@ -5231,7 +6119,7 @@ class Submit(_Base):
        **已提交后该条整条消失** —— 正/负样本同一局：
        `e08_submit_early.jpg`（未提交，有按钮）→ `e09_submit_ready.jpg`（已提交，无按钮）。
 
-    **流程（主人确认，D027）**：
+    **流程（用户确认，D027）**：
         撤离到出口 → 回到等待大厅 → 打开提交清单 → **一键提交** → **按 `L` 揭示真相** → 结算。
     ⚠️ 两个硬约束：`L` 只在提交后才有效；**提交必须先回等待大厅**（局内交不了）。
 
@@ -5247,7 +6135,7 @@ class Submit(_Base):
            （`总价值: 0`）按钮一开始就不存在，但那时也**读得到"已带出 >0 件"**才放行。
 
     ✅ `READY["reveal_truth"]=True`（**2026-09-29 开闸**）：键位 + 按下后的表现都**已实测** ——
-       主人手采 7 帧真彩样本（`pngshots/p0_L_sample/`）钉住了 L→真相揭示→结算 的完整链路，
+       用户手采 7 帧真彩样本（`pngshots/p0_L_sample/`）钉住了 L→真相揭示→结算 的完整链路，
        见 `READY["reveal_truth"]` 那段注释。顺序仍被上面的死锁兜住（开闸 ≠ 提前按）。
     ⚠️ 全屏 OCR 慢（CPU 上 ≈2s）→ 本状态按 `CHECK_EVERY` 节流，不每帧查。
        窄带按钮 OCR 便宜（约 0.3~0.6s），跟着同一拍走。
@@ -5273,6 +6161,8 @@ class Submit(_Base):
     _gave_up = False
     _no_ev = False
     _l_done = False
+    _l_count = 0
+    _l_last_at = 0.0
 
     def enter(self, ctx):
         super().enter(ctx)
@@ -5285,6 +6175,8 @@ class Submit(_Base):
         self._gave_up = False
         self._no_ev = False
         self._l_done = False
+        self._l_count = 0
+        self._l_last_at = 0.0
 
     def update(self, ctx):
         now = time.time()
@@ -5353,12 +6245,28 @@ class Submit(_Base):
             # ⚠️ 这里**故意不 return** —— 直接落到下面 ② 的按 L 分支，省掉一整拍（2s）。
 
         # ---------------- ② 按 L「揭示真相」（顺序已被 ① 死锁兜住）----------------
+        scfg = getattr(config, "SETTLE", {}) or {}
+        retry_on = bool(scfg.get("submit_l_retry_enabled", False))
+        retry_sec = max(0.5, float(scfg.get("submit_l_retry_sec", 8.0) or 8.0))
+        retry_max = max(1, int(scfg.get("submit_l_retry_max", 6) or 6))
         if not self._l_done:
             if self.act(ctx, "按 L「揭示真相」", READY["reveal_truth"],
                         ctx.inp.key_tap, "l",
                         why_not="L 按下后的表现未实测 + 不可逆（D027）→ 灰度未晋级"):
                 self._l_done = True
+                self._l_count = 1
+                self._l_last_at = now
                 ctx.log("[Submit] 已按 L → 等结算（全局 poll_settle 会接手）")
+        elif (retry_on
+              and self._l_count < retry_max
+              and now - self._l_last_at >= retry_sec):
+            if self.act(ctx, "重试按 L「揭示真相」", READY["reveal_truth"],
+                        ctx.inp.key_tap, "l",
+                        why_not="L 按下后的表现未实测 + 不可逆（D027）→ 灰度未晋级"):
+                self._l_count += 1
+                self._l_last_at = now
+                ctx.log("[Submit] ⏳ 仍未进入结算，第 %d/%d 次重试按 L"
+                        % (self._l_count, retry_max))
         return None
 
 
@@ -5388,7 +6296,7 @@ class Settle(_Base):
     GONE_NEED = 2
     # ★★★★ 2026-10-19（_s19 实锤）：**无鼠标模式吞 UI 点击 → ~ 键兜底**。
     #   同一页点满 `STUCK_TAPS` 次没翻页 ⇒ 按一次 ~ 呼出鼠标再点。
-    #   ~ 是 toggle（两个模式来回切，主人 2026-10-20 重申）⇒ 每页最多 `TILDE_MAX` 次。
+    #   ~ 是 toggle（两个模式来回切，用户 2026-10-20 重申）⇒ 每页最多 `TILDE_MAX` 次。
     # ★★★★ 2026-10-20 凌晨（_s23 实锤）：同页判据不能用「指纹」——OCR 锚点逐拍
     #   ±4px 抖动跨 `//40` 桶边界 ⇒ 指纹每拍变 ⇒ ~ 14 分钟没触发。
     #   改**容差比较**（keys 相同 + 锚点位移 ≤6px = 同页，见 update 内注释）。
@@ -5509,7 +6417,7 @@ class Settle(_Base):
         # ★★★★ 2026-10-19（_s19 实锤）：**无鼠标模式吞点击 → ~ 键兜底** ★★★★
         #   现场：迷失详情页「点击继续」点了 5 分钟纹丝不动（IPC tap/长按/拖动/
         #   屏幕中央/adb shell input tap **全部无效**——09-29 的"adb 能推进"是
-        #   鼠标模式下的旧证据）。主人点破：**进对局后游戏是「无鼠标模式」，
+        #   鼠标模式下的旧证据）。用户点破：**进对局后游戏是「无鼠标模式」，
         #   UI 点击全被吞；按 ~ 呼出鼠标才能点**（`core/input.py` SCANCODE["~"]=41
         #   早在 09-27 就标注了这个键位，但一直没接进流程）。
         #   ⇒ 同一页点满 `STUCK_TAPS` 次仍停在原页 ⇒ 按一次 ~ 再点。

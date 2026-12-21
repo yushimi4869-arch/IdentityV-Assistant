@@ -61,16 +61,16 @@ fn validate_tree(value: &Value, template: &Value, path: &str) -> Result<(), Stri
                 "settings.journal.preview_position.x" | "settings.journal.preview_position.y" => {
                     (0., 1., false)
                 }
+                "settings.game_window.refocus_grace_sec"
+                | "settings.game_window.refocus_cooldown_sec" => (0., 300., false),
+                "settings.game_window.refocus_max_per_min" => (0., 600., true),
+                "settings.overlay.reassert_sec" => (0., 60., false),
                 "settings.vision.state_confirmation_count" => (1., 100., true),
                 "settings.automation.login_timeout_seconds" => (30., 900., true),
                 "settings.automation.camera_turn_scale_percent" => (20., 300., true),
                 "settings.automation.click_position_jitter_px" => (1., 50., true),
                 "settings.automation.click_interval_jitter_ms"
                 | "settings.automation.click_duration_jitter_ms" => (1., 2000., true),
-                "settings.game_window.refocus_grace_sec"
-                | "settings.game_window.refocus_cooldown_sec"
-                | "settings.overlay.reassert_sec" => (0., 60., false),
-                "settings.game_window.refocus_max_per_min" => (0., 600., true),
                 _ => (0., 10000., true),
             };
             if number < min || number > max || integral && value.as_u64().is_none() {

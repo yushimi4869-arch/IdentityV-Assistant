@@ -24,12 +24,16 @@ from ipc.messages import ENGINE_VERSION, event
 from ipc.reader import NdjsonReader
 from ipc.writer import NdjsonWriter
 from runtime.cancellation import CancellationToken
+from runtime.input_gate import InputGate, SOURCE_IPC, SOURCE_UI
 from runtime.metrics import RuntimeMetrics
 from runtime.memory_guard import MemoryGuard
+from runtime.parent_watchdog import ParentWatchdog
+from runtime.relative_mouse import RelativeMouseController
 from runtime.task_feedback import TaskFeedback
 from runtime.failure_capture import save_failure_image
 from states.history import StateHistory
 from tasks.base import AutomationTask, TaskControl
+from tasks.battle_claim_task import BattleClaimTask
 from tasks.blackjack_task import BlackjackTask
 from tasks.login_lobby_task import LoginLobbyTask
 from tasks.hunter_match_task import HunterMatchTask, HunterRankTask
@@ -37,6 +41,49 @@ from tasks.hide_seek_task import HideSeekTask
 from tasks.journal_task import JournalTask
 from window.base import WindowInfo
 from window.windows import WindowsWindowManager
+
+
+def _process_identity() -> dict[str, object]:
+    """Describe this process and its parent so UIPI mismatches are visible in the log."""
+
+    import ctypes
+
+    from window.automation import _integrity_level
+
+    pid = os.getpid()
+    ppid = os.getppid()
+    parent_exe = ""
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_wchar_p,
+            ctypes.POINTER(ctypes.c_ulong),
+        ]
+        handle = kernel32.OpenProcess(0x1000, False, ppid)
+        if handle:
+            try:
+                buffer = ctypes.create_unicode_buffer(1024)
+                size = ctypes.c_ulong(1024)
+                if kernel32.QueryFullProcessImageNameW(
+                    handle, 0, buffer, ctypes.byref(size)
+                ):
+                    parent_exe = buffer.value
+            finally:
+                kernel32.CloseHandle(handle)
+    except Exception:
+        parent_exe = ""
+    return {
+        "pid": pid,
+        "ppid": ppid,
+        "self_integrity": _integrity_level(),
+        "parent_integrity": _integrity_level(ppid),
+        "parent_exe": parent_exe,
+    }
 
 
 class _TokenElevation(ctypes.Structure):
@@ -140,6 +187,8 @@ class AutomationEngine:
         self._task_control: TaskControl | None = None
         self._task_runner: asyncio.Task[None] | None = None
         self._task_queue: list[str] = []
+        self._pending_start_task: asyncio.Task[None] | None = None
+        self._last_preflight_code: str | None = None
         self._active_task_id: str | None = None
         self._developer_input_enabled = False
         self._window_health: str | None = None
@@ -147,6 +196,13 @@ class AutomationEngine:
         self._window_layout_enabled = False
         self._memory_pressure = False
         self._feedback = TaskFeedback()
+        # Lifecycle hard gate: owns "may this engine still send input?" and the
+        # ``ctx.task_stop_requested`` probe handed to the IDV-auto FSM.
+        self._gate = InputGate()
+        self._reported_rejected_inputs = 0
+        self._relative_outbound: list[dict] = []
+        self._relative = RelativeMouseController(self._relative_outbound)
+        self._watchdog = ParentWatchdog(self._gate, self._on_parent_lost)
         window = WindowsWindowManager(config.window)
         self.context = AutomationContext(
             config,
@@ -156,6 +212,7 @@ class AutomationEngine:
                 WindowsClientInput(window.current_hwnd),
                 position_jitter_px=config.automation.click_position_jitter_px,
                 click_duration_jitter_ms=config.automation.click_duration_jitter_ms,
+                gate=self._gate,
             ),
             RuntimeMetrics(),
             CancellationToken(),
@@ -163,6 +220,12 @@ class AutomationEngine:
             self.emit,
             MemoryGuard(config.memory_protection),
         )
+        # Exposed to the FSM as a zero-arg callable returning bool. The states
+        # read it through ``getattr(ctx, "task_stop_requested", None)``; the
+        # attribute name must stay exactly ``task_stop_requested``.
+        self.context.task_stop_requested = self._gate.stopped
+        # Relative-mouse toggle handed to the FSM: ``ctx.relative_mouse(enable)``.
+        self.context.relative_mouse = self._relative.set
         self.context.capture.retain_last_frame = config.debug.get("save_failure_screenshots", True) is True
 
     async def emit(self, event_type: str, **payload: object) -> None:
@@ -192,21 +255,46 @@ class AutomationEngine:
         heartbeat: asyncio.Task[None] | None = None
         try:
             self.status = EngineStatus.IDLE
+            # ★ 2026-12-19 b41（D006：IVA_WEBVIEW_METRICS_GUARD=0 关闭）：
+            #   WebView2 指标目录防爆清理（后台线程，不阻塞启动）。
+            try:
+                from app.disk_guard import start_background_guard
+
+                start_background_guard()
+            except Exception:
+                pass
+            identity = _process_identity()
+            await self.emit(
+                "log",
+                level="info",
+                source="engine.identity",
+                data={"important": True},
+                message=(
+                    f"引擎身份：pid={identity['pid']} 父进程={identity['ppid']}"
+                    f"（{identity['parent_exe'] or '?'}）完整性 self={identity['self_integrity']}"
+                    f" parent={identity['parent_integrity']}"
+                ),
+            )
             await self.emit(
                 "ready",
                 engine_version=ENGINE_VERSION,
                 heartbeat_interval_seconds=self.config.heartbeat_interval_seconds,
             )
             heartbeat = asyncio.create_task(self._heartbeat_loop())
+            self._watchdog.start()
             async for command in self.reader.messages():
                 await self._handle_command(command)
+                await self._drain_relative()
                 if self._shutdown.is_set():
                     break
         finally:
             self._shutdown.set()
+            self._watchdog.stop()
             self.status = EngineStatus.STOPPING
             if heartbeat is not None:
                 heartbeat.cancel()
+            if self._pending_start_task and not self._pending_start_task.done():
+                self._pending_start_task.cancel()
             if self._task_control:
                 self._task_control.cancel()
             if self._task_runner and not self._task_runner.done():
@@ -217,6 +305,7 @@ class AutomationEngine:
                 try:
                     await self._release_inputs()
                 finally:
+                    self._relative.force_off()
                     try:
                         await self._restore_window_style()
                     finally:
@@ -226,6 +315,7 @@ class AutomationEngine:
                         # The resident WGC session keeps a native thread alive,
                         # so engine exit must stop it explicitly.
                         self.context.capture.close()
+                        await self._emit_lifecycle_summary()
                         self.status = EngineStatus.STOPPED
 
     async def _heartbeat_loop(self) -> None:
@@ -256,13 +346,33 @@ class AutomationEngine:
                     **health,
                 )
             await self.emit("metrics", **self.context.metrics.snapshot())
+            rejected_now = self._gate.rejected_count()
+            if rejected_now != self._reported_rejected_inputs:
+                self._reported_rejected_inputs = rejected_now
+                snapshot = self._gate.snapshot()
+                await self.emit(
+                    "log",
+                    level="warning",
+                    source="input.gate",
+                    message=(
+                        f"输入闸已拦截 {rejected_now} 次输入（stopped={snapshot['stopped']}，"
+                        f"停止源={snapshot['stop_source']}）；停止态下输入不会下发，"
+                        "重新启动任务会按规则复位闸门"
+                    ),
+                    data={
+                        "important": True,
+                        "rejected_inputs": rejected_now,
+                        "stopped": snapshot["stopped"],
+                        "stop_source": snapshot["stop_source"],
+                    },
+                )
             try:
                 await asyncio.wait_for(self._shutdown.wait(), timeout=self.config.heartbeat_interval_seconds)
             except TimeoutError:
                 continue
 
-    async def _ensure_window_style(self, window: WindowInfo | None) -> None:
-        if window is None or not self._window_layout_enabled:
+    async def _ensure_window_style(self, window: WindowInfo | None, *, force: bool = False) -> None:
+        if window is None or (not self._window_layout_enabled and not force):
             return
         apply_style = getattr(self.context.window, "apply_automation_style", None)
         if not callable(apply_style):
@@ -340,9 +450,17 @@ class AutomationEngine:
             elif await self._preflight(request_id, for_start=True, task_name=names[0]):
                 self._task_queue = names[1:]
                 await self._start_task(names[0], preserve_queue=True)
+            else:
+                # Desktop-clone auto-start fires as soon as the game window
+                # exists, which can be before the client finishes initializing.
+                # Give an unresponsive/new window a bounded retry instead of
+                # dropping the auto-start request permanently.
+                if self._last_preflight_code in {"window_unresponsive", "window_missing", "window_minimized"}:
+                    self._schedule_start_retry(names, request_id)
         elif command_type == "pause_task" and self._task_control:
             self._task_control.pause()
             self.status, self.task_status = EngineStatus.PAUSED, "paused"
+            self._relative.force_off()
             message = await self._release_inputs()
             await self.emit("task_paused", task_id=self._active_task_id,
                             reason="input_failed" if message else "user_paused", message=message)
@@ -351,7 +469,14 @@ class AutomationEngine:
             self.status, self.task_status = EngineStatus.RUNNING, "running"
             await self.emit("task_resumed", task_id=self._active_task_id)
         elif command_type == "stop_task":
+            self._gate.request_stop(SOURCE_UI)
             await self._stop_task(TaskFinishReason.USER_STOPPED)
+        elif command_type == "child_stop":
+            # Stop propagated from the main UI through the child IVA stop
+            # channel. Stop the task, release inputs, then exit this engine.
+            self._gate.request_stop(SOURCE_IPC)
+            await self._stop_task(TaskFinishReason.USER_STOPPED)
+            self._shutdown.set()
         elif command_type == "detect_window":
             await self._detect_window(request_id)
         elif command_type == "task_preflight":
@@ -367,6 +492,41 @@ class AutomationEngine:
             await self._reload_settings(command)
         elif command_type == "shutdown":
             self._shutdown.set()
+
+    def _schedule_start_retry(self, names: list[str], request_id: str | None) -> None:
+        if self._pending_start_task and not self._pending_start_task.done():
+            self._pending_start_task.cancel()
+        self._pending_start_task = asyncio.create_task(
+            self._retry_start_tasks(names, request_id),
+            name="start-tasks-retry",
+        )
+
+    async def _retry_start_tasks(self, names: list[str], request_id: str | None) -> None:
+        """Wait briefly for a new game window, then retry the preflight.
+
+        The caller has already emitted one task_preflight event; subsequent
+        attempts are silent unless they succeed, so the UI is not spammed.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 60.0
+        try:
+            while not self._shutdown.is_set() and loop.time() < deadline:
+                await asyncio.sleep(1.5)
+                if self._task_runner and not self._task_runner.done():
+                    return
+                window = self.context.window.find_window()
+                if window is None or not window.is_responding or window.is_minimized:
+                    continue
+                if await self._preflight(None, for_start=True, task_name=names[0]):
+                    self._task_queue = names[1:]
+                    await self._start_task(names[0], preserve_queue=True)
+                    return
+                if self._last_preflight_code not in {
+                    "window_unresponsive", "window_missing", "window_minimized",
+                }:
+                    return
+        except asyncio.CancelledError:
+            raise
 
     async def _reload_settings(self, command: dict) -> None:
         settings = command.get("settings")
@@ -415,6 +575,7 @@ class AutomationEngine:
         window = self.context.window.find_window()
         code = "ready"
         warnings = []
+        forced_layout = False
         if window is None:
             code = "window_missing"
         elif not window.is_responding:
@@ -422,12 +583,25 @@ class AutomationEngine:
         else:
             await self._ensure_window_style(window)
             window = self.context.window.find_window()
+            if window is not None and for_start and task_name == "journal":
+                target = self.config.window.resolution
+                if f"{window.client_rect.width}x{window.client_rect.height}" != target:
+                    # The game can restore a caption when it is focused, leaving
+                    # a 1920x1061 client under a 1920x1080 outer window. Apply the
+                    # reversible layout before the hard resolution gate, then
+                    # re-read the window instead of rejecting a repairable state.
+                    forced_layout = True
+                    await self._ensure_window_style(window, force=True)
+                    window = self.context.window.find_window()
             if window is None:
                 code = "window_missing"
             elif window.is_minimized:
                 code = "window_minimized"
             else:
-                if f"{window.client_rect.width}x{window.client_rect.height}" != self.config.window.resolution:
+                if self.config.window.resolution.strip().lower() not in {"auto", "native", "detect"} and (
+                    f"{window.client_rect.width}x{window.client_rect.height}"
+                    != self.config.window.resolution
+                ):
                     warnings.append("resolution_differs")
                 if not window.is_foreground:
                     warnings.append("window_not_foreground")
@@ -444,6 +618,9 @@ class AutomationEngine:
                         self.context.metrics.screenshots += 1
                     except Exception:
                         code = "capture_failed"
+        if forced_layout and code != "ready":
+            await self._restore_window_style()
+        self._last_preflight_code = code
         await self.emit("task_preflight", ok=code == "ready", code=code, warnings=warnings,
                         request_id=request_id, for_start=for_start, **self._window_health_payload(window))
         return code == "ready"
@@ -730,6 +907,7 @@ class AutomationEngine:
             "hunter_rank": HunterRankTask,
             "hide_seek": HideSeekTask,
             "journal": JournalTask,
+            "battle_claim": BattleClaimTask,
         }
 
     async def _start_task_command(self, task_name: str, request_id: str | None = None) -> None:
@@ -775,7 +953,25 @@ class AutomationEngine:
             self._window_layout_enabled = False
             await self._restore_window_style()
 
+    def _parent_present(self) -> bool:
+        """Reject start when the owning IVA/host is absent and required.
+
+        Gated by ``IVA_REQUIRE_PARENT_PID=1`` so ordinary local runs are not
+        affected; child-session / watchdog deployments turn the guard on.
+        """
+        if os.environ.get("IVA_REQUIRE_PARENT_PID") != "1":
+            return True
+        pid = self._gate.parent_pid
+        return pid is not None and self._gate.parent_alive()
+
     async def _start_task(self, task_name: str, preserve_queue: bool = False) -> None:
+        if not self._parent_present():
+            await self.emit(
+                "error", code="TASK_PARENT_MISSING",
+                message="父进程（IVA/host）不存在，拒绝启动任务",
+                recoverable=False, details={"parent_pid": self._gate.parent_pid},
+            )
+            return
         if self._task_runner and not self._task_runner.done():
             await self.emit("error", code="TASK_ALREADY_RUNNING",
                             message=f"A task is already running: {task_name}",
@@ -785,6 +981,25 @@ class AutomationEngine:
         if task_name not in factories:
             await self.emit("error", code="TASK_UNKNOWN", message=f"Unknown task: {task_name}", recoverable=True, details={})
             return
+        if self._gate.stopped():
+            previous_source = self._gate.stop_source()
+            if self._gate.reset_for_new_task():
+                await self.emit(
+                    "log",
+                    level="info",
+                    source="input.gate",
+                    message=(
+                        f"新任务启动：输入闸已从上一轮的停止态复位（原停止源={previous_source}）"
+                    ),
+                    data={"important": True, "previous_stop_source": previous_source},
+                )
+            else:
+                await self.emit(
+                    "error", code="TASK_GATE_STOPPED",
+                    message=f"输入闸已因 {previous_source} 停止，拒绝启动任务",
+                    recoverable=True, details={"stop_source": previous_source},
+                )
+                return
         if not preserve_queue:
             self._task_queue.clear()
         self._task_control = TaskControl()
@@ -802,6 +1017,12 @@ class AutomationEngine:
             try:
                 await self._ensure_window_style(self.context.window.find_window())
                 reason = await task.run(self.context, control)
+            except asyncio.CancelledError:
+                # Runner cancellation (stop_task) is a user stop, never an engine
+                # crash; re-raise so the runner unwinds, control.cancelled below
+                # still pins the reported reason to USER_STOPPED.
+                reason = TaskFinishReason.USER_STOPPED
+                raise
             except Exception as error:
                 message = str(error)
                 await self.writer.send(event("error", code=ErrorCode.ENGINE_CRASHED.value,
@@ -825,10 +1046,22 @@ class AutomationEngine:
                 TaskFinishReason.WINDOW_RECOVERY_TIMEOUT,
             ):
                 break
+            # A task that returned normally can still carry a structured failure
+            # (e.g. journal's stored FSM exception).  Prefer that message over the
+            # bare reason label so pause_message is never a traceback-less
+            # "engine_error" when the real cause is available.
+            task_message = getattr(task, "last_error_message", None)
+            task_traceback = getattr(task, "last_error_traceback", None)
+            pause_message = message or task_message or reason.value
+            pause_details: dict[str, Any] = {"source": self._active_task_id}
+            if task_traceback:
+                pause_details["traceback"] = task_traceback
             control.pause()
             self.status, self.task_status = EngineStatus.PAUSED, "paused"
+            self._relative.force_off()
             await self.emit("task_paused", task_id=self._active_task_id,
-                            reason=reason.value, message=message or reason.value)
+                            reason=reason.value, message=pause_message,
+                            details=pause_details)
             await control.wait_if_paused()
             if control.cancelled.is_set():
                 reason = TaskFinishReason.USER_STOPPED
@@ -866,6 +1099,51 @@ class AutomationEngine:
             return message
         return None
 
+    def _on_parent_lost(self, source: str) -> None:
+        """Watchdog callback (runs on the watchdog thread).
+
+        Unified stop order: ``release_all()`` → relative mouse off → stop the
+        FSM → exit. The engine must not keep sending input after its parent
+        IVA / host is gone.
+        """
+        try:
+            self.context.input.release_all()
+        except Exception:
+            pass
+        self._relative.force_off()
+        self._shutdown.set()
+
+    async def _drain_relative(self) -> None:
+        """Flush queued relative-mouse requests to the NDJSON writer."""
+        while self._relative_outbound:
+            event = self._relative_outbound.pop(0)
+            with suppress(Exception):
+                await self.writer.send(event)
+
+    async def _emit_lifecycle_summary(self) -> None:
+        """One-line summary with PIDs, stop source, propagation and rejects."""
+        snapshot = self._gate.snapshot()
+        summary = {
+            "engine_pid": snapshot["engine_pid"],
+            "child_iva_pid": snapshot["parent_pid"],
+            "stop_source": snapshot["stop_source"],
+            "rejected_inputs": snapshot["rejected_inputs"],
+            "turn_caps": snapshot["turn_caps"],
+            "propagation": "local",
+        }
+        with suppress(Exception):
+            await self.writer.send(event(
+                "lifecycle_summary",
+                **summary,
+                message=(
+                    f"引擎收尾：engine_pid={summary['engine_pid']} "
+                    f"child_iva_pid={summary['child_iva_pid']} "
+                    f"stop_source={summary['stop_source']} "
+                    f"rejected_inputs={summary['rejected_inputs']} "
+                    f"turn_caps={summary['turn_caps']}"
+                ),
+            ))
+
     async def _stop_task(self, reason: TaskFinishReason) -> None:
         self._task_queue.clear()
         if not self._task_runner or self._task_runner.done():
@@ -875,9 +1153,11 @@ class AutomationEngine:
         with suppress(asyncio.CancelledError):
             await self._task_runner
         await self._release_inputs()
+        self._relative.force_off()
         self.status, self.task_status = EngineStatus.IDLE, "idle"
         if not self._shutdown.is_set() and self._window_layout_enabled:
             # A task that returned normally already restored in _run_task; a
             # cancelled runner skips that block, so the user stop covers it.
             self._window_layout_enabled = False
             await self._restore_window_style()
+

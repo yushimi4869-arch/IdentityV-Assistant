@@ -197,3 +197,4 @@ def test_start_after_task_finished_succeeds_again() -> None:
         ]) == 2
 
     asyncio.run(exercise())
+

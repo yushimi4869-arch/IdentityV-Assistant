@@ -5,7 +5,7 @@
     我先在 `tools/scan_probe.py` 里加了这道闸，接着为了赶进度连写了
     `scan_ui_diff.py` / `scan_result_probe.py` / `scan_ui_probe.py` /
     `scan_fulltext_probe.py` / `scan_timeline_probe.py` —— **全都没加**。
-    结果主人打完一局回到大厅时，`scan_timeline_probe.py` 在**大厅**按了 3 轮 Q，
+    结果用户打完一局回到大厅时，`scan_timeline_probe.py` 在**大厅**按了 3 轮 Q，
     那 3 轮数据全废（读到的「厄运之女 / 新手 / 智者」都是大厅 UI）。
     **教训：安全闸不能"每个脚本自己记得加" —— 那是必然漏的，要抽成一处。**
 

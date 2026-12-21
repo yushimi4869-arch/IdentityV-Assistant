@@ -2,8 +2,8 @@
 """临时探针 N：钉死最后三件事。
 
 N1 **骨架逐局固定**：抹掉暖棕（=有宝箱的房间）后，比较「墙+走廊」是否逐局一致。
-   —— 这决定主人手绘的环线能否直接当地图坐标路线用。
-N2 **红线是闭环**：用 `A - C` 差分精确取出主人画的红线（不靠颜色阈值），
+   —— 这决定用户手绘的环线能否直接当地图坐标路线用。
+N2 **红线是闭环**：用 `A - C` 差分精确取出用户画的红线（不靠颜色阈值），
    再判连通性 / 是否成环。
 N3 **红线 → 有序航点**：输出可直接喂给路线的坐标序列。
 
@@ -25,7 +25,7 @@ OUT = r"D:\IDV-auto\logs\route_guide"
 X1, Y1, X2, Y2 = hud.MAP_PANEL
 PW, PH = X2 - X1, Y2 - Y1
 
-A = cv2.imread(os.path.join(OUT, "guide_original.png"))      # 主人指引图
+A = cv2.imread(os.path.join(OUT, "guide_original.png"))      # 用户指引图
 C = cv2.imread("pngshots/map_f9/map_overview.png")           # 09-28 11:25 原图
 D = cv2.imread("pngshots/_misc_0928b/s11_174101__MuMu-20260928-174100-947.png")
 B = cv2.imread("pngshots/evac1/s02_011907.png")
@@ -61,7 +61,7 @@ def bbox_crop(m, pad=6):
 print("==== N1 骨架（已抹掉暖棕房间）逐局一致性 ====")
 mats = {}
 for name, img in (("C_0928_1125", C), ("D_0928_1741", D), ("B_0927_evac1", B),
-                  ("A_主人指引图", A)):
+                  ("A_用户指引图", A)):
     m = skeleton_mask(img)
     crop, bx = bbox_crop(m)
     if crop is None:
@@ -110,7 +110,7 @@ for a in names:
 print("  叠合图 logs/route_guide/skel_overlay_*.png")
 
 # ==================================================== N2 红线（A - C 差分）
-print("\n==== N2 用 A-C 差分精确取出主人画的标注 ====")
+print("\n==== N2 用 A-C 差分精确取出用户画的标注 ====")
 diff = cv2.absdiff(A, C).max(axis=2)
 mark = (diff > 40).astype(np.uint8)
 mark = cv2.morphologyEx(mark, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))

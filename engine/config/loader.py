@@ -61,6 +61,12 @@ def parse_config(data: dict[str, Any]) -> EngineConfig:
             "automation": {
                 "login_platform": automation_data.get("login_platform", "android"),
                 "login_timeout_seconds": automation_data.get("login_timeout_seconds", 300),
+                "login_account_uuid": automation_data.get("login_account_uuid", ""),
+                "login_account_name": automation_data.get("login_account_name", ""),
+                "login_routine": _mapping(
+                    automation_data.get("login_routine", {}),
+                    "automation.login_routine",
+                ),
                 "screenshot_after_click_ms": automation_data.get("screenshot_after_click_ms", 500),
                 "click_after_detection_ms": automation_data.get("click_after_detection_ms", 500),
                 "click_position_jitter_px": automation_data.get("click_position_jitter_px", 14),
@@ -87,3 +93,4 @@ def load_config(path: Path) -> EngineConfig:
     except json.JSONDecodeError as error:
         raise ValueError(f"invalid JSON: {error.msg}") from error
     return parse_config(_mapping(raw, "config"))
+

@@ -295,7 +295,7 @@ class SettleTildeTests(unittest.TestCase):
     """★★★★ 2026-10-19（_s19 实锤）：**无鼠标模式吞 UI 点击 → ~ 键兜底**。
 
     现场：迷失详情页「点击继续」点了 5 分钟纹丝不动（IPC/长按/拖动/中央/adb
-    全试过），整局停在结算页。主人点破：进对局是「无鼠标模式」，UI 点击全被吞，
+    全试过），整局停在结算页。用户点破：进对局是「无鼠标模式」，UI 点击全被吞，
     按 ~ 呼出鼠标才能点（SCANCODE["~"]=41 09-27 就标了，但没接进流程）。
     ⇒ 同一页（指纹不变）点满 STUCK_TAPS 次没翻页 ⇒ 按一次 ~；~ 是 toggle，
       每页最多按一次；翻页（指纹变）⇒ 计数重置。
@@ -623,13 +623,17 @@ class FixB29PollSettleRadarDiscTests(unittest.TestCase):
                           "第二拍调用前必须再次强制清 _last_disc")
         self.assertEqual(trap.settle_reads, 1)
 
-    def test_real_latest_jpg_without_disc_runs_settle(self):
-        """实拍 latest.jpg（无金盘）⇒ 绝不短路，照旧访问 p.settle。"""
+    def test_real_fixture_jpg_without_disc_runs_settle(self):
+        """固定实拍帧（无金盘）⇒ 绝不短路，照旧访问 p.settle。
+
+        原测试读 `.../live_snaps/latest.jpg`，但每局结束都会覆盖 latest，若刚好处在
+        封缄柜/金盘画面就会被小雷达预筛合法短路，导致离线自测随跑局状态漂移。
+        这里固定到仓库内已归档的无金盘实拍帧，保证可重复。
+        """
         import cv2
-        p = Path(os.path.expanduser("~")) / "AppData" / "Local" / \
-            "IdentityV-Assistant" / "journal" / "live_snaps" / "latest.jpg"
+        p = self.ROOT / "logs" / "live_snaps_20261204_150928" / "latest.jpg"
         if not p.exists():
-            self.skipTest("实拍帧缺失：%s" % p)
+            self.skipTest("归档实拍帧缺失：%s" % p)
         img = cv2.imread(str(p))
         self.assertIsNotNone(img)
         c = self._ctx(img)

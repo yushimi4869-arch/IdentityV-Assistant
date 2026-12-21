@@ -8,14 +8,14 @@ struct Size {
     height: f64,
 }
 
-const MIN: Size = Size {
-    width: 1000.0,
-    height: 680.0,
-};
-
 const DEFAULT: Size = Size {
     width: 1280.0,
     height: 840.0,
+};
+
+const MIN: Size = Size {
+    width: 1000.0,
+    height: 680.0,
 };
 
 #[derive(Default)]
@@ -119,19 +119,10 @@ pub fn reset_window_size(app: AppHandle) -> Result<(), String> {
         .get_webview_window("main")
         .ok_or("Main window is unavailable")?;
     window.unmaximize().map_err(|e| e.to_string())?;
-    let mut size = DEFAULT;
-    if let Some(monitor) = window.current_monitor().map_err(|e| e.to_string())? {
-        let available = monitor
-            .work_area()
-            .size
-            .to_logical::<f64>(monitor.scale_factor());
-        size.width = size.width.min(available.width).max(MIN.width);
-        size.height = size.height.min(available.height).max(MIN.height);
-    }
     window
-        .set_size(LogicalSize::new(size.width, size.height))
+        .set_size(LogicalSize::new(DEFAULT.width, DEFAULT.height))
         .map_err(|e| e.to_string())?;
-    *app.state::<WindowSizeState>().size.lock().unwrap() = Some(size);
+    *app.state::<WindowSizeState>().size.lock().unwrap() = Some(DEFAULT);
     flush(&app);
     Ok(())
 }

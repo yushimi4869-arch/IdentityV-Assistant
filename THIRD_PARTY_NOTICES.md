@@ -81,7 +81,3 @@ Original ISC and MIT notices are included in `assets/icons/LUCIDE_LICENSE.txt`.
 ## Markdown rendering
 
 The frontend uses [react-markdown](https://github.com/remarkjs/react-markdown) under the [MIT license](https://github.com/remarkjs/react-markdown/blob/main/license), with its unified/remark dependencies retaining their own package licenses. Release content is rendered as React elements; raw HTML and embedded images are disabled.
-
-## Bundled UI fonts and Windows DirectML runtime
-
-The self-hosted subsets in `frontend/public/fonts/SourceHanSansSC-*.woff2` are generated from Noto Sans SC / Source Han Sans SC (SIL Open Font License 1.1) via `frontend/scripts/make_fonts.py`. On Windows builds, the OCR engine optionally links `onnxruntime-directml` (MIT License) instead of CPU-only `onnxruntime`; exact versions and full license texts are emitted into `engine/_internal/THIRD_PARTY_LICENSES.txt` at release build time.

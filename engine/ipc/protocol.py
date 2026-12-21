@@ -35,3 +35,4 @@ def validate_envelope(message: Any, commands_only: bool = False) -> None:
         raise ProtocolError("message timestamp is required")
     if commands_only and message["type"] not in COMMAND_TYPES:
         raise ProtocolError(f"unsupported command: {message['type']}")
+

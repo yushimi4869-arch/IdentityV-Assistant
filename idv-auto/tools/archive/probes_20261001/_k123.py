@@ -2,7 +2,7 @@
 """临时探针 K：三个必须先钉死的事实。
 
 K1 `MapReader.is_open` 有没有**假阳性**？（H 帧 f12/frame_00102 肉眼看是 3D 世界，却过了闸）
-K2 主人指引图 vs 09-28 的 `map_overview`：是**同一张底图**还是只是相似？
+K2 用户指引图 vs 09-28 的 `map_overview`：是**同一张底图**还是只是相似？
 K3 `evac1/s02` 那张明显不同的地图，是不是**另一张地图/另一层**？
 
 只读 `logs/**` + `pngshots/**` + `templates/**`，只写 `logs/route_guide/`。

@@ -23,7 +23,8 @@ os.chdir(ROOT)
 
 import config
 from core import hud
-from core.entry_node import EntryNode, gate_face_east_deg
+from core.entry_node import (EntryNode, gate_face_east_deg, seg_circle_clear,
+                             tree_skip_to_gate)
 from core.map_landmark import MapLandmarkReader
 from core.node_nav import MapWalker, keys_for
 from core.interact import InteractPolicy
@@ -641,7 +642,11 @@ class NodeTests(unittest.TestCase):
         # ⚠️ 2026-09-30 新增的方向自校准相位会**先发 w/d 两段探针**，
         #    它会把"这一拍该按什么键"的断言整体前移 ⇒ 既有用例一律显式关掉，
         #    标定本身另立 `CalibrationTests`（否则就是在测两件事）。
-        cfg = dict(config.ENTRY_NODE, enabled=True, calib_enabled=False,
+        # ⚠️ 本文件既有用例**一律钉 legacy 地标锚行为**（`map_relative_nav_enabled=False`）——
+        #   它们的桩（`Landmarks` + `ctx.offset`）就是地标锚语义；相对模式由
+        #   `MapRelativeNavTests` 单独覆盖（D006：关掉开关必须逐字节回退）。
+        cfg = dict(config.ENTRY_NODE, map_relative_nav_enabled=False,
+                   enabled=True, calib_enabled=False,
                    step_sec=0, min_step_sec=0, gate_max_step_sec=0,
                    settle_sec=0, waypoints_base=((1238, 182),),
                    waypoint_set="stable")
@@ -664,7 +669,7 @@ class NodeTests(unittest.TestCase):
         self.assertFalse(ctx.entry_node_done)
         self.assertEqual(ctx.inp.events, [])
 
-    # ---------- ★ 2026-10-03 方案 C：走位过程中的 y 软约束（主人拍板 C+A）----------
+    # ---------- ★ 2026-10-03 方案 C：走位过程中的 y 软约束（用户拍板 C+A）----------
     def test_gate_align_in_band_is_noop(self):
         """y 在安全带内 ⇒ 不干预，走位目标 y 保持原值（只看 dist 的旧行为）。"""
         ctx, node, landmarks = self.make(
@@ -814,7 +819,7 @@ class NodeTests(unittest.TestCase):
         真机 + 受控实验证明方向本来就对、卡死是障碍 ⇒ 改成"有界地绕"。
         本条守住**变更后**仍必须成立的两件事（旧值由 `escape_enabled=False` 那条覆盖）：
           · 一定会收工（不无限乱走 —— 当年 Explore 盲扫就是原地打转 5 分钟）；
-          · 收工前只发过 WASD（主人：开图时不能移动视角）。
+          · 收工前只发过 WASD（用户：开图时不能移动视角）。
         """
         ctx, node, _ = self.make(max_stuck_steps=2, escape_max_try=2)
         with patch("core.nav.close_map", side_effect=close_map):
@@ -837,7 +842,7 @@ class NodeTests(unittest.TestCase):
         self.assertFalse(ctx.entry_node_done)
 
     def test_continuous_hold_no_release_between_steps(self):
-        """★★ 2026-10-02（主人："按一下停一下"）：**行进间保持**——方向不变不松键。
+        """★★ 2026-10-02（用户："按一下停一下"）：**行进间保持**——方向不变不松键。
 
         真 Context（`motion` 非 None）走新分支：
           · 第 1 拍：按下 `w`（差量事件）
@@ -925,7 +930,8 @@ class CalibrationTests(unittest.TestCase):
 
     def make(self, positions=None, **cfg_changes):
         ctx = Context()
-        cfg = dict(config.ENTRY_NODE, enabled=True, calib_enabled=True,
+        cfg = dict(config.ENTRY_NODE, map_relative_nav_enabled=False,
+                   enabled=True, calib_enabled=True,
                    step_sec=0, min_step_sec=0, gate_max_step_sec=0,
                    settle_sec=0, calib_probe_sec=0,
                    waypoints_base=((1238, 182),), waypoint_set="stable")
@@ -977,7 +983,7 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(ctx.inp.held, set())        # 探针必须松干净
 
     def test_calibration_probe_never_turns_view(self):
-        """主人明令「打开地图时不能移动视角」——标定探针只许发 WASD。"""
+        """用户明令「打开地图时不能移动视角」——标定探针只许发 WASD。"""
         ctx, node, _ = self.make()
         self.run_calib(ctx, node)
         kinds = {event for event, _ in ctx.inp.events}
@@ -1145,9 +1151,13 @@ class EscapeTests(unittest.TestCase):
 
     def make(self, **cfg_changes):
         ctx = Context()
-        cfg = dict(config.ENTRY_NODE, enabled=True, calib_enabled=False,
+        cfg = dict(config.ENTRY_NODE, map_relative_nav_enabled=False,
+                   enabled=True, calib_enabled=False,
                    escape_enabled=True, step_sec=0, min_step_sec=0,
                    gate_max_step_sec=0, settle_sec=0, escape_step_sec=0,
+                   # ★ b43：本类钉的是 **b42 及更早**的绕障行为（"动了就算奏效"），
+                   #   新判据「朝开口中心推进」由 `EscapePullProgressTests` 独家覆盖。
+                   escape_pull_progress_enabled=False,
                    waypoints_base=((1238, 182),), waypoint_set="stable")
         cfg.update(cfg_changes)
         landmarks = Landmarks(ctx)
@@ -1245,7 +1255,7 @@ class EscapeTests(unittest.TestCase):
                         "绕障应当试过纯侧移，实际脉冲=%s" % (got,))
 
     def test_escape_never_turns_view(self):
-        """绕障探针**只许发 WASD**（主人：「打开地图时不能移动视角」）。"""
+        """绕障探针**只许发 WASD**（用户：「打开地图时不能移动视角」）。"""
         ctx, node, _ = self.make(max_stuck_steps=3)
         self.stuck_ticks(ctx, node, 5)
         kinds = {e for e, _ in ctx.inp.events}
@@ -1269,17 +1279,21 @@ class EscapeRevisitTests(unittest.TestCase):
 
     本类钉五件事（每条都注明**能抓什么**）：
       ① 同点反复卡死到 `escape_revisit_abort` ⇒ **诚实 abort**（抓"20 轮死循环"）；
-      ② 同点第 `escape_revisit_max` 次起 ⇒ 候选里**出现「后退」**（抓主人指定的修法）；
+      ② 同点第 `escape_revisit_max` 次起 ⇒ 候选里**出现「后退」**（抓用户指定的修法）；
       ③ **未达阈值时行为不变**（抓"过度反应"：单次/两次卡死不该改变轨迹）；
       ④ `escape_revisit_abort_enabled=False` ⇒ 该兜底线失效（回退开关）；
-      ⑤ 「后退」脉冲**比普通试探长**（主人：「后退**多一点**」）。
+      ⑤ 「后退」脉冲**比普通试探长**（用户：「后退**多一点**」）。
     """
 
     def make(self, **cfg_changes):
         ctx = Context()
-        cfg = dict(config.ENTRY_NODE, enabled=True, calib_enabled=False,
+        cfg = dict(config.ENTRY_NODE, map_relative_nav_enabled=False,
+                   enabled=True, calib_enabled=False,
                    escape_enabled=True, step_sec=0, min_step_sec=0,
                    gate_max_step_sec=0, settle_sec=0, escape_step_sec=0,
+                   # ★ b43：本类钉的是 **b42 及更早**的绕障行为（"动了就算奏效"），
+                   #   新判据「朝开口中心推进」由 `EscapePullProgressTests` 独家覆盖。
+                   escape_pull_progress_enabled=False,
                    waypoints_base=((1238, 182),), waypoint_set="stable")
         # ⚠️ `cfg.update` 必须放最后 ⇒ 用例传的 `escape_step_sec` 等**真的生效**
         #   （否则它被上面那行默认值覆盖，断言读到 0 而以为是"没升级"）
@@ -1348,7 +1362,8 @@ class EscapeRevisitTests(unittest.TestCase):
         没有这条兜底线时：每轮绕障都判"奏效" ⇒ 20 轮全放行 ⇒ 耗尽 100 步上限，
         整节点以"步数达上限"收场（真机原样）。
         """
-        ctx, node, _ = self.make(escape_revisit_abort=3)
+        ctx, node, _ = self.make(escape_revisit_abort=3,
+                                 escape_revisit_recalib_enabled=False)
         with patch("core.nav.close_map", side_effect=close_map):
             for _ in range(8):
                 self.crash_round(ctx, node, (900, 540))
@@ -1363,10 +1378,42 @@ class EscapeRevisitTests(unittest.TestCase):
         self.assertNotIn("步数达到上限", node.result["reason"])
         self.assertEqual(ctx.inp.held, set())     # 收工必须松键
 
+    def test_same_spot_recalib_turns_once_before_abort(self):
+        """★ 2026-12-19 b41（D006）：abort 前的一次翻盘——关图转身 + 作废标定。
+
+        抓：12-18 夜四连败里标定退化（`只测到 D`/`夹角 17°`）后同点连卡 5 次，
+        旧逻辑直接 abort ⇒ 整局 0 收益。新逻辑必须先用掉这一次翻盘名额，
+        且**只翻一次**（第二次同点达阈值才诚实 abort）。
+        """
+        ctx, node, _ = self.make(escape_revisit_abort=3, escape_revisit_max=2)
+        with patch("core.nav.close_map", side_effect=close_map):
+            node._revisit = 3
+            node._escape_spot = (900.0, 540.0)
+            node._escape = dict(cands=[], index=0, tried=0, step=0.0,
+                                backing=False, max_try=6)
+            node._escape_watch = None
+            node._revisit_recalib_used = 0
+            node._enter_escape(ctx, _Base().act, ("w",), (0.0, -1.0),
+                               {"player": (900.0, 540.0), "offset": (0.0, 0.0)})
+        self.assertEqual(node._revisit_recalib_used, 1,
+                         "同点达阈值必须先翻盘一次：%s" % node.result)
+        self.assertEqual(node.phase, "open_map", "翻盘后应重开图重标定")
+        self.assertNotEqual(node.phase, "failed")
+        self.assertTrue(any("翻盘" in m for m in ctx.logs), ctx.logs[-5:])
+        self.assertEqual(ctx.inp.held, set(), "翻盘前必须松键")
+        # 第二次同点达阈值：翻盘名额已用 ⇒ 诚实 abort
+        with patch("core.nav.close_map", side_effect=close_map):
+            node.phase = "walk"
+            node._revisit = 3
+            node._enter_escape(ctx, _Base().act, ("w",), (0.0, -1.0),
+                               {"player": (900.0, 540.0), "offset": (0.0, 0.0)})
+        self.assertEqual(node.phase, "failed", "翻盘只给一次，第二次必须 abort")
+        self.assertIn("同一点", node.result["reason"])
+
     def test_backing_appears_on_revisit(self):
         """② 同点第 `escape_revisit_max` 次起 ⇒ 候选里**出现「后退」**。
 
-        ★ 这条钉的是**主人指定的修法**：「但凡后退多一点再对准朝向就绕障成功了」。
+        ★ 这条钉的是**用户指定的修法**：「但凡后退多一点再对准朝向就绕障成功了」。
         抓：候选序列忘了加倒退（只给侧切 ⇒ 永远贴着墙蹭）。
         """
         ctx, node, _ = self.make(escape_revisit_max=2, escape_revisit_abort=99)
@@ -1414,7 +1461,7 @@ class EscapeRevisitTests(unittest.TestCase):
         self.assertNotIn("同一点", str(node.result.get("reason", "")))
 
     def test_backing_pulse_is_longer(self):
-        """⑤ 「后退」那一拍脉冲**比普通试探长**（主人：「后退**多一点**」）。"""
+        """⑤ 「后退」那一拍脉冲**比普通试探长**（用户：「后退**多一点**」）。"""
         ctx, node, _ = self.make(escape_revisit_max=1, escape_revisit_abort=99,
                                  escape_step_sec=0.7, escape_back_step_sec=1.9)
         self.stuck_round(ctx, node, (900, 540))          # 第 1 次即升级
@@ -1455,7 +1502,8 @@ class DoorApproachTests(unittest.TestCase):
 
     def make(self, **cfg_changes):
         ctx = Context()
-        cfg = dict(config.ENTRY_NODE, enabled=True, calib_enabled=False,
+        cfg = dict(config.ENTRY_NODE, map_relative_nav_enabled=False,
+                   enabled=True, calib_enabled=False,
                    step_sec=0, min_step_sec=0, gate_max_step_sec=0, settle_sec=0,
                    door_wait_sec=0,          # 立刻触发"等满"分支
                    # ★ b18：本类钉**旧**「3 轮对点逼近」逐字节行为；门口视觉链
@@ -1630,10 +1678,17 @@ class EntryWaypointTests(unittest.TestCase):
 
         本项目已有三次"纯函数写了没接调用点 ⇒ 对主回归完全不可见"的实锤，
         这条就是防它：源码里 `_walk_tick` 必须读 `waypoints_base`。
+
+        ★ 2026-12-20（b45）：路线选择抽进了 `_resolve_path()`（多了 `tree` 一版），
+        所以判据改成两条：`_walk_tick` 必须**调用** `_resolve_path()`，
+        且 `_resolve_path` 必须真的读 `waypoints_base` / `waypoints_slim` / `waypoints_tree`。
         """
         src = (ROOT / "core" / "entry_node.py").read_text(encoding="utf-8")
         body = src.split("def _walk_tick")[1].split("def ")[0]
-        self.assertIn("waypoints_base", body, "行走相位没读航点配置")
+        self.assertIn("_resolve_path()", body, "行走相位没走路线选择")
+        resolver = src.split("def _resolve_path")[1].split("def ")[0]
+        for key in ("waypoints_base", "waypoints_slim", "waypoints_tree"):
+            self.assertIn(key, resolver, "路线选择没读 %s" % key)
 
     def test_first_segment_envelope_is_clear_of_walls(self):
         """④ 新首段（西侧→点0）的 y 带**避开了已知那堵墙**。
@@ -1655,7 +1710,8 @@ class GateRetryAndLiveSnapTests(unittest.TestCase):
 
     def make(self, doors=(), **cfg_changes):
         ctx = Context()
-        cfg = dict(config.ENTRY_NODE, enabled=True, calib_enabled=False,
+        cfg = dict(config.ENTRY_NODE, map_relative_nav_enabled=False,
+                   enabled=True, calib_enabled=False,
                    step_sec=0, min_step_sec=0, gate_max_step_sec=0, settle_sec=0,
                    door_wait_sec=10.0, door_approach_max=0,
                    door_retry_max=3, door_retry_interval_sec=1.5,
@@ -2009,7 +2065,8 @@ class Fix133111MissedRingIndoorProbeTests(unittest.TestCase):
 
     def make(self, doors=(), ctx_cls=Context, **cfg_changes):
         ctx = ctx_cls()
-        cfg = dict(config.ENTRY_NODE, enabled=True, calib_enabled=False,
+        cfg = dict(config.ENTRY_NODE, map_relative_nav_enabled=False,
+                   enabled=True, calib_enabled=False,
                    step_sec=0, min_step_sec=0, gate_max_step_sec=0, settle_sec=0,
                    door_wait_sec=999.0, door_approach_max=0,
                    door_retry_max=0, door_retry_interval_sec=1.5,
@@ -2310,7 +2367,8 @@ class B21GateVisualAndPosJumpTests(unittest.TestCase):
     @staticmethod
     def _node(ctx, **cfg):
         """生产默认 + 测试提速（所有等待/脉冲归零），**不裁剪** config 键。"""
-        full = dict(config.ENTRY_NODE, enabled=True, calib_enabled=False,
+        full = dict(config.ENTRY_NODE, map_relative_nav_enabled=False,
+                    enabled=True, calib_enabled=False,
                     step_sec=0, min_step_sec=0, gate_max_step_sec=0, settle_sec=0,
                     door_wait_sec=999.0, door_retry_max=0,
                     waypoints_base=((1238, 182),), waypoint_set="stable")
@@ -2517,7 +2575,8 @@ class B23EntryNodeFixesTests(unittest.TestCase):
 
     @staticmethod
     def _node(ctx, **cfg):
-        full = dict(config.ENTRY_NODE, enabled=True, calib_enabled=False,
+        full = dict(config.ENTRY_NODE, map_relative_nav_enabled=False,
+                    enabled=True, calib_enabled=False,
                     step_sec=0, min_step_sec=0, gate_max_step_sec=0, settle_sec=0,
                     waypoints_base=((1300, 500),), waypoint_set="stable")
         full.update(cfg)
@@ -2737,6 +2796,506 @@ class _HoldMotion:
 
     def turn_deg(self, deg):
         pass
+
+
+class MapRelativeNavTests(unittest.TestCase):
+    """★ 2026-12-19（b42）：室外「**以地图为参考**」的相对定位（一个地标锚都不读）。
+
+    现场：圣诞版本更新后室外**地图**换成雪天特供版，喷泉/右墙这些**装饰**全变 ⇒
+    12-19 真机 50 次锚读数（0.463/0.468/0.482/0.837）全低于阈值，整局
+    `同帧入口定位失败`；而室外航线本来就是一条直线（y≈508 一路向东）。
+    改法：视窗平移量改由**地图上的玩家标记**反推 —— 每次开图首读把「上一次已知的
+    base 位置」对齐到当前屏坐标；同一次开图内恒定；关图即作废、下次开图重定标。
+    ⚠️ 本类**不经过** `Landmarks` 桩（断言 `frames == []`）—— 相对模式一个锚都不许读。
+    """
+
+    def make(self, **cfg_changes):
+        ctx = Context()
+        cfg = dict(config.ENTRY_NODE, enabled=True, calib_enabled=False,
+                   step_sec=0, min_step_sec=0, gate_max_step_sec=0, settle_sec=0,
+                   # ★ b43：本类钉的是 **b42** 的相对定位（一个锚都不读），
+                   #   「绝对再对齐」由 `MapAbsoluteRealignTests` 独家覆盖。
+                   map_absolute_anchor_enabled=False,
+                   map_view_offset=None, map_view_offset_tol_px=0.0,
+                   waypoints_base=((940, 508),), waypoint_set="stable")
+        cfg.update(cfg_changes)
+        landmarks = Landmarks(ctx)
+        node = EntryNode(cfg, map_reader=MapReader(ctx), landmark_reader=landmarks,
+                         door_reader=Doors(()), log=ctx.log)
+        node.begin(ctx)
+        node.tick(ctx, _Base().act)          # open_map → walk
+        return ctx, node, landmarks
+
+    def test_production_default_is_map_relative(self):
+        """生产默认必须走相对模式（用户拍板）；D006 开关与起点基准都在配置里。"""
+        self.assertTrue(config.ENTRY_NODE["map_relative_nav_enabled"])
+        base = config.ENTRY_NODE["map_relative_start_base"]
+        self.assertEqual(len(base), 2)
+        self.assertTrue(all(isinstance(v, (int, float)) for v in base),
+                        "起点基准必须是两个数（实测出门点 base）")
+
+    def test_first_read_derives_offset_from_start_base_without_anchors(self):
+        ctx, node, landmarks = self.make(map_relative_nav_enabled=True,
+                                         map_relative_start_base=(628.0, 501.0))
+        ctx.position = (731, 540)            # 12-19 真机标定起点 P0 的屏坐标
+        r = node.tick(ctx, _Base().act)
+        self.assertEqual(tuple(r["offset"]), (103.0, 39.0))
+        self.assertEqual(tuple(r["target"]), (1043.0, 547.0))   # (940,508) + offset
+        self.assertEqual(landmarks.frames, [], "相对模式**一个地标锚都不许读**")
+        self.assertIsNone(node._pin, "相对模式不许写地标锚的 pin")
+        self.assertEqual(node._rel_base, (628.0, 501.0))
+
+    def test_offset_constant_within_one_opening(self):
+        """同一次开图内 offset 恒定（视窗平移只发生在两次开图之间）。"""
+        ctx, node, landmarks = self.make(map_relative_nav_enabled=True,
+                                         map_relative_start_base=(628.0, 501.0),
+                                         pos_jump_px=1e9)
+        ctx.position = (731, 540)
+        node.tick(ctx, _Base().act)
+        ctx.position = (800, 540)            # 角色真往东走了 69px，视图没动
+        r = node.tick(ctx, _Base().act)
+        self.assertEqual(tuple(r["offset"]), (103.0, 39.0))
+        self.assertEqual(node._rel_base, (697.0, 501.0), "base 必须跟着玩家标记走")
+
+    def test_close_map_rebases_offset_from_last_base(self):
+        """关图作废本次平移量；重开图按「上一拍可信 base」重新定标（视图平移了也不怕）。"""
+        ctx, node, landmarks = self.make(map_relative_nav_enabled=True,
+                                         map_relative_start_base=(628.0, 501.0),
+                                         pos_jump_px=1e9)
+        ctx.position = (731, 540)
+        node.tick(ctx, _Base().act)
+        self.assertEqual(node._rel_base, (628.0, 501.0))
+        with patch("core.nav.close_map", side_effect=close_map):
+            self.assertTrue(node._close(ctx, _Base().act))
+        self.assertIsNone(node._rel_offset, "关图必须作废本次开图的平移量")
+        ctx.map_open = True
+        ctx.position = (781, 550)            # 视图平移 (+50,+10)，角色一步没动
+        r = node.tick(ctx, _Base().act)
+        self.assertEqual(tuple(r["offset"]), (153.0, 49.0))
+        self.assertEqual(tuple(r["target"]), (1093.0, 557.0))
+        self.assertEqual(node._rel_base, (628.0, 501.0), "角色没动 ⇒ base 不许变")
+
+    def test_broken_anchors_never_block_navigation(self):
+        """雪天版地图：锚全废（`found=False`）也照走 —— 这正是本次改动的目的。"""
+        ctx, node, landmarks = self.make(map_relative_nav_enabled=True,
+                                         map_relative_start_base=(628.0, 501.0),
+                                         landmark_miss_max=1, pos_jump_px=1e9)
+        landmarks.found = False
+        ctx.position = (731, 540)
+        r = node.tick(ctx, _Base().act)
+        self.assertNotEqual(r["status"], "failed", r)
+        self.assertEqual(landmarks.frames, [])
+
+    def test_disabled_switch_is_legacy_anchor_path(self):
+        """D006：关掉开关 ⇒ 逐字节回退地标锚（照旧读锚、offset 由锚给）。"""
+        ctx, node, landmarks = self.make(map_relative_nav_enabled=False,
+                                         landmark_miss_max=1)
+        ctx.offset = (103, 39)
+        ctx.position = (1043, 547)
+        r = node.tick(ctx, _Base().act)
+        self.assertTrue(landmarks.frames, "关掉开关必须照旧读地标锚")
+        self.assertEqual(tuple(r["offset"]), (103.0, 39.0))
+        self.assertEqual(tuple(r["target"]), (1043.0, 547.0))
+        self.assertIsNone(getattr(node, "_rel_offset", None))
+
+    def test_jump_frame_does_not_move_base_memory(self):
+        """位置跳变拍只重读、不决策 ⇒ **不许**把基准带偏（相对模式没有第二个锚纠偏）。"""
+        ctx, node, landmarks = self.make(map_relative_nav_enabled=True,
+                                         map_relative_start_base=(628.0, 501.0),
+                                         pos_jump_px=40.0,
+                                         pos_jump_dt_px_per_sec=0.0)
+        ctx.position = (731, 540)
+        node.tick(ctx, _Base().act)
+        self.assertEqual(node._rel_base, (628.0, 501.0))
+        ctx.position = (900, 700)            # 单拍跳 200+px ⇒ 不可信
+        r = node.tick(ctx, _Base().act)
+        self.assertIn("跳变", r.get("reason", ""))
+        self.assertEqual(node._rel_base, (628.0, 501.0), "跳变拍不许改基准")
+
+    def test_reentry_keeps_last_base_instead_of_start_base(self):
+        """重试/重入沿用上一拍 base —— 角色已经走过一段，不许把坐标拽回出门点。"""
+        ctx, node, landmarks = self.make(map_relative_nav_enabled=True,
+                                         map_relative_start_base=(628.0, 501.0),
+                                         pos_jump_px=1e9)
+        ctx.position = (731, 540)
+        node.tick(ctx, _Base().act)          # 本次开图首读：base 必然等于基准
+        ctx.position = (800, 540)
+        node.tick(ctx, _Base().act)          # 真走 69px ⇒ base (697,501)
+        self.assertEqual(node._rel_base, (697.0, 501.0))
+        node.begin(ctx)
+        self.assertEqual(node._rel_base, (697.0, 501.0))
+        self.assertIsNone(node._rel_offset)
+
+
+class _ProbeLandmarks(Landmarks):
+    """带 `probe_anchor` 的桩 —— b43 的相对模式首读会问一次**结构锚**。"""
+
+    def __init__(self, ctx):
+        super().__init__(ctx)
+        self.probes = []
+        self.result = dict(found=False, name="右墙双门形", reason="桩：锚不可用")
+
+    def probe_anchor(self, frame, name=None):
+        self.probes.append(name)
+        return dict(self.result)
+
+
+def _anchor_hit(offset=(103.0, 39.0), score=0.93, threshold=0.90, margin=0.12):
+    """一条"锚达标"的探针读数（默认就是 12-19/12-20 真机里右墙锚的量级）。"""
+    return dict(found=True, name="右墙双门形", score=score, threshold=threshold,
+                offset=offset, margin=margin, top_left=(1488, 449), reason="")
+
+
+class MapAbsoluteRealignTests(unittest.TestCase):
+    """★ 2026-12-20（b43）：相对定位首读的**绝对再对齐**。
+
+    真机病根（app-20261220 两局都 fail「迷失」）：b42 的 base 在**关图期间**过期
+    （角色被 Explore/FollowLine 兜底带走），`begin()` 又把它重置成出门点 ⇒ 首读反推的
+    offset 偏 100px 以上（真机出现过 (369,137)/(520,39)/(-65,67)…）⇒ 贴墙卡死。
+    b43：首读先问结构锚「右墙双门形」（雪天地图上仍达标）⇒ offset **绝对**；
+    锚不可用才回退 base 反推；base 反推与视图先验差 >tol ⇒ 改用先验。
+    """
+
+    def make(self, **cfg_changes):
+        ctx = Context()
+        cfg = dict(config.ENTRY_NODE, enabled=True, calib_enabled=False,
+                   step_sec=0, min_step_sec=0, gate_max_step_sec=0, settle_sec=0,
+                   pos_jump_px=1e9,
+                   waypoints_base=((940, 508),), waypoint_set="stable")
+        cfg.update(cfg_changes)
+        landmarks = _ProbeLandmarks(ctx)
+        node = EntryNode(cfg, map_reader=MapReader(ctx), landmark_reader=landmarks,
+                         door_reader=Doors(()), log=ctx.log)
+        node.begin(ctx)
+        node.tick(ctx, _Base().act)          # open_map → walk
+        return ctx, node, landmarks
+
+    def test_anchor_beats_drifted_base(self):
+        """① 锚可用 ⇒ offset 用**绝对**值，哪怕引擎记的 base 已经被带偏。"""
+        ctx, node, landmarks = self.make(
+            map_absolute_anchor_enabled=True, map_absolute_anchor_name="右墙双门形",
+            map_absolute_anchor_min_margin=0.04,
+            map_player_base_bounds=(300.0, 150.0, 1700.0, 950.0),
+            map_view_offset=(103.0, 39.0), map_view_offset_tol_px=60.0)
+        landmarks.result = _anchor_hit(offset=(103.0, 39.0))
+        node._rel_base = (685.0, 298.0)      # 真机 00:56:17 那条被带偏的 base
+        ctx.position = (803, 540)            # 角色真在 base(700,501)
+        r = node.tick(ctx, _Base().act)
+        self.assertEqual(tuple(r["offset"]), (103.0, 39.0))
+        self.assertEqual(tuple(r["target"]), (1043.0, 547.0))
+        self.assertEqual(landmarks.probes, ["右墙双门形"])
+        self.assertTrue(any("绝对锚" in m for m in ctx.logs), ctx.logs[-3:])
+
+    def test_anchor_below_threshold_falls_back_to_base(self):
+        """② 锚响应不到自己的阈值 ⇒ 弃用锚，沿用 base 反推（b42 行为）。"""
+        ctx, node, landmarks = self.make(map_absolute_anchor_enabled=True)
+        landmarks.result = _anchor_hit(offset=(300.0, 39.0), score=0.87)
+        node._rel_base = (628.0, 501.0)
+        ctx.position = (731, 540)
+        r = node.tick(ctx, _Base().act)
+        self.assertEqual(tuple(r["offset"]), (103.0, 39.0), "必须回退 base 反推")
+
+    def test_weak_peak_margin_falls_back_to_base(self):
+        """③ 峰−次峰低于下限 ⇒ 疑似假峰，弃用锚（右墙锚历史上不给 solo 授权）。"""
+        ctx, node, landmarks = self.make(map_absolute_anchor_enabled=True,
+                                         map_absolute_anchor_min_margin=0.04)
+        landmarks.result = _anchor_hit(offset=(300.0, 39.0), margin=0.01)
+        node._rel_base = (628.0, 501.0)
+        ctx.position = (731, 540)
+        r = node.tick(ctx, _Base().act)
+        self.assertEqual(tuple(r["offset"]), (103.0, 39.0))
+        self.assertTrue(any("疑似假峰" in m for m in ctx.logs), ctx.logs[-3:])
+
+    def test_anchor_implying_out_of_map_player_is_rejected(self):
+        """④ 按锚反推的玩家 base 越出室外范围 ⇒ 假峰，弃用锚。"""
+        ctx, node, landmarks = self.make(
+            map_absolute_anchor_enabled=True,
+            map_player_base_bounds=(300.0, 150.0, 1700.0, 950.0))
+        landmarks.result = _anchor_hit(offset=(-1200.0, 39.0))   # base x = 1931 ⇒ 越界
+        node._rel_base = (628.0, 501.0)
+        ctx.position = (731, 540)
+        r = node.tick(ctx, _Base().act)
+        self.assertEqual(tuple(r["offset"]), (103.0, 39.0))
+        self.assertTrue(any("越出室外合法范围" in m for m in ctx.logs), ctx.logs[-3:])
+
+    def test_drifted_base_falls_back_to_view_prior(self):
+        """⑤ 锚不可用 + base 反推与先验差 >tol ⇒ **判基准漂移，改用视图先验**。"""
+        ctx, node, landmarks = self.make(map_absolute_anchor_enabled=True,
+                                         map_view_offset=(103.0, 39.0),
+                                         map_view_offset_tol_px=60.0)
+        landmarks.result = dict(found=False, reason="桩：锚被玩家扇形挡住")
+        node._rel_base = (685.0, 298.0)
+        ctx.position = (803, 540)
+        r = node.tick(ctx, _Base().act)
+        self.assertEqual(tuple(r["offset"]), (103.0, 39.0))
+        self.assertTrue(any("改用视图先验" in m for m in ctx.logs), ctx.logs[-3:])
+
+    def test_base_close_to_prior_is_kept(self):
+        """⑥ base 反推与先验差 ≤tol ⇒ 沿用 base（视图真的平移了，不能一律拽回先验）。"""
+        ctx, node, landmarks = self.make(map_absolute_anchor_enabled=True,
+                                         map_view_offset=(103.0, 39.0),
+                                         map_view_offset_tol_px=60.0)
+        landmarks.result = dict(found=False, reason="桩：锚不可用")
+        node._rel_base = (628.0, 501.0)
+        ctx.position = (781, 550)            # 反推 (153,49)，与先验差 50 ≤ 60
+        r = node.tick(ctx, _Base().act)
+        self.assertEqual(tuple(r["offset"]), (153.0, 49.0))
+        self.assertFalse(any("改用视图先验" in m for m in ctx.logs))
+
+    def test_switch_off_is_b42_byte_for_byte(self):
+        """⑦ D006：两个开关都关 ⇒ 逐字节回到 b42（不读锚、纯 base 反推、原日志句）。"""
+        ctx, node, landmarks = self.make(map_absolute_anchor_enabled=False,
+                                         map_view_offset=None,
+                                         map_view_offset_tol_px=0.0)
+        node._rel_base = (685.0, 298.0)
+        ctx.position = (803, 540)
+        r = node.tick(ctx, _Base().act)
+        self.assertEqual(tuple(r["offset"]), (118.0, 242.0))
+        self.assertEqual(landmarks.probes, [], "D006 关闭时**一个锚都不许读**")
+        self.assertTrue(any("− 基准 base(685,298)" in m for m in ctx.logs), ctx.logs[-3:])
+        self.assertFalse(any("绝对锚" in m for m in ctx.logs))
+
+
+class MapLandmarkProbeTests(unittest.TestCase):
+    """★ b43：`MapLandmarkReader.probe_anchor` 的边界（它**不许**碰 read() 的证据链）。"""
+
+    def test_probe_rejects_wrong_frame_size(self):
+        rd = MapLandmarkReader()
+        out = rd.probe_anchor(np.zeros((8, 8, 3), np.uint8), name="右墙双门形")
+        self.assertFalse(out["found"])
+        self.assertIn("1920x1080", out["reason"])
+
+    def test_probe_unknown_anchor_name(self):
+        rd = MapLandmarkReader()
+        out = rd.probe_anchor(np.zeros((1080, 1920, 3), np.uint8), name="不存在的锚")
+        self.assertFalse(out["found"])
+        self.assertIn("不存在的锚", out["reason"])
+
+    def test_probe_never_touches_read_state(self):
+        """探针不许写 pin、不许改 read() 的任何状态（read() 回归由 LandmarkTests 守）。"""
+        rd = MapLandmarkReader()
+        before = getattr(rd, "_pin", None)
+        rd.probe_anchor(np.zeros((1080, 1920, 3), np.uint8), name="右墙双门形")
+        self.assertEqual(getattr(rd, "_pin", None), before)
+
+
+class EscapePullProgressTests(unittest.TestCase):
+    """★ 2026-12-20（b43）：贴开口边缘时，绕障"奏效"必须是**朝开口中心推进**。
+
+    真机 12-20（app-20261220）：候选沿墙滑动 20~40px 每次都判奏效 → 回走位又撞同一处
+    → 同点连卡 5 次才 abort。这里钉：
+      ① 横向滑动（朝开口中心 0px）**不算奏效** ⇒ 换下一个候选；
+      ② 朝开口中心推进 ≥`escape_pull_progress_px` ⇒ 奏效回走位；
+      ③ D006 关闭 ⇒ 逐字节回到 b42（动了就算奏效）。
+    """
+
+    def make(self, **cfg_changes):
+        ctx = Context()
+        cfg = dict(config.ENTRY_NODE, map_relative_nav_enabled=False,
+                   enabled=True, calib_enabled=False,
+                   escape_enabled=True, step_sec=0, min_step_sec=0,
+                   gate_max_step_sec=0, settle_sec=0, escape_step_sec=0,
+                   escape_pull_enabled=True, escape_pull_y=508.5,
+                   escape_pull_min_px=25.0,
+                   waypoints_base=((1238, 182),), waypoint_set="stable")
+        cfg.update(cfg_changes)
+        landmarks = Landmarks(ctx)
+        node = EntryNode(cfg, map_reader=MapReader(ctx), landmark_reader=landmarks,
+                         door_reader=Doors(()), log=ctx.log)
+        node.begin(ctx)
+        node.tick(ctx, _Base().act)          # open_map → walk
+        return ctx, node, landmarks
+
+    def stuck_into_escape(self, ctx, node, pos=(900, 540)):
+        """在 pos 连卡到进入 escape 并试出第一步（spot y=540 偏离开口中心 31.5px ⇒ 触发拉）。"""
+        ctx.position = pos
+        for _ in range(6):
+            node.tick(ctx, _Base().act)
+        self.assertEqual(node.phase, "escape", node.result)
+
+    def test_sideways_slide_is_not_success(self):
+        ctx, node, _ = self.make(max_stuck_steps=3, escape_pull_progress_enabled=True,
+                                 escape_pull_progress_px=15.0, escape_moved_px=8.0,
+                                 escape_max_try=6)
+        self.stuck_into_escape(ctx, node)
+        ctx.position = (960, 540)            # 横向滑 60px，朝开口中心 **0px**
+        node.tick(ctx, _Base().act)
+        self.assertEqual(node.phase, "escape", "横向滑动不许判奏效")
+        self.assertTrue(any("朝开口中心只推进" in m for m in ctx.logs), ctx.logs[-3:])
+
+    def test_pull_progress_is_success(self):
+        ctx, node, _ = self.make(max_stuck_steps=3, escape_pull_progress_enabled=True,
+                                 escape_pull_progress_px=15.0, escape_moved_px=8.0)
+        self.stuck_into_escape(ctx, node)
+        ctx.position = (900, 520)            # 朝开口中心（−y）真走了 20px
+        node.tick(ctx, _Base().act)
+        self.assertEqual(node.phase, "walk", node.result)
+        self.assertTrue(any("朝开口中心推进" in m for m in ctx.logs), ctx.logs[-3:])
+
+    def test_switch_off_matches_b42(self):
+        ctx, node, _ = self.make(max_stuck_steps=3, escape_pull_progress_enabled=False,
+                                 escape_moved_px=8.0)
+        self.stuck_into_escape(ctx, node)
+        ctx.position = (960, 540)            # 横向滑 60px
+        node.tick(ctx, _Base().act)
+        self.assertEqual(node.phase, "walk", "D006 关闭必须逐字节回到 b42")
+
+
+class TreeDetourB45Tests(unittest.TestCase):
+    """2026-12-20 b45：雪天圣诞树堵死喷泉点 ⇒ 直角三角形绕行 + 树区跳段 + 约束作用域。
+
+    真机依据（`journal_20261220_155326.log` 15:55~16:24）：
+      · 可走带 y≈443~494 / x 1084~1198 一路向东畅通；
+      · 堵点 (1085,508)→(1130,508) 只走 1.4px、(1198,460)→(1130,508) 绕障 6/6 全灭；
+      · 拟合障碍圆 圆心 (1150,545) 半径 ≈85（配置取 95 留余量）。
+    """
+
+    # ---------- 纯函数：线段是否穿圆 ----------
+    def test_seg_clear_when_line_misses_circle(self):
+        self.assertTrue(seg_circle_clear((1010, 380), (1395, 508), (1150, 545), 95.0))
+
+    def test_seg_blocked_when_line_crosses_circle(self):
+        # 旧 slim 路线：y=508 一路向东正好穿过树区
+        self.assertFalse(seg_circle_clear((940, 508), (1395, 508), (1150, 545), 95.0))
+
+    def test_seg_blocked_when_start_inside_circle(self):
+        self.assertFalse(seg_circle_clear((1150, 545), (1395, 508), (1150, 545), 95.0))
+
+    def test_seg_zero_radius_never_blocks(self):
+        self.assertTrue(seg_circle_clear((940, 508), (1395, 508), (1150, 545), 0.0))
+
+    def test_seg_degenerate_point(self):
+        self.assertTrue(seg_circle_clear((1010, 380), (1010, 380), (1150, 545), 95.0))
+        self.assertFalse(seg_circle_clear((1150, 545), (1150, 545), (1150, 545), 95.0))
+
+    def test_seg_dirty_input_is_conservative(self):
+        """读数脏了必须判"不清晰"（不跳段），绝不能放行一条穿树的直线。"""
+        for bad in (None, ("x", 1), (float("nan"), 1.0), (1.0,)):
+            self.assertFalse(seg_circle_clear(bad, (1395, 508), (1150, 545), 95.0), bad)
+
+    # ---------- 纯函数：树区跳段 ----------
+    def test_skip_jumps_to_gate_when_line_clear(self):
+        wps = ((940, 508), (1010, 508), (1010, 380), (1395, 508))
+        # 15:56:43 真机：人已在树东北侧 (1198,460) ⇒ 到门外点直线不穿树 ⇒ 跳到门外点
+        self.assertEqual(
+            tree_skip_to_gate((1198, 460), wps, 1, (1150, 545), 95.0, min_x=1000.0), 3)
+
+    def test_skip_keeps_waypoint_when_line_crosses_tree(self):
+        wps = ((940, 508), (1010, 508), (1010, 380), (1395, 508))
+        # 人在开口西侧 (1010,508)：到门外点直线穿树 ⇒ 不跳，老老实实走三角形
+        self.assertEqual(
+            tree_skip_to_gate((1010, 508), wps, 1, (1150, 545), 95.0, min_x=1000.0), 1)
+
+    def test_skip_respects_min_x(self):
+        """人还在内墙西侧（x<1000）一律不跳 —— 否则会斜穿内墙。"""
+        wps = ((940, 508), (1010, 508), (1010, 380), (1395, 508))
+        self.assertEqual(
+            tree_skip_to_gate((900, 400), wps, 0, (1150, 545), 95.0, min_x=1000.0), 0)
+
+    def test_skip_disabled_or_already_last(self):
+        wps = ((940, 508), (1010, 508), (1010, 380), (1395, 508))
+        self.assertEqual(
+            tree_skip_to_gate((1198, 460), wps, 1, (1150, 545), 95.0, enabled=False), 1)
+        self.assertEqual(
+            tree_skip_to_gate((1198, 460), wps, 3, (1150, 545), 95.0), 3)
+        self.assertEqual(
+            tree_skip_to_gate(None, wps, 1, (1150, 545), 95.0), 1)
+        self.assertEqual(
+            tree_skip_to_gate((1198, 460), wps, 1, None, 95.0), 1)
+
+    # ---------- 配置几何：必须是直角三角形，且斜边净空 ----------
+    def test_route_is_right_triangle_to_gate(self):
+        wps = tuple(config.ENTRY_NODE["waypoints_tree"])
+        self.assertEqual(len(wps), 4, wps)
+        a = tuple(float(v) for v in wps[1])
+        b = tuple(float(v) for v in wps[2])
+        c = tuple(float(v) for v in wps[3])
+        self.assertEqual(a[0], b[0], "直角边必须垂直（x 不变）：%s" % (wps,))
+        self.assertLess(b[1], a[1], "绕行段必须向北（y 减小）离开 y=508 轴线：%s" % (wps,))
+        self.assertEqual(c, tuple(float(v) for v in config.ENTRY_NODE["gate_outside_base"]),
+                         "斜边终点必须是门外点：%s" % (wps,))
+        # 直角在 A：AB ⊥ AC
+        self.assertAlmostEqual((b[0] - a[0]) * (c[0] - a[0]) + (b[1] - a[1]) * (c[1] - a[1]),
+                               0.0, places=6, msg="A 处不是直角：%s" % (wps,))
+
+    def test_hypotenuse_clears_tree_zone_with_margin(self):
+        wps = tuple(config.ENTRY_NODE["waypoints_tree"])
+        center = config.ENTRY_NODE["tree_zone_center"]
+        radius = float(config.ENTRY_NODE["tree_zone_radius"])
+        b, c = wps[2], wps[3]
+        self.assertTrue(seg_circle_clear(b, c, center, radius),
+                        "斜边穿过树区：%s / %s" % (b, c))
+        # 提前 25px（arrive_px）到位也必须净空
+        self.assertTrue(seg_circle_clear((b[0], b[1] + 25.0), c, center, radius),
+                        "斜边起点提前 25px 就不净空了")
+
+    def test_old_slim_route_is_blocked_by_tree(self):
+        """回归证据：旧 slim 路线确实穿树（否则这次改动就没必要）。"""
+        center = config.ENTRY_NODE["tree_zone_center"]
+        radius = float(config.ENTRY_NODE["tree_zone_radius"])
+        slim = tuple(config.ENTRY_NODE["waypoints_slim"])
+        self.assertFalse(seg_circle_clear(slim[1], slim[3], center, radius))
+
+    def test_production_uses_tree_set(self):
+        self.assertEqual(config.ENTRY_NODE["waypoint_set"], "tree")
+
+    # ---------- 接线：路线选择 / 跳段 / 作用域 ----------
+    def test_resolve_path_picks_tree_set(self):
+        node = EntryNode(dict(waypoint_set="tree", waypoints_tree=((1, 2), (3, 4)),
+                             waypoints_slim=((9, 9),), waypoints_base=((8, 8),)))
+        self.assertEqual(node._resolve_path(), ((1, 2), (3, 4)))
+
+    def test_resolve_path_falls_back_to_base(self):
+        node = EntryNode(dict(waypoint_set="stable", waypoints_slim=((9, 9),),
+                             waypoints_base=((8, 8),)))
+        self.assertEqual(node._resolve_path(), ((8, 8),))
+        # 没传 waypoint_set（测试桩）⇒ 一律 waypoints_base
+        node2 = EntryNode(dict(waypoints_base=((7, 7),)))
+        self.assertEqual(node2._resolve_path(), ((7, 7),))
+
+    def test_tree_skip_helper_respects_switches(self):
+        path = ((940, 508), (1010, 508), (1010, 380), (1395, 508))
+        cfg = dict(waypoints_tree=path, tree_zone_enabled=True,
+                   tree_zone_center=(1150.0, 545.0), tree_zone_radius=95.0,
+                   tree_zone_skip_enabled=True, tree_skip_min_x=1000.0)
+        node = EntryNode(dict(cfg))
+        node.waypoint = 1
+        self.assertTrue(node._tree_skip((1198, 460), path))
+        self.assertEqual(node.waypoint, 3)
+        # 开关关掉 ⇒ 永不跳（逐字节旧行为）
+        off = EntryNode(dict(cfg, tree_zone_skip_enabled=False))
+        off.waypoint = 1
+        self.assertFalse(off._tree_skip((1198, 460), path))
+        self.assertEqual(off.waypoint, 1)
+
+    def test_zone_ok_limits_pull_to_opening(self):
+        node = EntryNode(dict(escape_pull_zone_enabled=True,
+                              escape_pull_zone_x=(900.0, 1015.0)))
+        self.assertTrue(node._zone_ok(950.0, "escape_pull_zone_enabled", "escape_pull_zone_x"))
+        self.assertFalse(node._zone_ok(1198.0, "escape_pull_zone_enabled", "escape_pull_zone_x"))
+        # D006：开关不传/为假 ⇒ 一律 True（旧行为）。
+        # ⚠️ 不能传空 dict —— `cfg or config.ENTRY_NODE` 会把空 dict 换成生产配置。
+        legacy = EntryNode(dict(enabled=True))
+        self.assertTrue(legacy._zone_ok(1198.0, "escape_pull_zone_enabled", "escape_pull_zone_x"))
+
+    def test_production_zone_keys_on(self):
+        self.assertTrue(config.ENTRY_NODE["escape_pull_zone_enabled"])
+        self.assertTrue(config.ENTRY_NODE["gate_align_zone_enabled"])
+        self.assertTrue(config.ENTRY_NODE["tree_zone_skip_enabled"])
+
+    def test_skip_and_zones_are_wired(self):
+        """接线钉子：本项目已有三次"纯函数写了没接调用点 ⇒ 主回归完全不可见"的实锤。
+
+        `_tree_skip` 必须真的出现在 `_walk_tick`（每拍）与 `_enter_escape`（卡住时）；
+        两个作用域开关必须真的出现在 `gate_align` 与 `escape_pull` 的判据里。
+        """
+        src = (ROOT / "core" / "entry_node.py").read_text(encoding="utf-8")
+        walk = src.split("def _walk_tick")[1].split("def ")[0]
+        esc = src.split("def _enter_escape")[1].split("def ")[0]
+        self.assertIn("self._tree_skip(", walk, "行走相位没接树区跳段")
+        self.assertIn("self._tree_skip(", esc, "绕障相位没接树区跳段")
+        self.assertIn("gate_align_zone_enabled", walk, "走位 y 软约束没接作用域")
+        self.assertIn("escape_pull_zone_enabled", esc, "绕障拉向开口中心没接作用域")
 
 
 if __name__ == "__main__":

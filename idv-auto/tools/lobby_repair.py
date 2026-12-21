@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """大厅「维修物品」例行流程 —— 独立入口（**默认零输入**）。
 
-主人 2026-09-27 15:47 定的流程：
+用户 2026-09-27 15:47 定的流程：
     大厅 → 点击背包 → 维修全部 → 确认 → 点左上角返回
 
 逻辑在 `core/lobby.py`（铁律：**先 OCR 认界面，再点 OCR 认出来的框**，绝不盲点坐标）。
@@ -32,7 +32,7 @@ def main():
     ap.add_argument("--go", action="store_true",
                     help="★真的发点击（会花墨迹）。不给 = 只 OCR + 打印准备点的坐标")
     ap.add_argument("--max-spend", type=int, default=None,
-                    help="本次维修允许花掉的墨迹上限。**默认不设限**（主人 2026-09-27 18:0x："
+                    help="本次维修允许花掉的墨迹上限。**默认不设限**（用户 2026-09-27 18:0x："
                          "金额每局都不同，『不用给墨迹增加消耗限制』）。给了才卡：金额超限 → "
                          "点「取消」关掉弹窗、**不点确定**")
     ap.add_argument("--inst", type=int, default=None, help="MuMu 实例号（默认 config.EMU_INSTANCE）")

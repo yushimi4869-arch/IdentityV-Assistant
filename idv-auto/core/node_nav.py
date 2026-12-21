@@ -1,6 +1,6 @@
 """节点式地图导航 —— **开着地图**按 WASD 把角色走到指定地图坐标。
 
-★★ 需求源头（主人 2026-09-30 原话）──────────────────────────────
+★★ 需求源头（用户 2026-09-30 原话）──────────────────────────────
     「我明白了，这样，我们做**节点式的程序**，现在这段**从准备房间（无雷达）
       走到室外，再走到建筑物内**的**单独做一个节点**，这样就不会受什么指引线、
       什么宝箱影响，而且**室外是没有怪物的**，不用担心」
@@ -20,7 +20,7 @@
 
 ── 本班真机验证（2026-09-30 凌晨；证据目录 `logs/wasd_map_gt/`）──────
 ① **地图开着按 WASD 角色真的会移动** ✔
-   准备房间内开图 `player=None`（**符合**主人另一条 ground truth：
+   准备房间内开图 `player=None`（**符合**用户另一条 ground truth：
    「没出那个房间就没有黄色角色雷达」）→ **地图一直开着**连按 W 12s
    → `player=(908,557)` **出现了** ⇒ 真的走出了准备房间。
    ⚠️ 这条推翻了我此前的担心（"开图时按键会被 UI 吃掉"）—— **不会**。
@@ -28,7 +28,7 @@
    地图保持开着，逐键按住 2.5s 重读 `MapReader.player`，实测：
      W  (+39, +13)  → **x+（东/右）**      S  (−77, −13)  → **x−（西/左）**
      A  (+13, −78)  → **y−（北/上）**      D  (−13, +78)  → **y+（南/下）**
-   ⇒ 地图坐标 **y 向下为正**；映射与主人原话「**地图是从左到右的，
+   ⇒ 地图坐标 **y 向下为正**；映射与用户原话「**地图是从左到右的，
      一路按 W 直走就能到**」完全吻合（W 恒向地图右侧走）。
    ⚠️ 这几个数是**位移速率**（≈39px/2.5s，但被墙挡时会变小），
      所以本模块**不做速度前馈**，只做"误差 → 按键"的**纯闭环**（慢一点但稳）。
@@ -63,11 +63,11 @@
 ⚠️⚠️ **接入状态：✅ 已接入（2026-09-30 昼 E 班），走的是 `tasks.states.EntryNodeState`**
 （**不是**内联进 `Explore`）。本节保留为历史；现状与验收标准见下。
 
-   · 主人 2026-09-30 已明确三条 ground truth：
+   · 用户 2026-09-30 已明确三条 ground truth：
      **同心圆 = 喷泉**（**不是**终点）；**节点 1 的终点 = 地图上"最右边那个入口"**
      （经 `ASK2` 指认为 4 号、即**右墙门形**，本班又用他给的 72x133 裁图交叉确认）；
      停止条件 = **要过一下「进建筑大门」的交互**。
-   · **进楼判据（主人原话）**：「**按下交互键转一圈即可认为进入建筑物，
+   · **进楼判据（用户原话）**：「**按下交互键转一圈即可认为进入建筑物，
      并且打开地图已经不是室外地图。**」
      ⇒ 两条**都要**：① 门进度环完成；② 开图后**不再是室外那张图**。
    · 落地位置：`tasks/states.py::EntryNodeState`
@@ -89,7 +89,7 @@
    `logs/_mapref/verify_entry_exits_after.py` → **三条出路 3/3**。
 
 ── 后续确认与实现（2026-09-30）───────────────────────────────
-主人已指认 ASK2 的 **4（右上方墙角入口）**。上段“未指认”保留为历史原因。
+用户已指认 ASK2 的 **4（右上方墙角入口）**。上段“未指认”保留为历史原因。
 `core.map_landmark.MapLandmarkReader` 用右墙双门形 + 喷泉上弧做同帧配准；
 `core.entry_node.EntryNode` 逐拍走到门外点。地图到位和门进度完成均不伪报进楼。
 `walk_to` 现在接受动态 target(frame,map_read)，移动必须经 act 的 READY/配额检查；
@@ -173,7 +173,7 @@ def describe(ex, ey, dead_px=25):
 #  ⇒ 结论：`KEY_AXIS` 不能当固定事实。本段给出"**就地量出本局向量再选键**"的纯函数，
 #    由 `EntryNode._calib_tick` 在**开图后**喂实测向量；量不出来就回退 `keys_for`
 #    （`vec_w=None` ⇒ 与改动前**逐字节等价**，D006）。
-#  ⚠️ 为什么不干脆"朝目标转视角再按 W"：主人 2026-09-30 明令
+#  ⚠️ 为什么不干脆"朝目标转视角再按 W"：用户 2026-09-30 明令
 #    「**打开地图时不能移动视角**」，而这段全程开着图（`MapWalker` 的硬约束）。
 #     所以只能靠**挑按键组合**逼近目标方向，不能靠转相机。
 
@@ -494,7 +494,7 @@ def escape_candidates(vec_w, vec_d, cur_keys, toward, backing=False, pull=None):
     顺序有意固定 —— **不要一卡住就换向**：有时只是那一拍慢/被瞬时挡住。
     返回 `[[键...], ...]`，调用方按序试，**试完复读位置**才决定下一个。
 
-    ★★ 2026-10-03 新增 `pull`（主人拍板方案 A：贴墙角时先朝开口中心拉）★★
+    ★★ 2026-10-03 新增 `pull`（用户拍板方案 A：贴墙角时先朝开口中心拉）★★
       事故形状（`logs/_p8.stdout.log`，`tools/diag_entry_stuck.py` 量出真因）：
         角色贴在**内墙开口上沿的墙角**（`base(952,458)`，墙底 457、开口 458~559），
         候选序列 [原方向, 侧切, 反侧切] 全都**贴着墙蹭**：w/a/d 各自"动了几 px"
@@ -505,7 +505,7 @@ def escape_candidates(vec_w, vec_d, cur_keys, toward, backing=False, pull=None):
       ⚠️ 只调**顺序**，不新增/删除候选 —— 现有钉子（候选集、backing 语义）都不会红。
 
     ★★ 2026-10-01 新增「后退」候选与 `backing` 开关 ★★
-      需求源头（主人 2026-10-01 原话）：
+      需求源头（用户 2026-10-01 原话）：
         「**但凡后退多一点再对准朝向就绕障成功了**」
       事故形状（`logs/_speed.log` 00:16~00:21，同一局重复约 20 轮）：
         角色卡在 `base(948,565)` 的**墙角**上，候选序列只有 `[原方向, 侧切, 反侧切]`，
@@ -696,7 +696,7 @@ class MapWalker:
         r = w.walk_to(ctx, act, target=(1155, 509))
         # r = {"ok": bool, "steps": n, "reason": str, "hist": [...]}
 
-    ⚠️ **图开着期间绝不发"转向"**（主人：「打开地图时不能移动视角」）——
+    ⚠️ **图开着期间绝不发"转向"**（用户：「打开地图时不能移动视角」）——
        本模块只发 `key_down/key_up`（WASD），**一次 turn/tap 都不发**。
        这也顺带绕开了"拖动落在开着的地图上 → 把地图划到最左边"那个老症状
        （见 `core/nav.py::_close_map` 的注释）。
@@ -718,7 +718,7 @@ class MapWalker:
         # ★ 换向"绕开障碍"用的侧移（真机室外有石头/栅栏）：
         #   连续走不动时，不是死等，而是**垂直方向挪一步**再试（见 _walk）。
         self.sidestep_sec = float(c.get("sidestep_sec", 1.0))
-        # ★★ 2026-10-01（主人真机反馈"室外走一步停一步"）：**行进间复读**模式。
+        # ★★ 2026-10-01（用户真机反馈"室外走一步停一步"）：**行进间复读**模式。
         #   旧行为（`continuous=False`）= 「按住 0.8s → finally 松键 → settle 0.35s →
         #   重抓帧读图 → 再按」⇒ W 占空比只有 ~45%，走一步停一步。
         #   新行为（True）= **按住不松**，每拍重抓帧复读地图，方向不变就继续按，
@@ -964,7 +964,7 @@ class MapWalker:
                     res["ok"] = True
                     res["reason"] = "已到达（距离 %.0f ≤ %.0f）" % (dist, arrive)
                     return res
-                # ★ 卡死判据：**位置没变**（"雷达没有卡死"是主人的前提）
+                # ★ 卡死判据：**位置没变**（"雷达没有卡死"是用户的前提）
                 if len(res["hist"]) >= 2:
                     px, py = res["hist"][-2]
                     if abs(cx - px) <= self.stuck_px and abs(cy - py) <= self.stuck_px:
@@ -1179,6 +1179,33 @@ class GlobalNavigator:
         # 每次 set_goal 可按目标类型覆盖（exit 20 / 普通房间锚点 45 / 精确目标 24）。
         self._active_goal_arrive_px = self.goal_arrive_px
         self.calib_min_px = float(c.get("calib_min_px", 10.0))
+        # ★ 2026-12-07 b36 P0-4（D006 可回退）：走路态标定容错——0.60s 探针在
+        #   走路态位移 6~9.5px 略低于 calib_min_px=10，旧逻辑四键全判失败连炸 76s；
+        #   当两枚正交探针均 ≥ 该值且反解朝向一致（≤35°）时联合定标。0.0=回退旧严格模式。
+        self.calib_walk_fallback_min_px = max(
+            0.0, float(c.get("calib_walk_fallback_min_px", 5.5) or 0.0))
+        self._calib_samples = []
+        # ★ 2026-12-13 P1（D006 可回退）：**累积位移反解**。慢速滑墙时单拍位移恒
+        #   < `calib_min_px`，旧逻辑四探针一轮探完就 `calibration_failed`。放开后允许
+        #   探针多跑 `calib_cum_rounds` 轮，并按「同一按键」把多拍位移**矢量累加**：
+        #   拍数 ≥ `calib_cum_steps` 且累计 ≥ `calib_cum_min_px` ⇒ 据此反解。
+        #   `calib_cum_min_enabled=False` ⇒ 逐字节旧行为（只探一轮 PROBE_SEQUENCE）。
+        self.calib_cum_min_enabled = bool(
+            c.get("calib_cum_min_enabled", True))
+        self.calib_cum_min_px = max(
+            0.0, float(c.get("calib_cum_min_px", 10.0) or 0.0))
+        self.calib_cum_steps = max(
+            1, int(c.get("calib_cum_steps", 3) or 1))
+        self.calib_cum_rounds = max(
+            1, int(c.get("calib_cum_rounds", 3) or 1))
+        # 运行态：{(按键...): [dx_sum, dy_sum, 拍数]}
+        self._calib_cum = {}
+        # ★ 2026-12-07 b35 P0-2（D006 可回退）：略偏越过中间路点、且从当前位置
+        #   直视下一点净空可见时，平滑推进 `wp_idx`（不回头找旧点）。
+        #   旧行为只认 arrive_px：玩家绕过当前路点 1~8px 就会被拉回旧点倒走。
+        #   False = 逐字节旧逻辑（只按到达半径 + 视线推进）。
+        self.wp_los_pass_advance_enabled = bool(
+            c.get("wp_los_pass_advance_enabled", True))
         self.reverse_angle_enabled = bool(c.get("reverse_angle_enabled", True))
         self.reverse_angle_deg = float(c.get("reverse_angle_deg", 120.0))
         self.reverse_min_moved_px = float(c.get("reverse_min_moved_px", 25.0))
@@ -1253,7 +1280,11 @@ class GlobalNavigator:
         self._prev_target = None
         self._last_keys = None
         self._calib_prev = None
+        self._calib_samples = []
         self._probe_idx = 0
+        # ★ 2026-12-13 P1：累积位移反解运行态复位。
+        self._cum_rounds_done = 0
+        self._calib_cum = {}
         self._stuck_count = 0
         self._pos_hist = []
         self._stuck_anchor = None
@@ -1291,7 +1322,11 @@ class GlobalNavigator:
         self._prev_target = None
         self._last_keys = None
         self._calib_prev = None
+        self._calib_samples = []
         self._probe_idx = 0
+        # ★ 2026-12-13 P1：累积位移反解运行态复位。
+        self._cum_rounds_done = 0
+        self._calib_cum = {}
         self._stuck_count = 0
         self._clear_escape_memory()
         self._angle_drift_streak = 0
@@ -1441,6 +1476,7 @@ class GlobalNavigator:
         if reset_vectors or self.walker.vec_w is None or self.walker.vec_d is None:
             self.status = "calibrating"
             self._calib_prev = None
+            self._calib_samples = []
             self._probe_idx = 0
             self.calib_steps = 0
         else:
@@ -1747,7 +1783,12 @@ class GlobalNavigator:
             wp = self.waypoints[self.wp_idx]
             radius = (self._active_goal_arrive_px if self.wp_idx == total - 1
                       else self.arrive_px)
-            if math.hypot(wp[0] - x, wp[1] - y) > radius + 1e-9:
+            d_wp = math.hypot(wp[0] - x, wp[1] - y)
+            if d_wp > radius + 1e-9:
+                # ★ 2026-12-07 b35 P0-2（D006）：略偏越过中间路点 + 直视下一点 → 平滑切点。
+                if self._los_pass_advance(x, y, d_wp, req_clear):
+                    self.wp_idx += 1
+                    continue
                 break
             if self.wp_idx >= total - 1:
                 # ★ 最终路点：距离进圈还不够，必须真的有视线（隔墙不算到达，
@@ -1762,6 +1803,39 @@ class GlobalNavigator:
         if self.wp_idx > old_idx:
             self._clear_escape_memory()
         return self.wp_idx >= total
+
+    def _los_pass_advance(self, x, y, d_wp, req_clear):
+        """★ 2026-12-07 b35 P0-2（D006 可回退）：略偏越过中间路点时平滑推进。
+
+        三条同时满足才允许 `wp_idx += 1`：
+          ① `d_wp <= max(arrive_px*2, 32px)` —— 只在近处略偏时切点，禁远距乱跳；
+          ② 玩家已越过 `wp` 沿 `wp→nxt` 的垂面（点积 ≤0）—— 回头找 `wp` 等同倒走；
+          ③ `line_of_sight((x,y), nxt, req_clear)` 通过 —— 胶囊净空 100% 不穿墙。
+        最终目标点（`wp_idx+1 >= total`）绝不跳过；开关 False 逐字节旧行为。
+        """
+        if not self.wp_los_pass_advance_enabled:
+            return False
+        total = len(self.waypoints)
+        if self.wp_idx + 1 >= total:
+            return False
+        if d_wp > max(self.arrive_px * 2.0, 32.0) + 1e-9:
+            return False
+        wp = self.waypoints[self.wp_idx]
+        nxt = self.waypoints[self.wp_idx + 1]
+        # 垂面判据：向量 (wp - 玩家) 与 (nxt - wp) 点积 ≤ 0 ⇒ 玩家已在 wp 前方。
+        if ((wp[0] - x) * (nxt[0] - wp[0])
+                + (wp[1] - y) * (nxt[1] - wp[1])) > 0.0:
+            return False
+        los = getattr(self.graph, "line_of_sight", None)
+        if not callable(los):
+            return False
+        try:
+            return bool(los((x, y), nxt, min_clearance_px=req_clear))
+        except TypeError:
+            # 老签名（无关键字参数）离线桩：fail-closed 不切点，绝不盲目越点。
+            return False
+        except Exception:                            # noqa: BLE001
+            return False
 
     def _direction_open(self, x, y, keys, probe_px=10.0):
         """沿 `keys` 预测方向做 0.5 px 采样，校验可走且满足 3D 胶囊最小净空。"""
@@ -1845,6 +1919,35 @@ class GlobalNavigator:
             return self._result("fallback_same_frame", [], reason)
         return self._result("hold_stop", [], reason)
 
+    def _try_walk_calib_fallback(self):
+        """b36 P0-4：走路态双正交探针联合反解（两键位移均在 walk_min..calib_min 且朝向一致）。"""
+        wmin = float(self.calib_walk_fallback_min_px or 0.0)
+        if wmin <= 0.0 or len(self._calib_samples) < 2:
+            return None
+        for i in range(len(self._calib_samples)):
+            k1, d1 = self._calib_samples[i]
+            s1 = _signs(k1)
+            v1 = infer_vectors_from_step(k1, d1, min_px=wmin)
+            if v1[0] is None or v1[1] is None:
+                continue
+            for j in range(i + 1, len(self._calib_samples)):
+                k2, d2 = self._calib_samples[j]
+                s2 = _signs(k2)
+                # 必须分属正交两轴（W/S 轴 vs D/A 轴），防止同轴反号噪声互证
+                if not ((s1[0] != 0 and s2[1] != 0)
+                        or (s1[1] != 0 and s2[0] != 0)):
+                    continue
+                v2 = infer_vectors_from_step(k2, d2, min_px=wmin)
+                if v2[0] is None or v2[1] is None:
+                    continue
+                if _angle_between(v1[0], v2[0]) <= 35.0:
+                    vw = (0.5 * (v1[0][0] + v2[0][0]),
+                          0.5 * (v1[0][1] + v2[0][1]))
+                    vd = (0.5 * (v1[1][0] + v2[1][0]),
+                          0.5 * (v1[1][1] + v2[1][1]))
+                    return vw, vd
+        return None
+
     def _calibration_tick(self, x, y):
         """返回探测键（继续标定）；返回 None 表示已切 `NAVIGATING`。"""
         if self._calib_prev is None:
@@ -1858,16 +1961,93 @@ class GlobalNavigator:
             if vw is not None and vd is not None and self.walker.set_vectors(vw, vd):
                 self.status = "navigating"
                 self._calib_prev = None
+                self._calib_samples = []
                 self._prev_xy = (x, y)
                 self._prev_target = None
                 self._last_keys = None
                 return None
-        # 撞墙 / 位移不足 / 反解异常 ⇒ 换下一个单键，最多 4 次
+        elif (self.calib_walk_fallback_min_px > 0.0
+              and moved >= self.calib_walk_fallback_min_px
+              and self._last_keys):
+            self._calib_samples.append((list(self._last_keys), (dx, dy)))
+            pair = self._try_walk_calib_fallback()
+            if pair is not None:
+                vw, vd = pair
+                if self.walker.set_vectors(vw, vd):
+                    self.status = "navigating"
+                    self._calib_prev = None
+                    self._calib_samples = []
+                    self._prev_xy = (x, y)
+                    self._prev_target = None
+                    self._last_keys = None
+                    if self.log:
+                        self.log("[全局导航] 走路态双探针联合标定成功 %s"
+                                 % vector_report(vw, vd))
+                    return None
+        # 撞墙 / 位移不足 / 反解异常 ⇒ 先试**累积位移反解**（P1），再换下一个单键。
+        vw, vd, cum = self._try_cum_calib(dx, dy)
+        if vw is not None and vd is not None:
+            if self.walker.set_vectors(vw, vd):
+                self.status = "navigating"
+                self._calib_prev = None
+                self._calib_samples = []
+                self._calib_cum = {}
+                self._prev_xy = (x, y)
+                self._prev_target = None
+                self._last_keys = None
+                if self.log:
+                    self.log("[全局导航] 累积位移反解标定成功（%d 拍累计 ≥%.1fpx）%s"
+                             % (int(cum[2]), self.calib_cum_min_px,
+                                vector_report(vw, vd)))
+                return None
+        # 一轮探完：累积反解还开着就再跑一轮（最多 calib_cum_rounds 轮）。
         self._probe_idx += 1
         if self._probe_idx >= len(self.PROBE_SEQUENCE):
+            if self.calib_cum_min_enabled and self._cum_rounds_done < self.calib_cum_rounds - 1:
+                self._cum_rounds_done += 1
+                self._probe_idx = 0
+                if self.log:
+                    self.log("[全局导航] 四探针单拍位移均 < %.1fpx → 累积位移反解"
+                             "：第 %d/%d 轮重探（累计需 ≥%d 拍且 ≥%.1fpx）"
+                             % (self.calib_min_px, self._cum_rounds_done + 1,
+                                self.calib_cum_rounds, self.calib_cum_steps,
+                                self.calib_cum_min_px))
+                return self._issue_probe(x, y)
             self._fail("calibration_failed")
             return []
         return self._issue_probe(x, y)
+
+    def _try_cum_calib(self, dx, dy):
+        """★ 2026-12-13 P1（D006 可回退）：**累积位移反解**。
+
+        慢速滑墙场景（真机 4~9px/拍，恒 < `calib_min_px`=6~10）单拍永远反解不出，
+        四探针一轮即 `calibration_failed`。这里按「同一按键」把多拍位移矢量累加：
+
+        · 每个按键元组记 `[dx_sum, dy_sum, 拍数]`；
+        · 当某键累计拍数 ≥ `calib_cum_steps` 且累计位移 ≥ `calib_cum_min_px`
+          ⇒ 用**累加后的位移**反解 `(vec_w, vec_d)`（单位与单拍一致：每拍约一步）。
+
+        返回 `(vw, vd, (dx_sum, dy_sum, n))`；不够条件返回 `(None, None, None)`。
+        `calib_cum_min_enabled=False` ⇒ 恒返回 `(None, None, None)`（旧行为）。
+        """
+        if not self.calib_cum_min_enabled or not self._last_keys:
+            return None, None, None
+        if self.calib_cum_min_px <= 0.0 or self.calib_cum_steps <= 0:
+            return None, None, None
+        key = tuple(str(k).lower() for k in self._last_keys)
+        rec = self._calib_cum.get(key)
+        if rec is None:
+            rec = [0.0, 0.0, 0]
+            self._calib_cum[key] = rec
+        rec[0] += float(dx)
+        rec[1] += float(dy)
+        rec[2] = int(rec[2]) + 1
+        total = math.hypot(rec[0], rec[1])
+        if int(rec[2]) < self.calib_cum_steps or total < self.calib_cum_min_px:
+            return None, None, None
+        vw, vd = infer_vectors_from_step(self._last_keys, (rec[0], rec[1]),
+                                         min_px=self.calib_cum_min_px)
+        return vw, vd, (rec[0], rec[1], rec[2])
 
     def _issue_probe(self, x, y):
         keys = list(self.PROBE_SEQUENCE[self._probe_idx])
@@ -1897,8 +2077,12 @@ class GlobalNavigator:
             self.walker.invalidate_vectors("heal_recalibrate")
             self.status = "calibrating"
             self._calib_prev = None
+            self._calib_samples = []
             self._probe_idx = 0
             self.calib_steps = 0
+            # ★ 2026-12-13 P1：重标定时清累积反解记录。
+            self._cum_rounds_done = 0
+            self._calib_cum = {}
             self._prev_xy = (x, y)
             self._prev_target = None
             self._last_keys = None

@@ -471,3 +471,93 @@ def yaw_delta_deg(vec_w, target_vec):
     if delta <= -180.0:
         delta += 360.0
     return float(delta)
+
+
+# ★ 2026-12-07 b36 P0-1：低矮障碍（桌椅/沙发/低栏/门前杂物）判据带（320x180 坐标系）
+_LOW_OBS_X = (80, 240)
+_LOW_OBS_UPPER_Y = (32, 82)
+_LOW_OBS_LOWER_Y = (92, 162)
+
+
+def detect_low_obstacle(frame_bgr, *, lower_blocked_th=0.42,
+                        upper_open_th=0.38):
+    """纯 OpenCV 识别正前方「低矮障碍」（下半屏受阻、上半屏通透）。
+
+    用途：区分「可跳跃越过的桌椅/沙发/矮柜」与「不可跳跃的满高墙壁/纯色贴脸/空旷地面」。
+    * 空白或纯色测试帧：`std_upper≈0` 且无下半边缘 → `is_low_obstacle=False`（零误触发）。
+    * 满高墙/贴脸立柱：上半屏低纹理或高竖直墙边 → `upper_open < upper_open_th` → False。
+    * 桌椅/沙发等低矮家具：下半屏存在明显横边/结构边缘且地板纵深短、上半屏可见房间纵深
+      → `lower_blocked >= lower_blocked_th` 且 `upper_open >= upper_open_th` → True。
+    红线：只读帧、只算数，不发输入。
+    """
+    invalid = {
+        "valid": False,
+        "is_low_obstacle": False,
+        "lower_blocked": 0.0,
+        "upper_open": 0.0,
+        "lower_reach": 0.0,
+        "upper_vert_bar": 0.0,
+        "reason": "invalid_frame",
+    }
+    frame = _as_bgr_frame(frame_bgr, min_h=40, min_w=60)
+    if frame is None:
+        return dict(invalid)
+    gray = _gray_resized(frame, DEFAULT_FRAME_SIZE).astype(np.float32)
+    gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+    gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+    mag = np.hypot(gx, gy)
+
+    char_mask = np.zeros(gray.shape[:2], dtype=bool)
+    char_mask[_CHAR_MASK_Y[0]:_CHAR_MASK_Y[1],
+              _CHAR_MASK_X[0]:_CHAR_MASK_X[1]] = True
+
+    x0, x1 = _LOW_OBS_X
+    uy0, uy1 = _LOW_OBS_UPPER_Y
+    ly0, ly1 = _LOW_OBS_LOWER_Y
+
+    # 上半视野（越过低矮家具看房间纵深）：纯色贴脸墙、密集竖直墙边或满屏杂乱纹理 → 不可跳越
+    up = (slice(uy0, uy1), slice(x0, x1))
+    std_upper = float(gray[up].std())
+    gx_u, gy_u, mag_u = gx[up], gy[up], mag[up]
+    upper_vert_bar = float(np.mean((gx_u > 1.7 * gy_u) & (mag_u > 40.0)))
+    upper_horiz_bar = float(np.mean((gy_u > 1.5 * gx_u) & (mag_u > 35.0)))
+    flat_scale = min(1.0, max(0.0, (std_upper - 4.0) / 12.0))
+    upper_open = float(np.clip(
+        (1.0 - min(1.0, upper_vert_bar * 4.2 + upper_horiz_bar * 1.8))
+        * flat_scale,
+        0.0, 1.0))
+
+    # 下半近景（剔除角色轮廓）：存在明显高于上半屏的水平障碍边且地板纵深短 → 低矮障碍
+    low = (slice(ly0, ly1), slice(x0, x1))
+    low_valid = ~char_mask[low]
+    gx_l, gy_l, mag_l = gx[low], gy[low], mag[low]
+    lower_horiz = _masked_frac(
+        (gy_l > 1.5 * gx_l) & (mag_l > 35.0), low_valid)
+    lower_edge = _masked_frac(mag_l > 35.0, low_valid)
+    lower_reach = float(_reach_score(gy, char_mask, 112, 208, 0.0))
+
+    asym_ok = bool(lower_horiz >= max(0.035, upper_horiz_bar * 1.35 + 0.015))
+    if asym_ok and lower_reach <= 0.35:
+        lower_blocked = float(np.clip(
+            0.45 * (1.0 - lower_reach)
+            + 0.35 * min(1.0, lower_horiz * 4.0)
+            + 0.20 * min(1.0, lower_edge * 2.5),
+            0.0, 1.0))
+    else:
+        lower_blocked = 0.0
+
+    is_low = bool(
+        asym_ok
+        and lower_blocked >= float(lower_blocked_th)
+        and upper_open >= float(upper_open_th))
+    return {
+        "valid": True,
+        "is_low_obstacle": is_low,
+        "lower_blocked": lower_blocked,
+        "upper_open": upper_open,
+        "lower_reach": lower_reach,
+        "lower_horiz": lower_horiz,
+        "upper_horiz": upper_horiz_bar,
+        "upper_vert_bar": upper_vert_bar,
+        "reason": "ok",
+    }

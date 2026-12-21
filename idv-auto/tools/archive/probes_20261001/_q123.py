@@ -2,7 +2,7 @@
 """临时探针 H：路线能否硬编码的三个决定性问题。
 
 Q1 不同局之间，**墙/走廊骨架**是否同构？（若不同 ⇒ 地图每局随机 ⇒ 不能硬编码）
-Q2 主人指引图（全览）与真机「我的位置」帧，能否用**缩放+平移**互相映射？
+Q2 用户指引图（全览）与真机「我的位置」帧，能否用**缩放+平移**互相映射？
 Q3 「全览」帧与「我的位置」帧的**内容范围**关系（谁包含谁）？
 
 方法：多尺度 NCC 求最优缩放 + 相位相关求平移，报对齐后的结构 Dice。
@@ -108,7 +108,7 @@ def load_rep(pattern, want_view):
 
 
 guide = cv2.imread(os.path.join(OUT, "guide_original.png"))
-G = dict(f="(主人指引图)", content=content_mask(guide), warm=warm_mask(guide),
+G = dict(f="(用户指引图)", content=content_mask(guide), warm=warm_mask(guide),
          cover=float((content_mask(guide) > 0).sum()) / (PW * PH),
          player=None, chests=0)
 
@@ -119,7 +119,7 @@ for tag, pat in (("f11", "logs/_f11_frames/*.png"),
     sets[tag] = dict(ov=load_rep(pat, "全览"), lo=load_rep(pat, "我的位置"))
 
 print("内容覆盖率（面板 %dx%d）：" % (PW, PH))
-print("  主人指引图      %.3f" % G["cover"])
+print("  用户指引图      %.3f" % G["cover"])
 for tag, s in sets.items():
     for k in ("ov", "lo"):
         if s[k]:
@@ -157,7 +157,7 @@ for i, a in enumerate(names):
                  *search_scale_translate(lo_reps[a]["content"],
                                          lo_reps[b]["content"], KS)))
 
-print("\n==== Q2 主人指引图 → 各局「我的位置」帧 ====")
+print("\n==== Q2 用户指引图 → 各局「我的位置」帧 ====")
 for a in names:
     if a == "guide":
         continue
@@ -197,4 +197,4 @@ for a in names:
         overlay(G["content"], lo_reps[a]["content"], r[1], r[2][:2],
                 os.path.join(OUT, "align_guide_to_%s.png" % a))
 print("\n对齐叠加图已写 logs/route_guide/align_guide_to_*.png")
-print("（红=主人指引图内容，蓝=真机帧内容，白=重合）")
+print("（红=用户指引图内容，蓝=真机帧内容，白=重合）")

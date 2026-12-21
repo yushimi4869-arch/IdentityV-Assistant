@@ -14,3 +14,4 @@ class CancellationToken:
 
     async def wait(self) -> None:
         await self._event.wait()
+

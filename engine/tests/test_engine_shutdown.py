@@ -116,3 +116,4 @@ def test_shutdown_retries_transient_window_restore_failure(failure: str) -> None
 
     assert attempts == 2
     assert engine.status == EngineStatus.STOPPED
+

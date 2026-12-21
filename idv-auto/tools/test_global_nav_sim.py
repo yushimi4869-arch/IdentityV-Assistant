@@ -621,5 +621,153 @@ class RailBandSimTests(unittest.TestCase):
                 self.assertTrue(sim._walkable(px, py), theta)
 
 
+class WpLosPassAdvanceTests(unittest.TestCase):
+    """b35 P0-2：略偏越过中间路点且直视下一点时平滑推进，绝不穿墙也不跳过终局目标。"""
+
+    def _stub_graph(self, los_ok=True):
+        class _G:
+            clearance = None
+
+            def line_of_sight(self, _a, _b, min_clearance_px=0.0):
+                return los_ok
+
+        return _G()
+
+    def test_passed_mid_waypoint_with_los_advances_smoothly(self):
+        nav = nn.GlobalNavigator(self._stub_graph(True),
+                                 cfg={"arrive_px": 18.0, "wp_los_pass_advance_enabled": True})
+        nav.waypoints = [(100.0, 100.0), (140.0, 100.0), (180.0, 100.0)]
+        nav.goal_xy = (180.0, 100.0)
+        nav.wp_idx = 0
+        # 玩家在 (105, 122)：距 wp0 约 22.6px > 18px，但已越过 wp0 沿 wp0→wp1 的垂面且直视 wp1
+        self.assertFalse(nav._advance_waypoints(105.0, 122.0))
+        self.assertEqual(nav.wp_idx, 1)
+
+    def test_blocked_los_or_far_or_final_goal_never_skips(self):
+        nav_wall = nn.GlobalNavigator(self._stub_graph(False),
+                                      cfg={"arrive_px": 18.0, "wp_los_pass_advance_enabled": True})
+        nav_wall.waypoints = [(100.0, 100.0), (140.0, 100.0)]
+        nav_wall.goal_xy = (140.0, 100.0)
+        nav_wall.wp_idx = 0
+        nav_wall._advance_waypoints(105.0, 122.0)
+        self.assertEqual(nav_wall.wp_idx, 0, "LOS 不通绝不得切点穿墙")
+
+        # 距离超过 2*arrive_px(36px) 不得远距乱跳
+        nav_far = nn.GlobalNavigator(self._stub_graph(True),
+                                     cfg={"arrive_px": 18.0, "wp_los_pass_advance_enabled": True})
+        nav_far.waypoints = [(100.0, 100.0), (140.0, 100.0)]
+        nav_far.goal_xy = (140.0, 100.0)
+        nav_far.wp_idx = 0
+        nav_far._advance_waypoints(105.0, 145.0)
+        self.assertEqual(nav_far.wp_idx, 0)
+
+        # 终局目标点绝不靠越点跳过
+        nav_end = nn.GlobalNavigator(self._stub_graph(True),
+                                     cfg={"arrive_px": 18.0, "goal_arrive_px": 20.0,
+                                          "wp_los_pass_advance_enabled": True})
+        nav_end.waypoints = [(100.0, 100.0)]
+        nav_end.goal_xy = (100.0, 100.0)
+        nav_end.wp_idx = 0
+        self.assertFalse(nav_end._advance_waypoints(125.0, 100.0))
+        self.assertEqual(nav_end.wp_idx, 0)
+
+    def test_d006_off_restores_strict_radius_only(self):
+        nav = nn.GlobalNavigator(self._stub_graph(True),
+                                 cfg={"arrive_px": 18.0, "wp_los_pass_advance_enabled": False})
+        nav.waypoints = [(100.0, 100.0), (140.0, 100.0), (180.0, 100.0)]
+        nav.goal_xy = (180.0, 100.0)
+        nav.wp_idx = 0
+        nav._advance_waypoints(105.0, 122.0)
+        self.assertEqual(nav.wp_idx, 0, "D006 False 必须保持旧逻辑，不越点")
+
+
+class WalkModeCalibFallbackTests(unittest.TestCase):
+    """b36 P0-4：走路态双正交探针（6~9.5px）联合标定容错 + D006 回退。"""
+
+    def _stub_graph(self):
+        import numpy as np
+
+        class _G:
+            walkable = np.ones((700, 700), dtype=bool)
+            clearance = np.full((700, 700), 20.0, dtype=np.float32)
+
+            def plan(self, start, goal, blocked_zones=None, **_kw):
+                gxy = tuple(goal)
+                return {"ok": True, "goal": gxy, "waypoints": [tuple(start), gxy]}
+
+            def line_of_sight(self, _a, _b, min_clearance_px=0.0):
+                return True
+
+        return _G()
+
+    def test_two_orthogonal_walk_probes_succeed_without_deadlock(self):
+        # 复刻 211644#R1：走路态 w 移动 (+6,-3)=6.7px，d 移动 (+6,+7)=9.2px（均 <10px 但正交一致）
+        nav = nn.GlobalNavigator(self._stub_graph(),
+                                 cfg={"calib_min_px": 10.0, "calib_walk_fallback_min_px": 5.5})
+        nav.set_goal((584.0, 124.0), (664.0, 124.0), reset_vectors=True)
+        r1 = nav.step({"ok": True, "x": 584.0, "y": 124.0})
+        self.assertEqual(r1["status"], "calibrating")
+        self.assertEqual(r1["keys"], ["w"])
+        r2 = nav.step({"ok": True, "x": 590.0, "y": 121.0})
+        self.assertEqual(r2["status"], "calibrating")
+        self.assertEqual(r2["keys"], ["d"])
+        r3 = nav.step({"ok": True, "x": 593.0, "y": 129.0})
+        self.assertEqual(r3["status"], "moving", "双正交走路探针应立即联合标定成功")
+        self.assertIsNotNone(nav.walker.vec_w)
+        self.assertIsNotNone(nav.walker.vec_d)
+
+    def test_wall_stuck_short_probes_still_fail_calibration(self):
+        """贴墙 1px/拍：旧行为 5 拍即 `calibration_failed`。
+
+        ★ 2026-12-13（P1 累积位移反解，`calib_cum_min_enabled` 默认开）后行为变为
+        **先多跑 `calib_cum_rounds` 轮累积（默认 3 轮）再判死** —— 因为慢速滑墙
+        （真机 4~9px/拍）单拍永远够不到 `calib_min_px`，只探一轮必死会把这类场景
+        一律错杀。这里守两条：① 5 拍内不再草率失败；② **有界**，最终仍会
+        `calibration_failed`，绝不停在 calibrating。D006 回退见下一条测试。
+        """
+        nav = nn.GlobalNavigator(self._stub_graph(),
+                                 cfg={"calib_min_px": 10.0, "calib_walk_fallback_min_px": 5.5})
+        nav.set_goal((584.0, 124.0), (664.0, 124.0), reset_vectors=True)
+        seq = [(584.0, 124.0), (585.0, 124.0), (585.0, 125.0), (584.0, 125.0), (584.0, 124.0)]
+        res = None
+        for i in range(5):
+            xy = seq[i % len(seq)]
+            res = nav.step({"ok": True, "x": xy[0], "y": xy[1]})
+        self.assertEqual(res["status"], "calibrating",
+                         "累积反解开着时，5 拍不该草率判死（应继续累积）")
+        # 有界：继续走同一圈，最多 `calib_cum_rounds` 轮后必须失败
+        rounds = int(getattr(nav, "calib_cum_rounds", 3) or 3)
+        budget = 5 * (rounds + 2)
+        for i in range(5, budget):
+            xy = seq[i % len(seq)]
+            res = nav.step({"ok": True, "x": xy[0], "y": xy[1]})
+            if res.get("status") == "failed":
+                break
+        self.assertEqual(res["status"], "failed",
+                         "累积轮数用尽后必须判 calibration_failed（不许无限 calibrating）")
+        self.assertEqual(res["reason"], "calibration_failed")
+
+    def test_d006_cum_off_restores_old_immediate_failure(self):
+        """`calib_cum_min_enabled=False` ⇒ 逐字节旧行为：5 拍即失败。"""
+        nav = nn.GlobalNavigator(self._stub_graph(),
+                                 cfg={"calib_min_px": 10.0,
+                                      "calib_walk_fallback_min_px": 5.5,
+                                      "calib_cum_min_enabled": False})
+        nav.set_goal((584.0, 124.0), (664.0, 124.0), reset_vectors=True)
+        for xy in [(584.0, 124.0), (585.0, 124.0), (585.0, 125.0), (584.0, 125.0), (584.0, 124.0)]:
+            res = nav.step({"ok": True, "x": xy[0], "y": xy[1]})
+        self.assertEqual(res["status"], "failed")
+        self.assertEqual(res["reason"], "calibration_failed")
+
+    def test_d006_zero_walk_fallback_restores_strict_calib_min_px(self):
+        nav = nn.GlobalNavigator(self._stub_graph(),
+                                 cfg={"calib_min_px": 10.0, "calib_walk_fallback_min_px": 0.0})
+        nav.set_goal((584.0, 124.0), (664.0, 124.0), reset_vectors=True)
+        nav.step({"ok": True, "x": 584.0, "y": 124.0})
+        nav.step({"ok": True, "x": 590.0, "y": 121.0})
+        r3 = nav.step({"ok": True, "x": 593.0, "y": 129.0})
+        self.assertEqual(r3["status"], "calibrating", "D006=0.0 时必须严守 calib_min_px=10")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

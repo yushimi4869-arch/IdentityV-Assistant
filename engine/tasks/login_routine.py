@@ -1,0 +1,841 @@
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+from time import monotonic
+from typing import Any
+
+from app.context import AutomationContext
+from core.models import Point
+from tasks.base import TaskControl
+from tasks.ui_automation import TaskCancelled, UiAutomation, UiFrame
+
+
+HOME_LABELS = ("编辑大厅", "危机", "互动")
+STORE_LABELS = ("特惠", "每日免费礼包", "礼包")
+# 推理之径 / 赛季页共有的左侧页签文案。
+SEASON_LABELS = ("剧情奖励", "对战统计", "登录分享")
+# 顶部图标实测中心（1920×1080 客户区，2026-12 版本）。
+# 顺序：地图 / 归宿 / 活动 / 推理之径 / 归宿平面图 / 商城 / 协会 / 个人档案 / 好友 / 设置。
+# 2026-12 实测：1920×1077 客户区下，推理之径图标在 1122，商城在 1005。
+REASONING_ICON = Point(1122, 50)
+EVENT_ICON = Point(885, 50)
+STORE_ICON = Point(1265, 50)
+GUILD_ICON = Point(1418, 50)
+RECORDS_ICON = Point(1550, 50)
+SOCIAL_ICON = Point(1650, 50)
+SETTINGS_ICON = Point(1810, 50)
+MAIL_ICON = SOCIAL_ICON
+FRIEND_ICON = SOCIAL_ICON
+# 归宿右下角的书本图标并非赛季入口，赛季页改走顶栏「推理之径」。
+MAIL_TAB = Point(255, 378)
+MAIL_CLAIM = Point(758, 880)
+# 推理之径页左侧页签（2026-12 实测 1920×1080 客户区；页签可点区域靠左，x≈90）。
+SEASON_TAB_BATTLE_STATS = Point(90, 780)
+SEASON_TAB_LOGIN_SHARE = Point(90, 889)
+TAB_BODY_ANCHORS: dict[str, tuple[str, ...]] = {
+    "登录分享": ("本周登录", "本周首次分享", "点击分享", "前往领取", "点击领取", "已领取", "已读", "一键已读"),
+    "对战统计": ("今日前三场战斗",),
+}
+BACK_ARROW_SUBPAGES = ("选择一封邮件", "一键已读", "删除已读", "查找好友", "每日免费礼包")
+_BATTLE_TPL_CACHE: dict[str, Any] = {}
+
+
+def _battle_template_dir() -> Path:
+    try:
+        from core.resources import resource_root
+
+        candidate = resource_root() / "assets" / "templates" / "login_routine"
+        if candidate.is_dir():
+            return candidate
+    except Exception:
+        pass
+    return Path(__file__).resolve().parents[2] / "assets" / "templates" / "login_routine"
+
+
+def _load_battle_template(filename: str) -> Any | None:
+    if filename in _BATTLE_TPL_CACHE:
+        return _BATTLE_TPL_CACHE[filename]
+    tpl_path = _battle_template_dir() / filename
+    if not tpl_path.is_file():
+        _BATTLE_TPL_CACHE[filename] = None
+        return None
+    try:
+        import cv2
+        import numpy as np
+
+        tpl = cv2.imdecode(np.fromfile(str(tpl_path), dtype=np.uint8), cv2.IMREAD_COLOR)
+    except Exception:
+        tpl = None
+    _BATTLE_TPL_CACHE[filename] = tpl
+    return tpl
+
+
+def _nms_template_points(
+    image: Any,
+    template: Any,
+    *,
+    threshold: float = 0.78,
+    min_dist: int = 48,
+) -> list[Point]:
+    import cv2
+    import numpy as np
+
+    h, w = image.shape[:2]
+    if h <= 0 or w <= 0:
+        return []
+    th, tw = template.shape[:2]
+    scaled = template
+    if (w, h) != (1920, 1080):
+        sw = max(4, round(tw * w / 1920.0))
+        sh = max(4, round(th * h / 1080.0))
+        if sw != tw or sh != th:
+            scaled = cv2.resize(template, (sw, sh))
+            th, tw = scaled.shape[:2]
+    if th > h or tw > w:
+        return []
+    result = cv2.matchTemplate(image, scaled, cv2.TM_CCOEFF_NORMED)
+    ys, xs = np.where(result >= threshold)
+    if len(xs) == 0:
+        return []
+    scored = sorted(
+        ((float(result[y, x]), int(x + tw // 2), int(y + th // 2)) for y, x in zip(ys, xs)),
+        reverse=True,
+    )
+    picked: list[tuple[int, int]] = []
+    for _score, cx, cy in scored:
+        if any(abs(cx - px) < min_dist and abs(cy - py) < min_dist for px, py in picked):
+            continue
+        picked.append((cx, cy))
+    return [Point(round(cx * 1920.0 / w), round(cy * 1080.0 / h)) for cx, cy in picked]
+
+
+def _match_battle_templates(frame: UiFrame) -> tuple[list[Point], int]:
+    image = getattr(frame, "image", None)
+    if image is None or not hasattr(image, "shape") or len(image.shape) < 2:
+        return [], 0
+    claim_tpl = _load_battle_template("battle_claim_button.png")
+    claimed_tpl = _load_battle_template("battle_claimed_button.png")
+    if claim_tpl is None and claimed_tpl is None:
+        return [], 0
+    try:
+        claim_pts = _nms_template_points(image, claim_tpl) if claim_tpl is not None else []
+        claimed_pts = _nms_template_points(image, claimed_tpl) if claimed_tpl is not None else []
+        return claim_pts, len(claimed_pts)
+    except Exception:
+        return [], 0
+# 对战统计页右下角「一键领取」，OCR 常只读出「键领取」。
+SEASON_CLAIM_ALL = Point(1050, 920)
+# 登录分享页「本周首次分享 - 前往领取」。
+SEASON_SHARE_GO = Point(1550, 930)
+# 顶栏活动限定图标（推算位置）：仅活动期限时出现，平时没有；
+# 出现时位于推理之径与商城之间，会把右侧图标整体轻微右移。
+LIMITED_EVENT_ICON = Point(1160, 50)
+# 商城顶部「特惠」页签中心（1920×1080 客户区，2026-12-11 实拍对齐）。
+# 商品卡角标也带“特惠”二字，故页签只走固定点；OCR 兜底仅限顶部菜单带。
+STORE_SPECIAL_TAB = Point(696, 202)
+# 顶部菜单带分数区域：x 0.28–0.45, y 0.15–0.23（l, t, w, h）。
+STORE_SPECIAL_TAB_RECT = (0.28, 0.15, 0.17, 0.08)
+
+
+@dataclass
+class RoutineResult:
+    name: str
+    status: str
+    message: str = ""
+
+
+@dataclass
+class LoginRoutineState:
+    path: Path
+    data: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def load(cls) -> "LoginRoutineState":
+        root = Path(os.environ.get("LOCALAPPDATA", Path.home()))
+        path = root / "IdentityV-Assistant" / "login_routine_state.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+        return cls(path, data if isinstance(data, dict) else {})
+
+    def get(self, account: str, routine: str) -> str | None:
+        day = self.data.get(account)
+        if not isinstance(day, dict) or day.get("date") != date.today().isoformat():
+            return None
+        value = day.get(routine)
+        return value if isinstance(value, str) else None
+
+    def put(self, account: str, routine: str, status: str) -> None:
+        day = self.data.get(account)
+        if not isinstance(day, dict) or day.get("date") != date.today().isoformat():
+            day = {"date": date.today().isoformat()}
+            self.data[account] = day
+        day[routine] = status
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(temporary, self.path)
+        except Exception:
+            pass
+
+
+class LoginRoutineRunner:
+    """Run the optional post-login chores and leave the game in the home lobby."""
+
+    def __init__(self, ctx: AutomationContext, control: TaskControl, deadline: float) -> None:
+        self.ctx = ctx
+        self.control = control
+        self.deadline = deadline
+        self.config = ctx.config.automation.login_routine
+        self.account = (
+            ctx.config.automation.login_account_uuid
+            or ctx.config.automation.login_account_name
+            or "default"
+        )
+        self.state = LoginRoutineState.load()
+        self.ui = UiAutomation(ctx, control, deadline, "login_routine")
+
+    async def run(self) -> list[RoutineResult]:
+        if not self.config.enabled:
+            return []
+        results: list[RoutineResult] = []
+        for name, enabled, handler in (
+            ("share_reward", self.config.share_reward, self._run_share_reward),
+            ("daily_reward", self.config.daily_reward, self._run_mail_daily),
+            ("guild_checkin", self.config.guild_checkin, self._run_guild_checkin),
+            ("store_special", self.config.store_special, self._run_store_special),
+            ("battle_stats", bool(getattr(self.config, "battle_stats", True)), self._run_battle_stats),
+        ):
+            if not enabled:
+                continue
+            previous = self.state.get(self.account, name)
+            if previous in ("done", "skipped_already"):
+                results.append(RoutineResult(name, previous, "今日已完成，跳过"))
+                continue
+            try:
+                result = await handler(name)
+            except TaskCancelled:
+                raise
+            except TimeoutError:
+                result = RoutineResult(name, "failed", "界面等待超时")
+            except Exception as error:
+                result = RoutineResult(name, "failed", str(error))
+            if result.status in ("done", "skipped_already"):
+                self.state.put(self.account, name, result.status)
+            results.append(result)
+            await self.ui.log(
+                "info" if result.status in ("done", "skipped_already") else "warning",
+                f"登录后日常 {name}: {result.status} {result.message}".strip(),
+            )
+            await self._return_home()
+        return results
+
+    async def _run_anchored(self, name: str) -> RoutineResult:
+        anchor = self.anchors.get(name)
+        if not isinstance(anchor, dict):
+            return RoutineResult(name, "unavailable", "未配置界面锚点，已跳过")
+        entry = anchor.get("entry_labels")
+        confirm = anchor.get("confirm_labels")
+        if not isinstance(entry, list) or not entry or not isinstance(confirm, list) or not confirm:
+            return RoutineResult(name, "unavailable", "界面锚点不完整，已跳过")
+        frame = await self.ui.read()
+        if frame is None:
+            return RoutineResult(name, "failed", "游戏窗口不可用")
+        if not frame.text.has(*[str(value) for value in entry]):
+            return RoutineResult(name, "unavailable", "当前界面没有该入口")
+        if not await self.ui.click_text(*[str(value) for value in entry], action=f"routine_{name}_entry"):
+            return RoutineResult(name, "failed", "入口点击失败")
+        deadline = min(self.deadline, monotonic() + self.config.step_timeout_sec)
+        while monotonic() < deadline:
+            frame = await self.ui.read()
+            if frame is None:
+                continue
+            if frame.text.has(*[str(value) for value in confirm]):
+                if await self.ui.click_text(*[str(value) for value in confirm], action=f"routine_{name}_confirm"):
+                    return RoutineResult(name, "done")
+                return RoutineResult(name, "failed", "确认点击失败")
+            if frame.text.has("已领取", "已签到", "已完成"):
+                return RoutineResult(name, "skipped_already")
+            await self.ui.sleep(0.8)
+        return RoutineResult(name, "failed", "未找到领取/确认按钮")
+
+    async def _open_season_page(self, action: str) -> UiFrame | None:
+        """Open the 推理之径 season page (the rail that owns 对战统计/登录分享)."""
+        frame = await self.ui.read()
+        if frame is not None and self._is_mail_overlay(frame.text):
+            # 分享奖励邮件盖在赛季页上，先关掉再继续。
+            await self.ui.press("esc", "close_mail_overlay")
+            await self.ui.sleep(0.8)
+            frame = await self.ui.read()
+        if frame is not None and frame.text.has(*SEASON_LABELS):
+            return frame
+        # The 推演 lobby (加页手记匹配界面) keeps the same top bar without the
+        # 归宿-only labels; its 推理之径 icon is still at the measured point.
+        if frame is not None and not frame.text.has(*HOME_LABELS):
+            if frame.text.has("推理之径", "商城", "设置"):
+                if await self.ui.click_reference(REASONING_ICON, f"{action}_topbar"):
+                    loaded = await self.ui.wait_for(*SEASON_LABELS, timeout=8)
+                    if loaded is not None:
+                        return loaded
+        if frame is None or not frame.text.has(*HOME_LABELS):
+            await self._return_home()
+            frame = await self.ui.read()
+        if frame is None or not frame.text.has(*HOME_LABELS):
+            return None
+        if frame.text.has("推理之径"):
+            if await self.ui.click_text("推理之径", action=f"{action}_label"):
+                loaded = await self.ui.wait_for(*SEASON_LABELS, timeout=5)
+                if loaded is not None:
+                    return loaded
+        # 活动限定图标出现时顶栏会整体位移，按常见三档位置依次尝试。
+        for point in (REASONING_ICON, Point(1026, 50), Point(995, 50)):
+            if not await self.ui.click_reference(point, f"{action}_topbar"):
+                continue
+            loaded = await self.ui.wait_for(*SEASON_LABELS, timeout=5)
+            if loaded is not None:
+                return loaded
+        return None
+
+    async def _select_season_tab(
+        self, label: str, fallback: Point, action: str
+    ) -> UiFrame | None:
+        # The rail labels are drawn on a wooden board; their OCR box centre sits
+        # on the board's right edge and clicks there do nothing, so use the
+        # measured left-side point first, verifying page-body anchors.
+        anchors = TAB_BODY_ANCHORS.get(label) or (label,)
+        if await self.ui.click_reference(fallback, f"{action}_point"):
+            await self.ui.sleep(1.0)
+            frame = await self.ui.read()
+            if frame is not None and frame.text.has(*anchors):
+                return frame
+        if await self.ui.click_text(label, action=f"{action}_text"):
+            await self.ui.sleep(1.0)
+            return await self.ui.read()
+        return None
+
+    async def _claim_visible(self, tag: str, max_clicks: int = 6) -> int:
+        """Click every visible 点击领取 button, confirming reward popups."""
+        clicks = 0
+        for _ in range(max_clicks):
+            frame = await self.ui.read()
+            if frame is None or not frame.text.has("点击领取"):
+                break
+            if self._is_makeup_prompt(frame.text):
+                break
+            if not await self.ui.click_text("点击领取", action=f"{tag}_claim"):
+                break
+            clicks += 1
+            await self.ui.sleep(0.9)
+            await self._confirm_reward()
+        return clicks
+
+    # 分享奖励条目状态标签（2026-12-11/16 实拍帧对齐）。
+    SHARE_CARD_CLAIMABLE_LABELS = ("前往领取", "点击分享")
+    SHARE_MAIL_CLAIMABLE_LABELS = ("一键领取", "点击领取", "领取附件")
+    SHARE_MAIL_CLAIMED_LABELS = ("已领取", "已读", "一键已读")
+
+    @classmethod
+    def _share_card_state(cls, text) -> str:
+        """Classify the 登录分享 card as claimable / claimed / unknown."""
+        if text.has(*cls.SHARE_CARD_CLAIMABLE_LABELS):
+            return "claimable"
+        if text.has(*cls.SHARE_MAIL_CLAIMED_LABELS):
+            return "claimed"
+        return "unknown"
+
+    @classmethod
+    def _share_mail_state(cls, text) -> str:
+        """Classify the share-reward mail entry as claimable / claimed / unknown."""
+        if text.has(*cls.SHARE_MAIL_CLAIMABLE_LABELS):
+            return "claimable"
+        if text.has(*cls.SHARE_MAIL_CLAIMED_LABELS):
+            return "claimed"
+        return "unknown"
+
+    @staticmethod
+    def _basis_labels(text) -> str:
+        matched = [
+            label
+            for label in (
+                "前往领取", "点击分享", "本周首次分享", "已领取", "已读", "一键领取",
+                "点击领取", "领取附件", "取消", "分享",
+            )
+            if text.has(label)
+        ]
+        return ", ".join(matched) if matched else "无"
+
+    async def _share_log(self, level: str, message: str) -> None:
+        log_fn = getattr(self.ui, "log", None)
+        if callable(log_fn):
+            await log_fn(level, message)
+
+    async def _dismiss_blocking_overlay(self, frame: UiFrame | None) -> UiFrame | None:
+        """Close a modal/mail overlay covering the season page before judging."""
+        for _ in range(2):
+            if frame is None:
+                return None
+            is_share = frame.text.has("取消") and frame.text.has("分享")
+            if self._is_mail_overlay(frame.text) or (
+                not frame.text.has(*SEASON_LABELS)
+                and frame.text.has("确定", "取消", "购买")
+                and not is_share
+            ):
+                await self.ui.close_modal("dismiss_share_blocking_modal")
+                await self.ui.sleep(0.8)
+                frame = await self.ui.read()
+                continue
+            break
+        return frame
+
+    async def _claim_share_day_tiles(self) -> tuple[int, bool]:
+        """Claim the season-page day tiles; report (claimed_days, declined)."""
+        claimed = 0
+        declined = False
+        while claimed < 6:
+            frame = await self.ui.read()
+            if frame is None or not frame.text.has("点击领取"):
+                break
+            if not await self.ui.click_text("点击领取", action="claim_login_share"):
+                break
+            claimed += 1
+            await self.ui.sleep(0.9)
+            frame = await self.ui.read()
+            if frame is not None and self._is_makeup_prompt(frame.text):
+                used = await self._resolve_makeup_prompt()
+                await self.ui.sleep(0.6)
+                if not used:
+                    declined = True
+                    break
+                continue
+            await self._confirm_reward()
+        return claimed, declined
+
+    async def _run_share_reward(self, name: str) -> RoutineResult:
+        verify_status = bool(getattr(self.config, "share_reward_status_verify_enabled", True))
+        mail_retry_max = max(1, int(getattr(self.config, "share_reward_mail_retry_max", 2) or 2))
+        log = lambda lvl, msg: LoginRoutineRunner._share_log(self, lvl, msg)
+
+        frame = await self._open_season_page("open_login_share")
+        if frame is None:
+            await log("warning", "分享奖励：未打开推理之径页，跳过（不影响后续日常）")
+            return RoutineResult(name, "unavailable", "未打开推理之径页")
+        frame = await self._dismiss_blocking_overlay(frame)
+        frame = await self._select_season_tab("登录分享", SEASON_TAB_LOGIN_SHARE, "open_login_share_tab")
+        if frame is None:
+            await log("warning", "分享奖励：登录分享页加载失败，跳过（不影响后续日常）")
+            return RoutineResult(name, "failed", "登录分享页加载失败")
+        frame = await self._dismiss_blocking_overlay(frame)
+        share_content = (
+            "本周登录", "本周首次分享", "点击分享", "点击领取", "前往领取", "已领取", "已读", "一键已读"
+        )
+        if frame is None or not frame.text.has(*share_content):
+            frame = await self.ui.wait_for(*share_content, timeout=8)
+            if frame is None:
+                return RoutineResult(name, "unavailable", "登录分享页未加载")
+
+        claimed, declined = (0, False)
+        if frame.text.has("点击领取"):
+            claimed, declined = await self._claim_share_day_tiles()
+            frame = await self.ui.read() or frame
+        card_state = self._share_card_state(frame.text)
+        await log("info", f"分享奖励：卡片状态判定={card_state}；判定依据={self._basis_labels(frame.text)}")
+        if verify_status:
+            if card_state == "claimed" and not claimed:
+                await log("info", "分享奖励：识别为已领取，跳过且不重复点击")
+                return RoutineResult(name, "skipped_already", "登录分享奖励已领取")
+            if card_state == "unknown" and not claimed:
+                await log("warning", "分享奖励：无法识别卡片可领取/已领取状态，按未领取处理并跳过（不误报成功）")
+                return RoutineResult(name, "failed", "分享奖励卡片状态识别失败")
+
+        shared = False
+        card_label = (
+            next(
+                (k for k in LoginRoutineRunner.SHARE_CARD_CLAIMABLE_LABELS if frame.text.has(k)),
+                None,
+            )
+            if card_state == "claimable"
+            else None
+        )
+        if card_label is not None:
+            opened = await self.ui.click_text(card_label, action="open_share_panel")
+            if not opened:
+                opened = await self.ui.click_reference(SEASON_SHARE_GO, "open_share_panel_point")
+            if not opened:
+                return RoutineResult(name, "failed", "前往领取入口点击失败")
+            await self.ui.sleep(1.0)
+            panel = await self.ui.wait_for(
+                *LoginRoutineRunner.SHARE_MAIL_CLAIMABLE_LABELS,
+                *LoginRoutineRunner.SHARE_MAIL_CLAIMED_LABELS,
+                "取消", "分享", timeout=8,
+            )
+            if panel is None:
+                return RoutineResult(name, "failed", "分享奖励面板未加载")
+            if panel.text.has("取消") and panel.text.has("分享"):
+                if await self.ui.click_text("分享", action="confirm_share"):
+                    await self.ui.sleep(0.8)
+                    after = await self.ui.read()
+                    if after is not None and after.text.has("取消") and after.text.has("分享"):
+                        return RoutineResult(name, "failed", "分享弹窗未关闭")
+                    shared = True
+                    await log("info", "分享奖励：分享弹窗已关闭，复核分享动作完成")
+            else:
+                mail_state = self._share_mail_state(panel.text)
+                await log("info", f"分享奖励：面板状态判定={mail_state}；判定依据={self._basis_labels(panel.text)}")
+                if mail_state == "claimed":
+                    shared = True
+                    await log("info", "分享奖励：邮件条目已是已领取，跳过且不重复点击")
+                elif mail_state == "unknown":
+                    await log("warning", "分享奖励：邮件条目状态无法识别，跳过（不误报成功）")
+                    return RoutineResult(name, "failed", "分享奖励邮件条目状态识别失败")
+                else:
+                    for idx in range(1, mail_retry_max + 2):
+                        lbl = next((k for k in LoginRoutineRunner.SHARE_MAIL_CLAIMABLE_LABELS if panel.text.has(k)), "一键领取")
+                        if not await self.ui.click_text(lbl, action="claim_share_mail"):
+                            break
+                        await self.ui.sleep(1.0)
+                        for _ in range(3):
+                            if not await self._confirm_reward():
+                                break
+                        panel = await self.ui.read()
+                        if panel is None:
+                            break
+                        mail_state = self._share_mail_state(panel.text)
+                        await log("info", f"分享奖励：第 {idx} 次领取后复核状态={mail_state}；判定依据={self._basis_labels(panel.text)}")
+                        if mail_state == "claimed":
+                            shared = True
+                            break
+                    if not shared:
+                        return RoutineResult(name, "failed", "分享奖励领取后状态未复核到已领取")
+
+        if claimed or shared:
+            if declined:
+                return RoutineResult(name, "done", f"已领取 {claimed} 天；缺签日未用补签卡")
+            if shared and not claimed:
+                return RoutineResult(name, "done", "分享奖励邮件已复核到账")
+            return RoutineResult(name, "done", f"已领取 {claimed} 天" + ("；分享奖励邮件已领取" if shared else ""))
+        if declined:
+            return RoutineResult(name, "skipped", "需要补签卡，未启用")
+        return RoutineResult(name, "skipped_already", "登录分享奖励已领完")
+
+    async def _run_mail_daily(self, name: str) -> RoutineResult:
+        frame = await self.ui.read()
+        if frame is None:
+            return RoutineResult(name, "failed", "游戏窗口不可用")
+        if not frame.text.has("一键领取"):
+            if frame.text.has(*HOME_LABELS):
+                if not await self.ui.click_reference(SOCIAL_ICON, "open_mail"):
+                    return RoutineResult(name, "failed", "社交入口点击失败")
+                await self.ui.sleep(1.0)
+                frame = await self.ui.read()
+            if frame is None:
+                return RoutineResult(name, "unavailable", "未进入社交页")
+            # 社交页默认停在“好友”，邮件是左侧页签，不能直接点顶栏图标。
+            if not frame.text.has("一键领取"):
+                if not await self.ui.click_reference(MAIL_TAB, "open_mail_tab"):
+                    return RoutineResult(name, "failed", "邮件页签点击失败")
+                frame = await self.ui.wait_for("一键领取", "邮件", timeout=8)
+            if frame is None:
+                return RoutineResult(name, "unavailable", "未进入邮件页")
+            if not frame.text.has("一键领取") and (
+                frame.text.has("一键已读", "删除已读", "已读")
+            ):
+                # 所有邮件都已读、没有可领取附件。
+                return RoutineResult(name, "skipped_already", "邮件已全部领取")
+        if frame.text.has("暂无邮件", "没有可领取") and not frame.text.has("一键领取"):
+            return RoutineResult(name, "skipped_already")
+        if not frame.text.has("一键领取"):
+            return RoutineResult(name, "unavailable", "邮件页没有可领取邮件")
+        if not await self.ui.click_text("一键领取", action="claim_all_mail"):
+            return RoutineResult(name, "failed", "一键领取点击失败")
+        await self.ui.sleep(0.9)
+        for _ in range(3):
+            if not await self._confirm_reward():
+                break
+        return RoutineResult(name, "done")
+
+    async def _run_guild_checkin(self, name: str) -> RoutineResult:
+        frame = await self.ui.read()
+        if frame is None:
+            return RoutineResult(name, "failed", "游戏窗口不可用")
+        inside = ("协会商店", "签到", "协会等级")
+        if not frame.text.has("协会商店", "签到"):
+            if not frame.text.has(*HOME_LABELS):
+                await self._return_home()
+                frame = await self.ui.read()
+            if frame is not None and frame.text.has(*HOME_LABELS):
+                if not await self.ui.click_reference(GUILD_ICON, "open_guild"):
+                    return RoutineResult(name, "failed", "协会图标点击失败")
+                frame = await self.ui.wait_for(*inside, timeout=10)
+            if frame is None or not frame.text.has("协会商店", "签到"):
+                return RoutineResult(name, "unavailable", "未找到协会入口")
+        if frame.text.has("已签到"):
+            return RoutineResult(name, "skipped_already")
+        if not frame.text.has("签到"):
+            return RoutineResult(name, "unavailable", "协会页没有签到按钮")
+        if not await self.ui.click_text("签到", action="guild_checkin"):
+            return RoutineResult(name, "failed", "协会签到点击失败")
+        await self.ui.sleep(0.8)
+        await self._confirm_reward()
+        return RoutineResult(name, "done")
+
+    async def run_battle_stats_only(self, *, return_home: bool = True) -> RoutineResult:
+        name = "battle_stats"
+        if not self.config.enabled or not getattr(self.config, "battle_stats", True):
+            return RoutineResult(name, "skipped_already", "未启用每日对局奖励领取")
+        previous = self.state.get(self.account, name)
+        if previous in ("done", "skipped_already"):
+            return RoutineResult(name, previous, "今日已完成，跳过")
+        try:
+            result = await self._run_battle_stats(name)
+        except TaskCancelled:
+            raise
+        except TimeoutError:
+            result = RoutineResult(name, "failed", "界面等待超时")
+        except Exception as error:
+            result = RoutineResult(name, "failed", str(error))
+        if result.status in ("done", "skipped_already"):
+            self.state.put(self.account, name, result.status)
+        await self.ui.log(
+            "info" if result.status in ("done", "skipped_already", "not_ready") else "warning",
+            f"每日对局奖励 {name}: {result.status} {result.message}".strip(),
+        )
+        if return_home:
+            await self._return_home()
+        else:
+            await self.ui.press("esc", "close_battle_stats")
+        return result
+
+    async def _run_battle_stats(self, name: str) -> RoutineResult:
+        # 对战统计同样在“推理之径”页，默认停在剧情奖励页签。
+        frame = await self._open_season_page("open_battle_stats")
+        if frame is None:
+            return RoutineResult(name, "unavailable", "未打开推理之径页")
+        frame = await self._select_season_tab(
+            "对战统计", SEASON_TAB_BATTLE_STATS, "open_battle_stats_tab"
+        )
+        if frame is None:
+            return RoutineResult(name, "failed", "对战统计页加载失败")
+        if not frame.text.has("今日前三场战斗"):
+            frame = await self.ui.wait_for("今日前三场战斗", timeout=6) or frame
+        if not frame.text.has("今日前三场战斗"):
+            return RoutineResult(name, "unavailable", "对战统计页没有今日奖励")
+
+        claim_pts, initial_claimed_cnt = _match_battle_templates(frame)
+        has_claim_all = frame.text.has("一键领取", "键领取")
+        has_claimable = frame.text.has("点击领取") or bool(claim_pts)
+        claimed = 0
+        if has_claim_all:
+            label = "一键领取" if frame.text.has("一键领取") else "键领取"
+            if await self.ui.click_text(label, action="battle_stats_claim_all"):
+                await self.ui.sleep(1.0)
+                for _ in range(3):
+                    if not await self._confirm_reward():
+                        break
+                claimed += 1
+        elif has_claimable:
+            claimed += await self._claim_visible("battle_stats")
+            after = await self.ui.read()
+            if after is not None:
+                rem_pts, after_claimed_cnt = _match_battle_templates(after)
+                if (after.text.has("点击领取") or len(rem_pts) >= 2) and await self.ui.click_reference(
+                    SEASON_CLAIM_ALL, "battle_stats_claim_all"
+                ):
+                    await self.ui.sleep(1.0)
+                    for _ in range(3):
+                        if not await self._confirm_reward():
+                            break
+                    after2 = await self.ui.read() or after
+                    rem_pts2, after2_claimed_cnt = _match_battle_templates(after2)
+                    if after2.text.has("已领取") or after2_claimed_cnt > after_claimed_cnt or (
+                        not after2.text.has("点击领取") and not rem_pts2
+                    ):
+                        claimed += 1
+                    else:
+                        rem_pts = rem_pts2
+                for pt in rem_pts[:3]:
+                    if await self.ui.click_reference(pt, "battle_stats_claim_tpl"):
+                        claimed += 1
+                        await self.ui.sleep(0.9)
+                        await self._confirm_reward()
+        frame = await self.ui.read() or frame
+        if claimed > 0:
+            return RoutineResult(name, "done", f"已领取 {claimed} 项")
+        _rem_pts, final_claimed_cnt = _match_battle_templates(frame)
+        if frame.text.has("已领取") or final_claimed_cnt >= 3 or (
+            initial_claimed_cnt >= 3 and not has_claimable
+        ):
+            return RoutineResult(name, "skipped_already", "今日对战奖励已领完")
+        return RoutineResult(name, "not_ready", "今日对局未满3局，暂不可领取")
+
+    @staticmethod
+    def _is_mail_overlay(text) -> bool:
+        normalized = text.normalized
+        return "选择一封邮件" in normalized and "一键领取" in normalized
+
+    @staticmethod
+    def _is_makeup_prompt(text) -> bool:
+        normalized = text.normalized
+        return "补签卡" in normalized and ("是否消耗" in normalized or "进行补签" in normalized)
+
+    async def _resolve_makeup_prompt(self) -> bool:
+        if self.config.share_use_makeup_card:
+            if await self.ui.click_text("确定", "确认", action="use_makeup_card"):
+                return True
+        else:
+            await self.ui.click_text("取消", action="decline_makeup_card")
+        return False
+
+    async def _confirm_reward(self) -> bool:
+        frame = await self.ui.read()
+        if frame is None:
+            return False
+        if frame.text.has("确认记录"):
+            return await self.ui.click_text("确认记录", action="confirm_reward")
+        if frame.text.has("获得新记忆", "特殊奖励") and frame.text.has("确认"):
+            return await self.ui.click_text("确认", action="confirm_reward")
+        return False
+
+    async def _run_store_special(self, name: str) -> RoutineResult:
+        frame = await self.ui.read()
+        if frame is None:
+            return RoutineResult(name, "failed", "游戏窗口不可用")
+
+        if frame.text.has("领取"):
+            return await self._claim_free_gift(frame)
+        if frame.text.has("已领取"):
+            return RoutineResult(name, "skipped_already")
+
+        if frame.text.has(*HOME_LABELS):
+            if not await self.ui.click_reference(STORE_ICON, "open_store"):
+                return RoutineResult(name, "failed", "商城图标点击失败")
+            frame = await self.ui.wait_for(*STORE_LABELS, timeout=10)
+            if frame is None:
+                return RoutineResult(name, "failed", "未进入商城")
+        elif not frame.text.has(*STORE_LABELS):
+            # A stray modal may cover the lobby. Back out before trying again.
+            for _ in range(2):
+                await self.ui.close_modal("close_before_store")
+                frame = await self.ui.read()
+                if frame is not None and frame.text.has(*HOME_LABELS):
+                    break
+            if frame is None or not frame.text.has(*HOME_LABELS):
+                return RoutineResult(name, "unavailable", "当前界面不是归宿或商城")
+            if not await self.ui.click_reference(STORE_ICON, "open_store"):
+                return RoutineResult(name, "failed", "商城图标点击失败")
+            frame = await self.ui.wait_for(*STORE_LABELS, timeout=10)
+            if frame is None:
+                return RoutineResult(name, "failed", "未进入商城")
+
+        if frame.text.has("每日免费礼包"):
+            if not await self.ui.click_text("每日免费礼包", action="open_daily_free_gift"):
+                return RoutineResult(name, "failed", "每日礼包卡片点击失败")
+        else:
+            use_fixed_tab = getattr(self.config, "store_special_fixed_tab", True)
+            if not use_fixed_tab:
+                await LoginRoutineRunner._share_log(
+                    self.ui,
+                    "warning",
+                    "商城特惠：固定点页签开关关闭，回退旧的全页找字（存在误点商品卡角标风险）",
+                )
+                opened = await self.ui.click_text("特惠", action="open_store_special_tab")
+            else:
+                opened = await self.ui.click_reference(
+                    STORE_SPECIAL_TAB, "open_store_special_tab"
+                )
+                if not opened:
+                    # 兜底：只在顶部菜单带内、精确匹配“特惠”，绝不命中商品卡角标。
+                    opened = await self.ui.click_text(
+                        "特惠",
+                        action="open_store_special_tab_band",
+                        exact=True,
+                        rect=STORE_SPECIAL_TAB_RECT,
+                    )
+            if not opened:
+                await LoginRoutineRunner._share_log(
+                    self.ui, "warning", "商城特惠：特惠页签未命中，跳过（不误点商品卡）"
+                )
+                return RoutineResult(name, "unavailable", "特惠页签未命中")
+            frame = await self.ui.wait_for("每日免费礼包", timeout=8)
+            if frame is None:
+                await LoginRoutineRunner._share_log(
+                    self.ui,
+                    "warning",
+                    "商城特惠：进入后未出现每日免费礼包，跳过（不二次点击特惠，不点商品卡）",
+                )
+                return RoutineResult(name, "unavailable", "特惠页没有每日免费礼包")
+            if not await self.ui.click_text("每日免费礼包", action="open_daily_free_gift"):
+                return RoutineResult(name, "failed", "每日礼包卡片点击失败")
+
+        frame = await self.ui.wait_for("领取", "已领取", "免费", timeout=8)
+        if frame is None:
+            return RoutineResult(name, "failed", "礼包详情未加载")
+        if frame.text.has("已领取"):
+            return RoutineResult(name, "skipped_already")
+        return await self._claim_free_gift(frame)
+
+    async def _claim_free_gift(self, frame: UiFrame) -> RoutineResult:
+        if frame.text.has("购买") and not frame.text.has("领取") and not frame.text.has("免费"):
+            return RoutineResult("store_special", "unavailable", "只出现购买按钮，已中止（不自动付费）")
+        clicked = await self.ui.click_text("领取", action="claim_daily_free_gift")
+        if not clicked:
+            # 现版本礼包详情按钮文案为“免费”，与“领取”等价。
+            clicked = await self.ui.click_text("免费", action="claim_daily_free_gift")
+        if not clicked:
+            return RoutineResult("store_special", "failed", "领取按钮点击失败")
+        frame = await self.ui.wait_for("确认记录", "获得新记忆", timeout=8)
+        if frame is not None and frame.text.has("确认记录"):
+            await self.ui.click_text("确认记录", action="confirm_daily_free_gift")
+        if not self.config.store_allow_purchase:
+            # Defensive guard: never walk into a paid confirmation if the UI changed.
+            frame = await self.ui.read()
+            if frame is not None and frame.text.has("确认购买", "支付"):
+                await self.ui.close_modal("cancel_unexpected_purchase")
+                return RoutineResult("store_special", "failed", "出现付费确认，已退出")
+        return RoutineResult("store_special", "done")
+
+    async def _return_home(self) -> None:
+        frame = await self.ui.read()
+        if frame is not None and frame.text.has(*HOME_LABELS):
+            return
+        if frame is not None and frame.text.has(*BACK_ARROW_SUBPAGES):
+            if await self.ui.click_reference(Point(46, 80), "return_home_back"):
+                await self.ui.sleep(0.6)
+                frame = await self.ui.read()
+                if frame is not None and frame.text.has(*HOME_LABELS):
+                    return
+        for _ in range(2):
+            frame = await self.ui.read()
+            if frame is not None and frame.text.has(*HOME_LABELS):
+                return
+            # ESC on the 推演 lobby opens a confirm dialog instead of leaving.
+            if frame is not None and frame.text.has("匹配界面") and frame.text.has("确定"):
+                if await self.ui.click_text("确定", action="exit_journal_lobby"):
+                    await self.ui.sleep(1.2)
+                    continue
+            await self.ui.press("esc", "return_home")
+        # Lobby sub-pages (activity, shop, guild) ignore ESC and only close via
+        # the top-left back arrow.
+        for attempt in range(2):
+            if await self.ui.click_reference(Point(46, 80), "return_home_back"):
+                await self.ui.sleep(0.6)
+                frame = await self.ui.read()
+                if frame is not None and frame.text.has(*HOME_LABELS):
+                    return
+            if attempt == 0:
+                for _ in range(2):
+                    frame = await self.ui.read()
+                    if frame is not None and frame.text.has(*HOME_LABELS):
+                        return
+                    if frame is not None and frame.text.has("匹配界面") and frame.text.has("确定"):
+                        if await self.ui.click_text("确定", action="exit_journal_lobby"):
+                            await self.ui.sleep(1.2)
+                            continue
+                    await self.ui.press("esc", "return_home")
+        await self.ui.log("warning", "登录后日常结束，但未确认回到归宿")
+

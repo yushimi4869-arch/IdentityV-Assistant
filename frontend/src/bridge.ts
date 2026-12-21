@@ -3,10 +3,15 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { UpdateInfo, UpdateStatus } from "./UpdatePanel";
 
 import type {
+  ChildSessionEnvReport,
+  ChildSessionHostState,
+  ChildSessionSettings,
   DiagnosticRequest,
   EngineEvent,
   EngineSnapshot,
+  JournalHistoryRow,
   OverlayRuntimeState,
+  RuntimeSessionInfo,
   Settings,
 } from "./types";
 
@@ -30,6 +35,32 @@ export interface ComponentUpdateInfo {
   available: boolean;
 }
 
+export interface IdvLoginConflict {
+  running: boolean;
+  detail: string;
+}
+
+export interface LoginAccount {
+  uuid: string;
+  name: string;
+  channel: string;
+  lastLoginTime?: string | null;
+  included: boolean;
+}
+
+export interface LoginAccountList {
+  accounts: LoginAccount[];
+  selectedUuid: string;
+  source: string;
+  warning?: string | null;
+}
+
+export interface LoginAccountSyncResult {
+  imported: number;
+  localTotal: number;
+  nativeTotal: number;
+}
+
 export interface ComponentUpdateProgress {
   phase: "preparing" | "downloading" | "extracting" | "verifying" | "applying" | "restoring";
   downloaded: number;
@@ -44,12 +75,19 @@ export const bridge = {
   installLoginUpdate: (source: Settings["app"]["update_source"]) => invoke<void>("install_login_update", {source}),
   onComponentUpdateProgress: (handler: (progress: ComponentUpdateProgress) => void): Promise<UnlistenFn> =>
     listen<ComponentUpdateProgress>("component-update-progress", ({ payload }) => handler(payload)),
+  onHostLaunchGame: (handler: () => void): Promise<UnlistenFn> =>
+    listen("host-launch-game", () => handler()),
   resetWindowSize: () => invoke<void>("reset_window_size"),
   chooseGameExecutable: () => invoke<string | null>("choose_game_executable"),
   chooseLoginComponent: () => invoke<string | null>("choose_login_component"),
   openLogsDirectory: () => invoke<void>("open_logs_directory"),
   openScreenshotsDirectory: () => invoke<void>("open_screenshots_directory"),
   launchGame: (executablePath: string) => invoke<void>("launch_game", { executablePath }),
+  checkIdvLoginConflict: () => invoke<IdvLoginConflict>("check_idv_login_conflict"),
+  clearIdvLoginOccupancy: () => invoke<string>("clear_idv_login_occupancy"),
+  listLoginAccounts: () => invoke<LoginAccountList>("list_login_accounts"),
+  selectLoginAccount: (uuid: string, name: string) => invoke<void>("select_login_account", { uuid, name }),
+  syncLoginAccounts: () => invoke<LoginAccountSyncResult>("sync_login_accounts"),
   locateGame: (executablePath = "") => invoke<string>("locate_game", { executablePath }),
   getLauncherStatus: () => invoke<LauncherStatus>("get_launcher_status"),
   setLoginComponent: (executablePath: string) => invoke<void>("set_login_component", { executablePath }),
@@ -84,9 +122,6 @@ export const bridge = {
   taskPreflight: () => invoke<DiagnosticRequest>("task_preflight"),
   captureFrame: () => invoke<DiagnosticRequest>("capture_frame"),
   readDebugFrame: (path: string) => invoke<string>("read_debug_frame", { path }),
-  journalHistory: () => invoke<import("./types").JournalHistoryRow[]>("journal_history"),
-  journalClearHistory: () => invoke<void>("journal_clear_history"),
-  journalExportHistory: () => invoke<string>("journal_export_history"),
   testTemplate: (template: string) =>
     invoke<DiagnosticRequest>("test_template", { template }),
   inputTest: (action: Record<string, unknown>) =>
@@ -99,4 +134,21 @@ export const bridge = {
     listen<OverlayRuntimeState>("overlay_state", ({ payload }) => handler(payload)),
   onEngineEvent: (handler: (event: EngineEvent) => void): Promise<UnlistenFn> =>
     listen<EngineEvent>("engine-event", ({ payload }) => handler(payload)),
+  journalHistory: () => invoke<JournalHistoryRow[]>("journal_history"),
+  journalClearHistory: () => invoke<void>("journal_clear_history"),
+  journalExportHistory: () => invoke<string>("journal_export_history"),
+  childSessionRuntimeInfo: () => invoke<RuntimeSessionInfo>("child_session_runtime_info"),
+  childSessionCheckEnv: () => invoke<ChildSessionEnvReport>("child_session_check_env"),
+  childSessionPrepareEnv: () => invoke<ChildSessionEnvReport>("child_session_prepare_env"),
+  childSessionStatus: () => invoke<ChildSessionHostState>("child_session_status"),
+  childSessionStart: (options?: ChildSessionSettings) =>
+    invoke<ChildSessionHostState>("child_session_start", { options }),
+  childSessionShow: () => invoke<void>("child_session_show"),
+  childSessionHide: () => invoke<void>("child_session_hide"),
+  childSessionToggleMute: () => invoke<void>("child_session_toggle_mute"),
+  childSessionSetRelativeMouse: (enabled: boolean) =>
+    invoke<void>("child_session_set_relative_mouse", { enabled }),
+  childSessionLaunchIva: () => invoke<void>("child_session_launch_iva"),
+  childSessionStop: () => invoke<void>("child_session_stop"),
+  childSessionCreateShortcut: () => invoke<string>("child_session_create_shortcut"),
 };

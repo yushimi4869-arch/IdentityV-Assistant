@@ -375,6 +375,267 @@ fn read_key(
     Ok(())
 }
 
+// ---------- IDV-LOGIN 占用检测 / 清理 ----------
+
+const NRPT_TOKENS: [&str; 3] = [
+    "mgbsdk.matrix.netease.com",
+    "service.mkey.163.com",
+    "sdk-os.mpsdk.easebar.com",
+];
+
+const PIPE_NAME: windows::core::PCWSTR = windows::core::w!(r"\\.\pipe\idvlogin_uri_signal");
+
+fn toolhelp_processes() -> Vec<(u32, String)> {
+    use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return out;
+        };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                let name = String::from_utf16_lossy(&entry.szExeFile);
+                out.push((entry.th32ProcessID, name.trim_end_matches('\0').to_ascii_lowercase()));
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    out
+}
+
+fn process_image(pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = vec![0u16; 520];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(handle);
+        ok.ok()?;
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+fn looks_like_login_component(path: &str) -> bool {
+    let normalized = path.replace('/', "\\").to_ascii_lowercase();
+    if normalized.contains("\\idv-auto\\")
+        || normalized.contains("\\components\\idv-login\\")
+        || normalized.contains("\\login-data\\")
+    {
+        return false;
+    }
+    normalized.contains("\\python-embed\\")
+        && (normalized.ends_with("python.exe") || normalized.ends_with("pythonw.exe"))
+}
+
+pub(super) fn matching_processes() -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    for (pid, name) in toolhelp_processes() {
+        if pid == 0 || name != "python.exe" && name != "pythonw.exe" && name != "pythonw" {
+            continue;
+        }
+        if let Some(path) = process_image(pid) {
+            if looks_like_login_component(&path) {
+                out.push((pid, path));
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn pipe_active() -> bool {
+    use windows::Win32::System::Pipes::WaitNamedPipeW;
+    unsafe { WaitNamedPipeW(PIPE_NAME, 1).as_bool() }
+}
+
+fn nrpt_rule_names() -> Vec<String> {
+    let hklm = RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE);
+    let mut out = Vec::new();
+    let path = r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig";
+    if let Ok(key) = hklm.open_subkey(path) {
+        for name in key.enum_keys().flatten() {
+            if let Ok(rule) = key.open_subkey(&name) {
+                if let Ok(namespace) = rule.get_value::<String, _>("Name") {
+                    let lower = namespace.to_ascii_lowercase();
+                    if NRPT_TOKENS.iter().any(|token| lower.contains(token)) {
+                        out.push(namespace);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn tool_lockfile() -> Option<PathBuf> {
+    let root = std::env::var_os("ProgramData")?;
+    Some(PathBuf::from(root).join("idv-login").join("lockfile"))
+}
+
+pub(super) fn conflict_summary() -> (bool, String) {
+    let processes = matching_processes();
+    let nrpt = nrpt_rule_names();
+    let pipe = pipe_active();
+    let lockfile = tool_lockfile().is_some_and(|path| path.is_file());
+    if processes.is_empty() && !pipe && nrpt.is_empty() && !lockfile {
+        return (false, String::new());
+    }
+    let mut parts = Vec::new();
+    if !processes.is_empty() {
+        let pids = processes
+            .iter()
+            .map(|(pid, _)| pid.to_string())
+            .collect::<Vec<_>>()
+            .join("、");
+        parts.push(format!("IDV-LOGIN 进程 {} 个（PID {pids}）", processes.len()));
+    } else if pipe {
+        parts.push("登录组件通道仍被占用".into());
+    }
+    if !nrpt.is_empty() {
+        parts.push(format!("NRPT 劫持规则 {} 条", nrpt.len()));
+    }
+    if lockfile {
+        parts.push("lockfile 残留".into());
+    }
+    (true, parts.join("；"))
+}
+
+fn kill_process(pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    unsafe {
+        match OpenProcess(PROCESS_TERMINATE, false, pid) {
+            Ok(handle) => {
+                let killed = TerminateProcess(handle, 1).is_ok();
+                let _ = CloseHandle(handle);
+                killed
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+fn remove_nrpt_rules() -> Result<usize, String> {
+    let script = r#"$tokens = @('mgbsdk.matrix.netease.com','service.mkey.163.com','sdk-os.mpsdk.easebar.com')
+$rules = @(Get-DnsClientNrptRule | Where-Object {
+  $ns = ($_.Namespace -join ',')
+  $hit = $false
+  foreach ($t in $tokens) { if ($ns -like "*$t*") { $hit = $true } }
+  $hit
+})
+if ($rules.Count -eq 0) { Write-Output '0'; exit 0 }
+$rules | Remove-DnsClientNrptRule -Force -ErrorAction Stop
+Write-Output $rules.Count
+"#;
+    let path = std::env::temp_dir().join(format!("idv-nrpt-clean-{}.ps1", std::process::id()));
+    fs::write(&path, script).map_err(|error| error.to_string())?;
+    let output = {
+        use std::os::windows::process::CommandExt;
+        let mut command = std::process::Command::new("powershell.exe");
+        command
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+            ])
+            .arg(&path)
+            .creation_flags(0x0800_0000);
+        command.output()
+    };
+    let _ = fs::remove_file(&path);
+    let output = output.map_err(|error| format!("无法调用系统 DNS 清理：{error}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(0))
+}
+
+pub(super) fn clear_occupancy() -> Result<String, String> {
+    let mut report = Vec::new();
+    let processes = matching_processes();
+    let mut killed = Vec::new();
+    for (pid, _path) in &processes {
+        if kill_process(*pid) {
+            killed.push(pid.to_string());
+        }
+    }
+    if !killed.is_empty() {
+        report.push(format!("已结束 IDV-LOGIN 进程 {} 个（PID {}）", killed.len(), killed.join("、")));
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if !pipe_active() && matching_processes().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    let nrpt = nrpt_rule_names();
+    if !nrpt.is_empty() {
+        match remove_nrpt_rules() {
+            Ok(count) => report.push(format!("已删除 NRPT 规则 {count} 条")),
+            Err(error) => return Err(format!("清理 NRPT 失败：{error}")),
+        }
+        if !nrpt_rule_names().is_empty() {
+            return Err("NRPT 规则删除后仍然存在，可能需要管理员权限".into());
+        }
+    }
+
+    if let Some(lockfile) = tool_lockfile().filter(|path| path.is_file()) {
+        let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
+        let backup = lockfile.with_file_name(format!("lockfile.bak-{stamp}"));
+        match fs::rename(&lockfile, &backup) {
+            Ok(()) => report.push(format!(
+                "已归档 lockfile → {}",
+                backup.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
+            )),
+            Err(error) => report.push(format!("归档 lockfile 失败：{error}")),
+        }
+    }
+
+    if pipe_active() {
+        return Err("清理后登录组件通道仍被占用；请关闭对应程序后重试".into());
+    }
+    if let Ok(address) = "127.0.0.1:443".parse() {
+        if std::net::TcpStream::connect_timeout(&address, Duration::from_millis(250)).is_ok() {
+            report.push("注意：127.0.0.1:443 仍有监听，可能不是 IDV-LOGIN".into());
+        }
+    }
+    if report.is_empty() {
+        report.push("没有发现需要清理的 IDV-LOGIN 占用".into());
+    }
+    Ok(report.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,5 +698,17 @@ mod tests {
         fs::write(&path, b"invalid config").unwrap();
         assert!(prepare_data(directory.path()).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"invalid config");
+    }
+
+    #[test]
+    fn bootstrap_script_contains_host_watcher_and_entrypoint() {
+        let directory = tempfile::tempdir().unwrap();
+        prepare_data(directory.path()).unwrap();
+        let script = fs::read_to_string(directory.path().join("assistant-bootstrap.py")).unwrap();
+        assert!(script.contains("threading.Thread(target=watch_host, daemon=True).start()"));
+        assert!(script.contains("upstream.main(upstream.CLI_ARGS)"));
+        assert!(script.contains("if __name__ == \"__main__\":"));
+        assert!(script.contains("main()"));
+        assert!(script.ends_with('\n'));
     }
 }

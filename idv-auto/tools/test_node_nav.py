@@ -243,7 +243,7 @@ class EscapeTests(unittest.TestCase):
         cands = nn.escape_candidates(self.W, self.D, ["a"], (0.873, -0.488))
         self.assertEqual(len(cands), len({tuple(c) for c in cands}), cands)
 
-    # ---------- ★ 2026-10-03：`pull`（贴墙角先朝开口中心拉，主人拍板方案 C+A）----------
+    # ---------- ★ 2026-10-03：`pull`（贴墙角先朝开口中心拉，用户拍板方案 C+A）----------
     def test_pull_none_is_byte_identical_to_legacy(self):
         """★ D006 回退：`pull=None` ⇒ 候选序列与不传 pull **逐字节一致**。"""
         legacy = nn.escape_candidates(self.W, self.D, ["w", "a"], (0.873, -0.488))
@@ -297,7 +297,7 @@ class EscapeTests(unittest.TestCase):
     def test_backing_adds_reverse_of_current_keys(self):
         """`backing=True` ⇒ 候选里出现"当前前进键取反"的那一条。
 
-        ★ 钉的是**主人指定的修法**（2026-10-01 原话）：
+        ★ 钉的是**用户指定的修法**（2026-10-01 原话）：
           「**但凡后退多一点再对准朝向就绕障成功了**」。
         抓：候选里没加倒退（只给侧切 ⇒ 永远贴着墙蹭，真机 20 轮白绕）。
         """

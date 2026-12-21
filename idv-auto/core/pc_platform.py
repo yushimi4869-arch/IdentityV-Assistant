@@ -25,6 +25,11 @@ MOUSE_LEFT_DOWN = 0x0002
 MOUSE_LEFT_UP = 0x0004
 MOUSE_RIGHT_DOWN = 0x0008
 MOUSE_RIGHT_UP = 0x0010
+# ★ 2026-12-07 b33：可配置奔跑切换键的鼠标中键/侧键（SendInput mouseData 语义）。
+MOUSEEVENTF_MIDDLEDOWN = 0x0020
+MOUSEEVENTF_MIDDLEUP = 0x0040
+MOUSEEVENTF_XDOWN = 0x0080
+MOUSEEVENTF_XUP = 0x0100
 MOUSE_ABSOLUTE = 0x8000
 MOUSE_VIRTUAL_DESKTOP = 0x4000
 KEY_UP = 0x0002
@@ -39,8 +44,18 @@ WINDOWS_SCANCODE.update({
     "f1": 0x3B, "f2": 0x3C, "f3": 0x3D, "f4": 0x3E,
     "f5": 0x3F, "f6": 0x40, "f7": 0x41, "f8": 0x42,
     "f9": 0x43, "f10": 0x44, "f11": 0x57, "f12": 0x58,
+    # ★ 2026-12-07 b33：RUN_ON_ENTRY["key"]="capslock" 可用。
+    #   MuMu SCANCODE 表没有它；PS/2 Set-1 扫描码 0x3A（VK 0x14），非扩展键。
+    "capslock": 0x3A,
 })
 WINDOWS_EXTENDED_KEYS = {"up", "down", "left", "right"}
+
+# 中键 / 侧键：button → (按下 flags, 抬起 flags, mouseData)
+MOUSE_EXTRA_BUTTONS = {
+    "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+    "x1": (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 1),
+    "x2": (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 2),
+}
 
 
 class ForegroundLostError(InputError):
@@ -719,8 +734,8 @@ class _Win32Transport:
         item = _Input(1, _InputUnion(ki=_KeyboardInput(0, scan, flags, 0, 0)))
         self._send(item)
 
-    def send_mouse(self, flags, x=0, y=0):
-        item = _Input(0, _InputUnion(mi=_MouseInput(x, y, 0, flags, 0, 0)))
+    def send_mouse(self, flags, x=0, y=0, data=0):
+        item = _Input(0, _InputUnion(mi=_MouseInput(x, y, int(data), flags, 0, 0)))
         self._send(item)
 
 
@@ -756,6 +771,8 @@ class WindowsInput:
         self._pending_keys = {}  # scan → extended；release_all 不能丢扩展键标志
         self._mouse_pending = False
         self._right_pending = False
+        # ★ 2026-12-07 b33：中键/侧键按下未抬起时，release_all 必须补抬起。
+        self._extra_pending = None
 
     # ---------- 前台守护（2026-11-28） ----------
     def _activate_target(self):
@@ -865,14 +882,43 @@ class WindowsInput:
         finally:
             self._release_keys(list(reversed(pressed)))
 
-    def _mouse(self, flags, x=0, y=0, require_foreground=True):
+    def _mouse(self, flags, x=0, y=0, require_foreground=True, data=None):
         if require_foreground:
             self._check_foreground()
-        self._transport.send_mouse(flags, x, y)
+        send = getattr(self._transport, "send_mouse", None)
+        if not callable(send):
+            raise InputError("当前传输层不支持鼠标按键（无 send_mouse）")
+        if data is None:
+            send(flags, x, y)
+        else:
+            send(flags, x, y, int(data))
 
     def move_relative(self, dx, dy):
         """PC 视角转向的唯一通道：无左键、无屏幕绝对坐标。"""
+        dx, dy = self._cap_move_delta(dx, dy)
         self._mouse(MOUSE_MOVE, int(round(dx)), int(round(dy)))
+
+    def _cap_move_delta(self, dx, dy):
+        """A5b：单次 |dx|,|dy| 不超 `move_delta_tick_cap`；超限截断记 `turn_cap`。
+
+        D006：`turn_rate_cap_enabled=False` ⇒ 原样返回，旧行为一字不变。
+        """
+        sg = getattr(config, "STOP_GATE", None) or {}
+        if not bool(sg.get("turn_rate_cap_enabled", True)):
+            return dx, dy
+        cap = float(sg.get("move_delta_tick_cap", 120.0) or 0.0)
+        if cap <= 0:
+            return dx, dy
+        cdx = max(-cap, min(cap, dx))
+        cdy = max(-cap, min(cap, dy))
+        if cdx != dx or cdy != dy:
+            try:
+                if self.log:
+                    self.log("[turn_cap] 位移截断: 原始 (%+.1f,%+.1f) → 截断 (%+.1f,%+.1f)"
+                             "（单 tick 上限 %.1fpx）" % (dx, dy, cdx, cdy, cap))
+            except Exception:                 # noqa: BLE001
+                pass
+        return cdx, cdy
 
     def _client_point(self, x, y):
         x, y = int(round(x)), int(round(y))
@@ -940,6 +986,47 @@ class WindowsInput:
         finally:
             self.right_up()
 
+    def mouse_click(self, button="right", x=None, y=None, hold_ms=70):
+        """点一次指定鼠标键：right / middle / x1 / x2（PC SendInput 通道）。
+
+        与 `right_click` 完全同源的前台守护与可选 (x, y) 绝对定位：
+          · right  → 直接委托 `right_click`（逐字节旧行为）；
+          · middle → MOUSEEVENTF_MIDDLEDOWN/UP；
+          · x1/x2  → MOUSEEVENTF_XDOWN/UP + mouseData=1/2（SendInput 要求成对带）。
+        `release_all()` 会补发未抬起的扩展键，避免卡在按下态。
+        """
+        name = str(button or "right").strip().lower()
+        if name in ("right", "right_click", "mouse_right", "rmb"):
+            self.right_click(x, y, hold_ms=hold_ms)
+            return
+        aliases = {
+            "middle": "middle", "middle_click": "middle",
+            "mouse_middle": "middle", "mmb": "middle",
+            "x1": "x1", "mouse_x1": "x1", "mouse4": "x1", "xbutton1": "x1",
+            "x2": "x2", "mouse_x2": "x2", "mouse5": "x2", "xbutton2": "x2",
+        }
+        if name not in aliases:
+            raise ValueError(f"unsupported mouse button: {button}")
+        name = aliases[name]
+        if x is not None and y is not None:
+            self._move_absolute(x, y)
+        down, _up, data = MOUSE_EXTRA_BUTTONS[name]
+        self._mouse(down, data=data)
+        self._extra_pending = name
+        try:
+            time.sleep(max(0.0, float(hold_ms)) / 1000.0)
+        finally:
+            self._mouse_up_extra(name)
+
+    def _mouse_up_extra(self, button):
+        """抬起中键/侧键；丢前台也允许释放（语义同 right_up）。"""
+        _down, up, data = MOUSE_EXTRA_BUTTONS[button]
+        try:
+            self._mouse(up, require_foreground=False, data=data)
+        finally:
+            if self._extra_pending == button:
+                self._extra_pending = None
+
     def tap(self, x, y, hold_ms=70, human=True):
         self.down(x, y, human=human)
         try:
@@ -994,6 +1081,12 @@ class WindowsInput:
         if self._right_pending:
             try:
                 self.right_up()
+            except Exception as exc:
+                errors.append(exc)
+        extra = getattr(self, "_extra_pending", None)
+        if extra is not None:
+            try:
+                self._mouse_up_extra(extra)
             except Exception as exc:
                 errors.append(exc)
         if errors:
@@ -1133,6 +1226,7 @@ class PcBackgroundInput(WindowsInput):
         self._pending_keys.pop(scan, None)
 
     def move_relative(self, dx, dy):
+        dx, dy = self._cap_move_delta(dx, dy)
         cw, ch = self._actual_client
         x = max(0, min(cw - 1, cw // 2 + int(round(dx))))
         y = max(0, min(ch - 1, ch // 2 + int(round(dy))))

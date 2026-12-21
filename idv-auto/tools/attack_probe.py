@@ -12,7 +12,7 @@
     $PY tools/attack_probe.py --x 960 --y 450
     $PY tools/attack_probe.py --x 1500 --y 700 --n 40
 
-★★ 2026-09-29 新增 `--mode drag`（主人真机反馈「**角色真的在挥武器**」）：
+★★ 2026-09-29 新增 `--mode drag`（用户真机反馈「**角色真的在挥武器**」）：
     症状：`FollowLine` 的伺服微调走 `core/motion.KeyMotion.turn(dx)`，
           `TURN_PX_PER_CMD=120` × servo `cmd≈-0.11` ⇒ **dx≈-13px**；
           `IpcInput.drag` 把这 13px 拆成 7 点、耗时 260~620ms

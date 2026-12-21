@@ -86,7 +86,7 @@ class ContractsTests(unittest.TestCase):
     def test_route_source_frame_is_fullview(self):
         """路线来源图必须**确证**是 fullview（本班探针结论的可复现锚点）。
 
-        依据：`tools/verify_route_sample.py` 在主人样本上跑 `MapReader.read()`；
+        依据：`tools/verify_route_sample.py` 在用户样本上跑 `MapReader.read()`；
         本班另跑 `.probe_out/probe_indoor_player_const.py` 得 21 张 fullview
         散布 523×532px ／ myloc 仅 1 张恒 (1086,540)。
         ⚠️ 断言的样本本身不可用时（换机/换目录）**跳过而不是假绿**。
@@ -121,7 +121,7 @@ class ContractsTests(unittest.TestCase):
 
         ⚠️ 本条**取代** B 班的 `test_view_mismatch_does_not_change_behavior`
         （"只告警不改行为"）。为什么改：B 班当时不知道视图差异的**真实代价**，
-        C 班主人配合抓了 205 张室内帧实锤——「我的位置」是**相机跟随**视图、
+        C 班用户配合抓了 205 张室内帧实锤——「我的位置」是**相机跟随**视图、
         玩家标记钉死 (1086,540)（115 帧），而路点是**全览口径** ⇒
         跨坐标系的误差向量**没有意义**，"沿用读数走"才是真正的浪费（烧真机局）。
         ⇒ 正解 = 点「全览」按钮（`MAP_UI["fullview"]`，坐标早已标定）。
@@ -783,7 +783,7 @@ class RouteSingletonCfgTests(unittest.TestCase):
 
 
 class CalibVerifyTests(unittest.TestCase):
-    """★★★★ 2026-10-21（方案③，主人拍板）：**标定后闭环验证**。
+    """★★★★ 2026-10-21（方案③，用户拍板）：**标定后闭环验证**。
 
     _s38 教训：反向向量幅值 37、夹角 76°，幅值/夹角判据抓不住"语义颠倒"。
     resolve 通过后按 w 一拍读实际位移，与 vec_w 夹角 >60° ⇒ 作废重标；
@@ -890,7 +890,7 @@ class CalibVerifyTests(unittest.TestCase):
 
 
 class FightTests(unittest.TestCase):
-    """★★★★ 2026-10-21（主人拍板）：打怪自动化接入状态机（core/fight.py）。
+    """★★★★ 2026-10-21（用户拍板）：打怪自动化接入状态机（core/fight.py）。
 
     「怪不会自己走，遇到怪直接打」——规避分支改调 `core.fight.fight_threat`
     （切武器 → 视场锥闭环对准 → 技能 R 贴近闸 → 出刀，提取自 tools/assist.py
@@ -966,7 +966,7 @@ class FightTests(unittest.TestCase):
         self.assertIn((960, 500), ctx.taps, "贴近后必须出刀（左键落点）")
 
     def test_fight_keeps_weapon_on_second_call(self):
-        """保持武器形态：第二回合**不再切武器**（主人口径：打完保持武器即可）。"""
+        """保持武器形态：第二回合**不再切武器**（用户口径：打完保持武器即可）。"""
         from unittest import mock
         from core import fight as _fight
         ctx = self._ctx()
@@ -1003,7 +1003,7 @@ class FightTests(unittest.TestCase):
 
     def test_fight_semantic_flip_never_slashes(self):
         """★ 闭环对准失败（锥角与怪方位差 180°）⇒ aim_failed，**绝不出刀**
-        （背对怪空砍毫无意义——assist 2026-09-27 主人口径）。"""
+        （背对怪空砍毫无意义——assist 2026-09-27 用户口径）。"""
         from unittest import mock
         from core import fight as _fight
         ctx = self._ctx()
@@ -1483,7 +1483,7 @@ class CalibGateTests(unittest.TestCase):
         self.assertTrue(any("不沿用室外向量" in s for s in logs),
                         "放弃时必须记日志（且明说不沿用室外向量）：%s" % logs[-3:])
 
-    # ---------- ★ 2026-10-03（主人拍板）：**绝不沿用室外向量** ----------
+    # ---------- ★ 2026-10-03（用户拍板）：**绝不沿用室外向量** ----------
     def _calib_scene(self, **cfg_over):
         """搭一个"室内标定持续失败"的场景（污染读数循环），返回 (r, logs)。"""
         import types
@@ -1530,7 +1530,7 @@ class CalibGateTests(unittest.TestCase):
     def test_calib_fail_blocks_when_reuse_disabled(self):
         """★★ 标定彻底失败 + `calib_reuse_entry_vector=False` ⇒ 判「方向不明」停住。
 
-        ★ 钉的是**主人拍板的修法**（2026-10-03"要修，按你的建议来"）：
+        ★ 钉的是**用户拍板的修法**（2026-10-03"要修，按你的建议来"）：
           进楼后相机朝向已变，EntryNode 的**室外**向量结构性不适用
           （`core/node_nav.py:170`：W = 相机前方，非地图固定轴）。
         抓：失败后仍把室外向量喂给 planner ⇒ 真机 `_p9` 走反、点 1~14 全卡住跳过。
@@ -1551,7 +1551,7 @@ class CalibGateTests(unittest.TestCase):
     def test_calib_retry_max_is_configurable(self):
         """★ 重试次数由 `calib_retry_max` 控制，**不是硬编码 2**。
 
-        抓：写死 `if self._calib_polluted < 2` ⇒ 主人要求"限次重试"落不了地。
+        抓：写死 `if self._calib_polluted < 2` ⇒ 用户要求"限次重试"落不了地。
         """
         r2, logs2 = self._calib_scene(calib_retry_max=2, calib_reuse_entry_vector=True)
         r4, logs4 = self._calib_scene(calib_retry_max=4, calib_reuse_entry_vector=True)
@@ -2281,12 +2281,12 @@ class AdvanceConfirmTests(FrozenCoordTests):
 
 
 class AutoStartNearestTests(unittest.TestCase):
-    """★ 2026-10-03（主人"先把路线优化到位"）：**从最近路点接上**。
+    """★ 2026-10-03（用户"先把路线优化到位"）：**从最近路点接上**。
 
     真因（`logs/_p9.stdout.log` 的 `余 155px` 反推 + `logs/route_guide/v2_waypoints.json`）：
     进楼落点 base≈(1120,664)，而**路点 1=(1071,811) 在落点下方 147px**；落点 y=664
     其实对应**路点 10=(951,661)** 的高度。固定从路点 1 起步 ⇒ 被要求"回头往下走"、
-    方向矛盾 ⇒ 在第一个区域来回跳点（主人：「开局还是在室内第一个区域窜来窜去」）。
+    方向矛盾 ⇒ 在第一个区域来回跳点（用户：「开局还是在室内第一个区域窜来窜去」）。
     """
 
     # 真实路点 1~12（`logs/route_guide/v2_waypoints.json` 原样）
@@ -2325,7 +2325,7 @@ class WalkModeTests(unittest.TestCase):
     """★★★★ 2026-10-02 夜（P 班·第二步）：**走廊判据的亮度口径**。
 
     ═══ 真因（第三次归因，本班用**监督信号**锁定）═══
-    路点（153 点）是主人画在**可行走路径**上的 ⇒ 它所在像素**本就应该判为可走**。
+    路点（153 点）是用户画在**可行走路径**上的 ⇒ 它所在像素**本就应该判为可走**。
     实测（67 张**全览**帧、3213 个路点像素样本）：
         路点 H 中位 **109**（109~113）｜ S 中位 **81**（59~87）｜ V 中位 **67**（53~88）
     而生产判据 `cool = H90~135 & S≤90 & **V 80~200**` **只中 11.1%** 的路点像素。
@@ -2436,7 +2436,7 @@ class WalkModeTests(unittest.TestCase):
                          "不许回到分位口径（88 分位等效 +16，会切掉 90% 分位以上的路点）")
 
     def test_waypoint_pixels_are_covered(self):
-        """★★★ **核心钉子**：路点像素（主人画的可行走路径）必须**大多数被判可走**。
+        """★★★ **核心钉子**：路点像素（用户画的可行走路径）必须**大多数被判可走**。
 
         这是本班真因的**监督信号**：路点是 ground truth ⇒ 它所在像素应判可走。
         用真机**全览**帧实测：修前 11~15%，修后 **≈90%**。
@@ -2710,7 +2710,7 @@ class EntryStuckDiagTests(unittest.TestCase):
 
 
 class LoadTests(unittest.TestCase):
-    """路线资产：153 点闭环（主人手绘）。"""
+    """路线资产：153 点闭环（用户手绘）。"""
 
     def test_waypoints_are_153_point_loop(self):
         wps = ir.load_waypoints()
@@ -2744,7 +2744,7 @@ if __name__ == "__main__":
 
 
 class CalibUnstickTests(unittest.TestCase):
-    """★ 2026-10-03（主人"做脱困试步"）：标定前**先脱困**，别干等。
+    """★ 2026-10-03（用户"做脱困试步"）：标定前**先脱困**，别干等。
 
     真因（`logs/_p11.stdout.log` 19:20:1x）：进楼后三次标定 **W=0px**、D=2~9px
     ⇒ 按键生效但 **W 方向前方被挡**（现场帧 `_p11_frames/frame_00052.png`：
@@ -2776,9 +2776,9 @@ class CalibUnstickTests(unittest.TestCase):
         self.assertTrue(moves, "脱困试步必须发键：%s" % moves)
 
     def test_unstick_walks_and_jumps(self):
-        """★★ 主脱困 = **边走边跳（w + space）**（主人 2026-10-03 拍板）。
+        """★★ 主脱困 = **边走边跳（w + space）**（用户 2026-10-03 拍板）。
 
-        主人原话：「你可以加跳跃，边走边跳（w+space）这样脱困概率大很多」。
+        用户原话：「你可以加跳跃，边走边跳（w+space）这样脱困概率大很多」。
         为什么比平移强：**跳跃能越过低矮障碍/台阶/门槛** —— 贴墙时平移被挡死，
         跳一下往往就过去了（正是"卡在刚进室内的那个房间"的形态）。
         """
@@ -4265,7 +4265,7 @@ class DoorFTests(unittest.TestCase):
     """★★★★ 2026-10-19（_s19 实锤·「迷失」整局报废的根因）：**卡门 → 关图按 F**。
 
     现场：点 20~26 被「黄色竖线（直=未开启）」门挡死，零位移/dwell 轮番触发、
-    试步 3 候选全 0px，720s 耗完 →「迷失」。主人双实锤：① 门交互**必须关图**
+    试步 3 候选全 0px，720s 耗完 →「迷失」。用户双实锤：① 门交互**必须关图**
     （无鼠标模式 UI tap 被吞、键盘不受影响）；② 推开一次**永久保持开启**。
     """
 
@@ -4549,7 +4549,7 @@ class MissTildeTests(unittest.TestCase):
     强切裸 tap 被无鼠标模式吞掉，且放弃路径不复位 `_miss_view_fix`
     ⇒ 「放弃→盲扫→重开图→又读不到」**无限循环 4 分钟**到局末。
     修复：① 放弃路径复位 `_miss_view_fix` + 升级 `_miss_tilde`；
-          ② 二次强切先 `key_tap("~")` 呼鼠标再 tap（主人 21:27 点破）。
+          ② 二次强切先 `key_tap("~")` 呼鼠标再 tap（用户 21:27 点破）。
     """
 
     def _drive(self, times, reads, **over):
@@ -4801,12 +4801,12 @@ class NearDoorTests(unittest.TestCase):
 
 
 class DoorBubbleGateTests(unittest.TestCase):
-    """★★★★ 2026-10-20 傍晚（T3 主人知识）：主动开门的「气泡门控 + 朝向走位」。
+    """★★★★ 2026-10-20 傍晚（T3 用户知识）：主动开门的「气泡门控 + 朝向走位」。
 
     数据支撑（_s32）：4 次「关图裸按 F」同一门 0 开 —— dist 49~53px 与 _s25
     有效案例 48px 几乎相同，差别只在**玩家背对门**（朝北走位、门在正东
     Δ(48..52,0)）⇒ 没有「开门提示气泡」⇒ F 无效一拍。
-    主人知识：**面朝门的方向，能交互时会出现一个开门提示气泡**。
+    用户知识：**面朝门的方向，能交互时会出现一个开门提示气泡**。
     """
 
     def _route(self, **over):

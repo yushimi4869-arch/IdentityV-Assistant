@@ -66,7 +66,7 @@ def main():
     ap.add_argument("--cols", type=int, default=3, help="联系表列数")
     ap.add_argument("--cell", type=int, default=620, help="联系表单元格宽")
     ap.add_argument("--keep-name", action="store_true",
-                    help="目标文件名后缀上**原文件名**（主人给截图起了语义名时用，"
+                    help="目标文件名后缀上**原文件名**（用户给截图起了语义名时用，"
                          "如 s03_183014__进入建筑物开始探索（未打开夜视仪）.png）")
     args = ap.parse_args()
 
@@ -110,7 +110,7 @@ def main():
         tstr = time.strftime("%H:%M:%S", time.localtime(os.path.getmtime(f)))
         base = f"s{k:02d}_{tstr.replace(':', '')}"
         if args.keep_name:
-            # 主人会给截图起中文语义名 → 后缀上去，别丢。
+            # 用户会给截图起中文语义名 → 后缀上去，别丢。
             # Windows 非法字符（\ / : * ? " < > |）换成 `_`，免得起不出文件。
             raw = os.path.splitext(os.path.basename(f))[0]
             safe = "".join("_" if ch in '\\/:*?"<>|' else ch for ch in raw).strip()

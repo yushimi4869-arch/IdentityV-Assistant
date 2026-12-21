@@ -1,5 +1,6 @@
 """Read the visible floor selector, independently of map geometry or user filters."""
 from functools import lru_cache
+import os
 
 import cv2
 import numpy as np
@@ -48,7 +49,8 @@ def _label(tile: np.ndarray) -> tuple[bool, bool] | None:
         return None
     center = tile[round(height * .15):round(height * .85), round(width * .15):round(width * .85)]
     median = float(np.median(tile))
-    mask = center < median - 45 if median > 60 else center > max(55, median + 20)
+    margin = 45 if os.environ.get("IDV_JOURNAL_LEGACY_GLYPH") == "1" else 30
+    mask = center < median - margin if median > 60 else center > max(55, median + 20)
     _, _, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
     digits = [s for s in stats[1:] if height * .15 <= s[3] <= height * .45
               and 2 <= s[2] <= width * .4 and s[4] >= 12]
@@ -160,3 +162,4 @@ def detect_s1_floor(frame: np.ndarray) -> tuple[str, dict]:
     if floor == "4":
         raise ValueError("地下4层暂不支持，请切换至地下1、2或3层 / B4 is not supported; select B1, B2 or B3")
     return floor, details
+

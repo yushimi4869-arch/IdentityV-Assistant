@@ -74,3 +74,4 @@ mod tests {
         assert!(validate_event(&event).is_err());
     }
 }
+

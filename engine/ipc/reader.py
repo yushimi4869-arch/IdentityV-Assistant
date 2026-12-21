@@ -19,3 +19,4 @@ class NdjsonReader:
             except ProtocolError:
                 continue
             yield message
+

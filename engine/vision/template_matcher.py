@@ -23,3 +23,4 @@ class TemplateMatcher:
         _, maximum, _, location = cv2.minMaxLoc(result)
         bbox = (int(location[0]), int(location[1]), template_width, template_height)
         return TemplateMatch(maximum >= threshold, float(maximum), bbox)
+

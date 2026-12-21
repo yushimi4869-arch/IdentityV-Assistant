@@ -53,3 +53,4 @@ def home_book_click_point(width: int, height: int) -> Point:
 
 def home_book_samples() -> tuple[tuple[Point, tuple[int, int, int]], ...]:
     return _BOOK_PIXELS
+

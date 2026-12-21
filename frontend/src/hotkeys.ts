@@ -49,3 +49,4 @@ export function hotkeyCommand(
   }
   return status === "running" || status === "paused" ? { type: "stop_task" } : null;
 }
+
