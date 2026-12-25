@@ -41,6 +41,7 @@ _STAGE_LABELS = {
     "activity_popup": "活动弹窗",
     "activity_page": "活动页",
     "lobby_song_popup": "大厅歌声弹窗",
+    "journal_settle": "对局结算页",
     "home_lobby": "归宿大厅",
 }
 
@@ -271,6 +272,11 @@ class LoginLobbyTask(AutomationTask):
                     # buttons is pressed; 稍后查看 is the non-intrusive choice.
                     point = self._song_popup_point or Point(750, 614)
                     action = "dismiss_lobby_song_popup"
+                if point is None and stage == "journal_settle":
+                    # Reconnecting after an interrupted match can drop directly
+                    # onto the journal settlement page instead of the lobby.
+                    point = getattr(self, "_settle_continue_point", None) or Point(960, 955)
+                    action = "dismiss_journal_settle"
                 if point is None and stage == "activity_popup":
                     # Lobby activity/event popups vary between top-right close and
                     # full-screen top-left back door (46, 80); try both first.
@@ -531,6 +537,17 @@ class LoginLobbyTask(AutomationTask):
         # lobby, so it must be tested before the home-lobby labels below or the
         # task sits there until the login timeout.
         self._song_popup_point = None
+        self._settle_continue_point = None
+        if text.has("点击继续", "点击任意区域继续", min_confidence=0.5) and text.has(
+            "迷失", "真相揭示", "带出价值", "本局提交", "本局记录", min_confidence=0.5
+        ):
+            cont_match = text.find("点击继续", "点击任意区域继续", min_confidence=0.5)
+            if cont_match is not None:
+                box = cont_match.result.bbox
+                self._settle_continue_point = Point(
+                    box.left + box.width // 2, box.top + box.height // 2
+                )
+            return "journal_settle"
         if text.has("稍后查看", min_confidence=0.5) and text.has(
             "立即查看", min_confidence=0.5
         ):
@@ -626,6 +643,8 @@ class LoginLobbyTask(AutomationTask):
             # The activity page's only exit is the top-left back arrow; ESC
             # does not close it, which is why the old loop stayed there.
             return Point(46, 80), "close_activity_page"
+        if stage == "journal_settle":
+            return Point(960, 955), "dismiss_journal_settle"
         raise ValueError(f"unsupported login stage: {stage}")
 
     async def _ensure_selected_account(

@@ -51,3 +51,16 @@ def test_plain_announcement_page_is_still_announcement(monkeypatch) -> None:
         task, "_read_text", lambda _image: _FakeText({"系统公告", "维护公告"})
     )
     assert task._detect_stage(image) == "announcement"
+
+
+def test_journal_settle_page_is_detected_and_dismissed(monkeypatch) -> None:
+    task = LoginLobbyTask()
+    image = _prepare(monkeypatch, task)
+    fake = _FakeText({"迷失", "带出价值", "本局记录", "点击继续"})
+    fake.find = lambda *names, **kwargs: SimpleNamespace(
+        result=SimpleNamespace(bbox=SimpleNamespace(left=860, top=920, width=200, height=70))
+    )
+    monkeypatch.setattr(task, "_read_text", lambda _image: fake)
+    assert task._detect_stage(image) == "journal_settle"
+    assert task._settle_continue_point.x == 960
+    assert task._settle_continue_point.y == 955
