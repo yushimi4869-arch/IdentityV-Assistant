@@ -334,6 +334,23 @@ class WindowStyleController:
             outer_height = height + (bottom - top) - client_height
             monitor = api.MonitorFromWindow(hwnd, c.MONITOR_DEFAULTTONEAREST)
             work_left, work_top, work_right, work_bottom = api.GetMonitorInfo(monitor)["Work"]
+            work_width = work_right - work_left
+            work_height = work_bottom - work_top
+            if (
+                not borderless
+                and (client_width, client_height) != (width, height)
+                and (outer_width > work_width or outer_height > work_height)
+            ):
+                if _rate_limited(f"oversized_framed:{hwnd}"):
+                    style = gui.GetWindowLong(hwnd, c.GWL_STYLE)
+                    exstyle = gui.GetWindowLong(hwnd, c.GWL_EXSTYLE)
+                    logger.warning(
+                        "Skipping framed resize %sx%s (outer %sx%s > work %sx%s, "
+                        "client=%sx%s, style=%s, exstyle=%s); borderless mode is required",
+                        width, height, outer_width, outer_height, work_width, work_height,
+                        client_width, client_height, hex(style), hex(exstyle),
+                    )
+                return False
             max_left = max(work_left, work_right - outer_width)
             max_top = max(work_top, work_bottom - outer_height)
             if position == "center":
@@ -383,9 +400,14 @@ class WindowStyleController:
                     return False
             else:
                 if _rate_limited(f"size:{hwnd}"):
+                    style = gui.GetWindowLong(hwnd, c.GWL_STYLE)
+                    exstyle = gui.GetWindowLong(hwnd, c.GWL_EXSTYLE)
+                    rect = tuple(gui.GetWindowRect(hwnd))
                     logger.warning(
-                        "Automation layout could not reach %sx%s (actual %sx%s)",
+                        "Automation layout could not reach %sx%s (actual %sx%s, "
+                        "rect=%s, work=%sx%s, borderless=%s, style=%s, exstyle=%s)",
                         width, height, client_width, client_height,
+                        rect, work_width, work_height, borderless, hex(style), hex(exstyle),
                     )
                 return False
             # Windows can deny foreground permission; the input layer retries it.

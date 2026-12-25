@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 from dataclasses import replace
 from ctypes import wintypes
@@ -408,11 +409,24 @@ class WindowsWindowManager(WindowManager):
         if not hwnd:
             return False
         topmost = self.config.always_on_top if always_on_top is None else always_on_top
+        resolution = self.config.resolution
+        position = self.config.position
+        borderless = self.config.borderless_layout
+        # Mirror launcher.rs::effective_window_geometry inside the 1920x1080
+        # desktop clone: a framed 1920x1080 window clamps to 1920x1061@(8,31)
+        # and races settle_game_window, which leaves dwrg.exe spinning in 3D.
+        if (
+            os.environ.get("IVA_IN_CHILD_SESSION") == "1"
+            and os.environ.get("IVA_CHILD_SESSION_FORCE_BORDERLESS", "1") != "0"
+        ):
+            resolution = "1920x1080"
+            position = "top_left"
+            borderless = True
         return self._style_controller.apply(
             hwnd,
-            self.config.resolution,
-            self.config.position,
-            borderless=self.config.borderless_layout,
+            resolution,
+            position,
+            borderless=borderless,
             always_on_top=topmost,
         )
 

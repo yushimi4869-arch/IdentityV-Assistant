@@ -135,6 +135,41 @@ PC_MOTION.update(
     deg_per_px=0.2336,            # 2026-11-24 真机 turn_step20 单圈 360° 闭环：77.060×20=1541.2px/360°（peak_similarity=0.8977）
     max_step_px=20,               # 固定 20px 小步：对齐 0.2336°/px 工作点，彻底避开 >=80~160px 单发尖峰丢包
     step_sleep_s=0.02,            # 拆段帧间间隔 20ms（防同帧合并丢包；D006 回退：0.0=旧紧循环无等待）
+    # ★★★ 2026-12-24（b55，D006 可回退）：**光标居中复位（防无输入镜头漂移）** ★★★
+    #   真机 b54f 19:05~19:11：准备房内脚本未发任何转向，镜头却持续自转
+    #   （prep_diag 190617→190619 从俯视地板转到书架）；live_snaps/latest.jpg 里
+    #   游戏光标停在屏幕右侧边缘 (≈1862,617)，而不是中心 (960,540)。
+    #   根因：桌面分身子会话里游戏未能把光标锁在中心，镜头按「光标相对屏幕中心
+    #   的偏移」持续偏转；UI 点击后光标停在按钮处/相对转向累积位移后越偏越远，
+    #   于是出现「无输入漂移」「轻微动鼠标就大幅转向」。
+    #   修法：用 SetCursorPos 静默把光标移回客户区中心 (960,540)（不产生原始鼠标
+    #   位移，不会反向带动镜头）：
+    #     ① 每次 UI tap / 带坐标 mouse_click / drag 之后；
+    #     ② 每次相对转向小步 move_relative 之后（防止累积到屏幕边缘）；
+    #     ③ 镜头漂移复位时（`tasks/states.py::_reset_camera_inputs`）。
+    #   `cursor_park_enabled=False` ⇒ 一个字节都不做（逐字节恢复旧行为）。
+    #   ⚠️ 2026-12-24 b55 真机实测：桌面分身子会话里 `SetCursorPos` 被系统拒绝
+#      （[转向] ⚠️ 光标居中复位未生效），本开关保持 **False**；代码保留，
+#      本地桌面/有权限环境可改 True 启用（D006 可回退）。
+    cursor_park_enabled=False,
+    cursor_park_x=960,
+    cursor_park_y=540,
+    # ★★★ 2026-12-25（b59，D006 可回退）：**分身子会话光标回中（ClipCursor 静默回中 + UI 后兜底）** ★★★
+    #   b58 第二轮真机（journal_20261225_110612.log）11:09:11 开局光标在屏幕右下
+    #   (1665,1007)，EnterGate 还没发任何转向，镜头每帧 corr 0.5~0.83 持续漂移
+    #   12.3s 被 camera_guard abort → 角色整局没出准备房。
+    #   分身子会话 `SetCursorPos` 被拒（b55 实测），但 UI tap 用的 SendInput 绝对移动
+    #   可用；另外 Windows `ClipCursor` 临时夹住光标再发 ±2px 相对位移，可让光标被
+    #   系统夹回中心且只产生 4px 原始位移（远小于转向步长，不会反向带偏镜头）。
+    #   `cursor_recenter_enabled=True`：每次 UI tap/drag/click 后与漂移复位时回中；
+    #   `cursor_recenter_after_turn_enabled=True`：每条 turn_deg/pitch_deg 结束后再
+    #   静默回中一次（仅 ClipCursor/SetCursorPos，不用 SendInput 绝对兜底，避免抵消转向）；
+    #   `cursor_recenter_allow_sendinput_fallback=True`：仅在 UI 点击后/漂移复位时允许
+    #   SendInput 绝对移动兜底（地图/大厅中安全，3D 内只在漂移复位时最后手段）。
+    #   全 False + cursor_park_enabled=False ⇒ 逐字节恢复 b58 行为。
+    cursor_recenter_enabled=True,
+    cursor_recenter_after_turn_enabled=True,
+    cursor_recenter_allow_sendinput_fallback=True,
 )
 
 # ---------- 分辨率 ----------
@@ -993,11 +1028,18 @@ GLOBAL_ROUTE = dict(
     evac_defer_min_remaining_budget_sec=90.0,
     # ★ 2026-12-03 批次1A（D006 回退：raid_countdown_evac_enabled=False 整键闸关闭=旧预算判据）：
     #   真实对局倒计时撤离闸（顶部「倒计时 mm:ss」→ 剩余秒，比本地预算计时权威）。
-    #   ≤3:30（210s）且背包达标立即撤离；≤2:45（165s）硬保底撤离。
+    #   ≤5:30（330s）且背包达标立即撤离；≤5:00（300s）硬保底撤离。
+    # ★★★ 2026-12-25（b58，D006 回退：改回 210/165 即旧行为）：
+    #   真机 `journal_20261224_202647.log` 实测三局成功撤离耗时：
+    #   第 1 局 20:33:42→20:36:59 = 3m17s；第 2 局 20:44:01→20:47:34 = 3m33s；
+    #   第 5 局 21:25:10→21:28:37 = 3m27s（含 A*→exit、按 F、圣诞树 b47 绕行、Submit）。
+    #   第 4 局 21:13:40 带 3:52 剩余切撤离，21:16:35 倒计时耗尽失败 ⇒ 旧 210/165 根本
+    #   小于完整撤离所需 ~3:30，硬保底触发时已必输。新值留出 ~1.5 分钟安全余量，
+    #   倒计时 ≤5:00 无论背包是否达标立即撤离，保证达标局完整跑完提交。
     raid_countdown_evac_enabled=True,
     raid_countdown_poll_sec=15.0,
-    raid_countdown_threshold_evac_sec=210.0,
-    raid_countdown_hard_evac_sec=165.0,
+    raid_countdown_threshold_evac_sec=330.0,
+    raid_countdown_hard_evac_sec=300.0,
     # ★ 2026-12-04 174549 第2局漏紫箱（配额补猎 · D006 可回退）：锚点队列耗尽且紫箱配额
     #   未满时，按紫箱巡检锚点补猎 ≤N 房 Q 扫（复用 map_chest_* 到点→Q 与配额确认），
     #   不在检测器上猜「半遮图标」阈值。False = 逐字节回退旧 loot_done 直撤。
@@ -1388,6 +1430,12 @@ GLOBAL_ROUTE = dict(
     #   树已绕过去）→ 不再往上抬，直接转「回落」回中线；抬升目标另设屏幕 y 下限 min_y 防再被带到上沿。
     exit_outdoor_detour_bypass_px=120.0,       # 横穿被挡时已西移≥该值 → 直接回落（0.0=旧：继续抬 80）
     exit_outdoor_detour_min_y=230.0,           # 绕行抬升的屏幕 y 下限（0.0=不限制）
+    # ---------- ★ 2026-12-25 b60 室外返程绕行防乒乓死循环 + 南向封顶（D006 可回退） ----------
+    #   实测 12-23 R2（2/2 紫 34000 败）：drop 被挡切 cross，但 ox-x>=bypass_px 仍成立
+    #   → cross↔drop 无限乒乓；12-23 R1（2/2 紫 25000 败）：翻向南后无 max_y 封顶一路走到 y≈882。
+    exit_outdoor_detour_max_y=720.0,           # 南向绕行抬升的屏幕 y 上限（0.0=不限制，旧行为）
+    exit_outdoor_detour_drop_clear_px=40.0,    # drop 被挡切 cross 后须再向西跨该值才允许短路回 drop（0.0=旧）
+    exit_outdoor_detour_drop_max_retries=3,    # 单轮绕行 drop 被挡重试上限（超限停绕回原直走）
     # ---------- 实时诊断抓帧（桌面真机跑时供 Agent 侧 read_file 看画面） ----------
     # 默认关（D006）；由 work/local_normal_route.py 显式打开并按时间戳建目录。
     live_snap_enabled=False,
@@ -2250,6 +2298,9 @@ MAP_UI = dict(
     nav_to_exit=(1820, 163),        # 「导航至出口」**文字**中心（框 1763,151-1877,175）
     nav_to_exit_btn=(1820, 222),    # ★★同一按钮的**门形圆形图标**中心 —— **点这个**
     my_location=(1820, 980),        # ★「我的位置」**图标**中心（实测 y950-1011 中心 980）
+    # ★ 2026-12-24（b54e）：右侧缩放滑杆顶部「+」图标中心（真机 18:27 截图像素实测 1818,379）；
+    #   点一下只放大一档，b54d 进楼确认时「我的位置」缩到最小档（玩家盘 area=80）靠它逐级放大。
+    zoom_in=(1818, 379),
     esc=(1814, 127),                # 右上 ESC（框 1791,112-1838,142）
     nav_hint=(1148, 1010),          # 「点击地图并导航」提示文字（非按钮）
     # 左侧图例（仅用于校验"地图已打开"）
@@ -2421,6 +2472,9 @@ SETTLE = dict(
     submit_l_retry_enabled=True,
     submit_l_retry_sec=8.0,
     submit_l_retry_max=6,
+    # ★ 2026-12-25 b62（D006 可回退）：Submit 已按过 1 次 L 后若探索目标未达标（如 12000/15000），
+    #   停止盲重试并明确日志告警（揭示真相 L 被游戏锁定）
+    submit_l_goal_check_enabled=True,
 )
 
 # ---------- 画面「僵死」看门狗（`core/watchdog.StallWatchdog`）----------
@@ -3161,6 +3215,17 @@ ENTRY_NODE = dict(
     #      容差取 60px：真机首读与先验的正常差是 18~39px（(121,38)/(142,39)）。
     map_view_offset=(103.0, 39.0),
     map_view_offset_tol_px=60.0,
+    # ★★★ 2026-12-25（b58，D006 回退：False 恢复旧「锚不可用+差>tol 就强行套先验」）★★★
+    #   事故（真机 journal_20261225_102932.log 10:31:18→10:31:23，第一局）：
+    #     走到门外点前 base(1374,504)、屏(1477,543)；开图量视觉后立刻重开图，视图
+    #     整体西移 154px，首读屏(1323,540) 反推 offset(-51,36) 本来完全正确；
+    #     但「绝对锚不可用（右墙双门形 0.501<0.900）」把它与**首开图**先验 (103,39)
+    #     对比差 154>60 ⇒ 误判"基准漂移"、强套先验 ⇒ 玩家 base 被算成 (1220,501)，
+    #     离门外点从 21px 变成 191px ⇒ 反复按 w 顶门框/绕障 90s 进不去。
+    #   事实上角色关图期间不动，base 反推就是本次开图的真实视窗平移；先验只在
+    #   **首开图**（相对 start_base）有效，不能拿来否定后续开图的平移。⇒ True 时
+    #   锚不可用就恒用「上次可信 base 反推」；False 回到 b43 旧兜底。
+    map_view_offset_prefer_base_inversion=True,
     # ★ 2026-12-20（b43）：绕障「贴开口边缘」时，判据由「动了 ≥`escape_moved_px`」改为
     #   「**朝开口中心推进 ≥`escape_pull_progress_px`**」。真机 12-20：候选沿墙滑动
     #   20~40px 每次都判奏效 → 回走位又撞同一处 → 同点连卡 5 次才 abort。
@@ -3345,6 +3410,19 @@ ENTRY_NODE = dict(
     #   时补按一次 F 再等确认；仍失败则按「视觉已贴门…仍缺进楼证据」准确报因。
     #   False = 旧行为（近读数也报「不足近阈」）。
     gate_visual_near_retry_enabled=True,
+    # ★★★ 2026-12-25（b58，D006 可回退）：**门口视觉贴门无进展 → 立即交还 Explore** ★★★
+    #   真机 `journal_20261224_202647.log` 第 3 局（20:51:00~20:52:50）：
+    #   EntryNode 在门口棕色面积 49% 判贴门、按 F / 逼近 / 漏环探图都没拿到进楼证据，
+    #   随后仍 `_fail_or_retry` 重置节点去追「点3 (1498,538)」→ 被挡在 (1335,527)
+    #   连续 5 次同点卡死约 90s 才交还 Explore；Explore 接管后仅 2s 就靠门提示按 F
+    #   成功进楼。⇒ True = 失败原因命中「视觉已贴门…仍缺进楼证据」时跳过节点重试、
+    #   立即交还 Explore（带 `_entry_failed_at` 冷却，由 Explore 门提示/F 兜底）；
+    #   False = 旧行为（节点内重试，最多 MAX_FAIL 次）。
+    gate_visual_fail_fast_handoff=True,
+    # ★★★ 2026-12-25（b62，D006 可回退）：贴门且逼近已卡死 → 立即交还 Explore ★★★
+    #   真机 journal_20261225_205308.log：棕色面积 45.3% 贴右门柱，3 轮 d+w 逼近全撞柱
+    #   (1330,539) 零位移白烧 ~28s；交还 Explore 后直走 W 1s 即滑开按 F 进楼。
+    gate_visual_near_abort_on_stuck_approach_enabled=True,
     gate_visual_probe_sec=0.5,  # 两次量面积的最小间隔（防每拍都跑 HSV）
     # ★ 2026-12-06（b21，D006 可回退）：**1 → 3**。11:53 局（`journal_20261206_115329.log`）
     #   第 2 次重试标定 `W=(+5,-14)`（侧身面北，看墙），关图量正前方棕色面积仅 0.5%；
@@ -3473,6 +3551,39 @@ ENTRY_NODE = dict(
     #      区域识别精度 85.7%（core/region_id.py）不是 100% ⇒ 只在锚点**失败**时兜底。
     #   ⚠️ **可回退**（D006）：`region_fallback=False` ⇒ 逐字节旧行为（失败就交还）。
     region_fallback=True,
+    # ★ 2026-12-24（b54c，D006 可回退）：进楼确认开图若停在「全览」视图
+    #   （`EntryVerifier` 要求 view=myloc，否则连续 8 拍 unknown → 超时重试/浪费 2~3 分钟），
+    #   自动点一次「我的位置」(1820,980) 再继续读票。`False` = 逐字节旧行为。
+    verify_switch_myloc=True,
+    # ★ 2026-12-24（b54e，D006 可回退）：真机 18:26 实证——点「我的位置」只把视图切回
+    #   跟随态（玩家标记钉在 (1086,539)），但**缩放倍率继承「全览」缩小档**，盘面积仅 80
+    #   （myloc 判据要 400~1400）⇒ `MapReader.view()` 仍假阳报 fullview，8 拍又超时。
+    #   点地图右侧「+」逐级放大（每拍点一次、看 view 是否回到 myloc，最多 verify_zoom_taps 次）。
+    #   `verify_zoom_in=False` = 只切「我的位置」不放大（逐字节 b54d 行为）。
+    verify_zoom_in=True,
+    verify_zoom_taps=8,
+    verify_zoom_wait=0.35,
+    # ★ 2026-12-24 晚（b57，D006 可回退）：b56 真机 20:02 实证——门开后迈进 1.4s 人已真正
+    #   进屋（20:04 截图在室内楼梯/走廊），但开图默认停在全览：`MapReader` 读出
+    #   view=fullview + 玩家金盘（area≈100），`EntryVerifier` 仍只认 myloc ⇒ 连续 unknown；
+    #   随后点「我的位置」/「+」在桌面分身里视图没变、还把金盘放大到带外变 None ⇒ 超时交还。
+    #   室内地图独有「导航至出口」按钮（室外没有）+ 室外锚（喷泉等）不出现 ⇒ 全览也能
+    #   等价确认「已不是室外那张图」。`True`：全览 + 玩家 + 出口按钮 + 无室外锚 两帧也收票；
+    #   `False`：退回只认 myloc 的旧行为。
+    verify_accept_fullview=True,
+    # ★ 2026-12-24（b56，D006 可回退）：真机 19:45 实证——按 F 把大门打开后，
+    #   EntryNode 立刻停在门口开图确认；此时人还在门外/门框图标正下方，室外图
+    #   仍占主导（view=fullview）、金盘被门图标挡住读不到 player ⇒ 8 拍超时
+    #   ⇒ 交还 Explore 盲目“穿门直走”，来回进出浪费整局。
+    #   修法：门交互完成后先等门开动画一小会儿、再按 W 迈进屋内（默认 1.4s），
+    #   停步等地图切到室内后再开图验证。`verify_step_inside=False` = 逐字节旧行为。
+    verify_step_inside=True,
+    verify_step_inside_delay_sec=0.40,
+    verify_step_inside_sec=1.40,
+    verify_step_inside_settle_sec=0.45,
+    # ★ 2026-12-25 b60（D006 可回退）：门外逼近/视觉小步连续偏离门方向 ≥N 步立即止步，
+    #   防镜头漂移后沿错误朝向狂走 300px（12-25 R7 58→98→149→201→253→305px）。0=关闭。
+    gate_approach_max_diverge_steps=2,
     dead_px=9.0,
     step_sec=0.80,
     min_step_sec=0.15,
@@ -3949,6 +4060,53 @@ ENTER_GATE = dict(
     align_read_jump_tries=2,
     align_read_jump_wait_sec=0.25,
     align_turn_telemetry_enabled=True,
+    # ★★★ 2026-12-21 b53 P0-1/P0-2（D006 全部可回退）：**开场镜头稳定闸 + 扫视帧差核验** ★★★
+    #   事故（b52 `journal_20261221_094237.log` + prep_diag 44 帧逐帧相关回放）：
+    #   进局后 ~3.5s 游戏自己在放开场镜头滑入（大门 x 1528→1465→1412→671→176→
+    #   125→110→消失；命令正负都同向大幅移动）⇒ 此间读门/发扫视都建在"运动中的
+    #   画面"上：首读 46098/1528 → +15° 后跳 -254 → -15° 后跳 -784 → 越转越远 →
+    #   丢门；随后第 1 轮 11 步 -35° 扫视**画面零变化**（corr 0.92~0.998，转向被
+    #   开场锁输入吞掉）却白烧 11 步交还 Explore → 角色一直在准备房。
+    #   修：① 画面还在动（相隔 `entry_stable_gap_sec` 两帧缩略图相关 < `entry_stable_corr`）
+    #          ⇒ 一令不发，等稳重读（有界 `entry_stable_max_wait_sec`，超时照常开始）；
+    #       ② 扫视每步发令前存缩略图，settle 后重抓比对：相关 ≥ `seek_turn_verify_corr`
+    #          ⇒ 判「转向没生效」计一步；连续 `seek_dead_steps` 步 ⇒ 换向 + 等
+    #          `seek_dead_wait_sec` + 步数清零重扫（最多 `seek_dead_max_retries` 次），
+    #          仍零变化 ⇒ 提前交还 Explore（不再白烧 11 步）。
+    #   ⚠️ D006 回退：`entry_stable_enabled=False` ⇒ 不等稳；`seek_turn_verify_enabled=False`
+    #      ⇒ 不做帧差核验/死通道处置（均逐字节旧行为）。
+    entry_stable_enabled=True,
+    entry_stable_gap_sec=0.20,
+    entry_stable_corr=0.90,
+    entry_stable_max_wait_sec=5.0,
+    seek_turn_verify_enabled=True,
+    seek_turn_verify_corr=0.90,
+    seek_dead_steps=2,
+    seek_dead_wait_sec=1.5,
+    seek_dead_max_retries=2,
+    # ★★★ 2026-12-24 b54 P0（D006 全部可回退）：**无输入镜头漂移守卫 + 门读数一致性** ★★★
+    #   b53 真机四连败：准备房期间脚本未发任何转向，镜头却连续整圈自转（prep_diag
+    #   门 x=1118→...→45 消失）。旧逻辑先 `if found` 切 ALIGN、后等稳，且 ALIGN
+    #   等稳超时一次即永久 `_align_stable_skip=True`；扫视到纯色墙面 corr≥0.90 又
+    #   被当成「转向没生效」换向/提前退出。现在：
+    #     ① SEEK/ALIGN 在「接受门/发转向」之前先过 `_gate_scene_stable`：画面还在动
+    #        ⇒ 一令不发，按 `camera_guard_reset_interval_sec` 反复释放输入并关闭
+    #        相对鼠标；超过 `entry_stable_max_wait_sec` 判漂移继续复位，超过
+    #        `camera_drift_timeout_sec` 放弃本轮返回 Explore（不进入对准）。
+    #     ② 不永久 skip；`seek_accept_min_area` 过滤小面积蓝色反光（真实斜视角
+    #        门 40k~70k 仍接受）；等稳前后两帧门位差 > `seek_confirm_dx_px` 或
+    #        面积变化比 > `seek_confirm_area_ratio` 暂不接受。
+    #     ③ `seek_dead_keep_direction_enabled=True`：帧差核验偏低只记日志，保持
+    #        原方向扫满 `look_max_steps`（不反向、不提前交还）。
+    #   ⚠️ D006 回退：`camera_guard_enabled=False` 走 b53 旧等稳语义；
+    #      `seek_dead_keep_direction_enabled=False` 退回 b53 换向/提前退出。
+    camera_guard_enabled=True,
+    camera_guard_reset_interval_sec=1.0,
+    camera_drift_timeout_sec=12.0,
+    seek_accept_min_area=15000,
+    seek_confirm_dx_px=24.0,
+    seek_confirm_area_ratio=0.35,
+    seek_dead_keep_direction_enabled=True,
 )
 
 
@@ -4155,6 +4313,21 @@ STOP_GATE = dict(
     move_delta_tick_cap=120.0,
 )
 
+
+# ---------- 全局模态弹窗处理（2026-12-24 · D006 可回退）----------
+# 真机 b54 首局实锤：进局后左下弹出「检测到您当前帧率过低，是否要降低画面精度？」
+# 模态提示。它会吞掉 G/移动等输入，导致地图读不到玩家、角色原地僵死直到倒计时耗尽。
+# 全局每 poll_sec 秒扫一次左侧弹窗带；只有同时读到标题关键词与「确定」才点击，
+# 点「确定」降低画质，随后重置僵死看门狗继续原状态。
+# D006：enabled=False 或 low_fps_enabled=False ⇒ 完全不做这一步（旧行为）。
+GAME_DIALOG = dict(
+    enabled=True,
+    low_fps_enabled=True,
+    poll_sec=1.0,
+    low_fps_band=(0, 250, 650, 650),
+    low_fps_title_keys=("帧率过低", "降低画面精度"),
+    confirm_text="确定",
+)
 
 # ---------- 状态机 ----------
 INITIAL_STATE = "Prepare"

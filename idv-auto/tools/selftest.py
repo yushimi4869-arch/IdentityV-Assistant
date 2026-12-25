@@ -6072,10 +6072,26 @@ def test_enter_gate():
         check("EnterGate WALK：一轮走满 + 确认**还在房间里** → **再走一轮**（不交还）",
               out_w5 is None and s_w5._walk_extend == 1,
               f"out={out_w5} extend={s_w5._walk_extend}")
-        check("EnterGate WALK：再走一轮时把 `_walk_t0` **重新起算**（否则下一拍立刻又到点）",
-              s_w5._walk_t0 > time.time() - 5.0, f"t0={s_w5._walk_t0}")
+        check("EnterGate WALK：再走一轮时把 `_walk_t0` **清空待按 W 起算**（b54b：确认开图耗时不算走路，"
+              "否则下一拍一发 W 就立刻超时停步）",
+              s_w5._walk_t0 <= 0.0, f"t0={s_w5._walk_t0}")
         check("EnterGate WALK：再走一轮时**强制重发前进键**（确认期间开图，角色是停着的）",
               s_w5._last_cmd is None, f"_last_cmd={s_w5._last_cmd}")
+
+        # ---- ⑤b ★ b54b 回归：`_walk_t0` 还是 0（刚进 WALK/重走一轮）→ 必须先把 W 按下去，
+        #   不能拿拍首旧 now 判超时同拍「停步」。真机事故（16:18:20）：`_enter_walk_b46`
+        #   把拍首 now 写进 `_walk_t0`，等稳抓帧几秒后下一拍刚发 W 就被判走满 → 原地不动。
+        mo_w5b = _SM()
+        s_w5b, c_w5b = _walk_state(mo_w5b)
+        s_w5b._walk_t0 = 0.0
+        s_w5b._last_cmd = None
+        out_w5b = s_w5b.update(c_w5b)
+        check("EnterGate WALK：计时未起（刚进 WALK）→ 先真正按 W，不因旧时间戳同拍停步（b54b）",
+              out_w5b is None
+              and any(m.get("forward") == 1 for m in mo_w5b.moves)
+              and not any("停步" in w for w in c_w5b.logs)
+              and s_w5b._walk_t0 > time.time() - 5.0,
+              f"out={out_w5b} moves={mo_w5b.moves} t0={s_w5b._walk_t0} logs={c_w5b.logs[-3:]}")
 
         # ---- ⑥ 延长轮数用尽 → 交还 Explore（有界，绝不无限走）----
         eg_cfg["walk_extend_max"] = 0
@@ -7971,6 +7987,94 @@ def test_state_reachability():
           "（不许永久停在节点）",
           outs[-1] == "Explore" and not ctxd.entry_node_requested,
           "轨迹 %s（MAX_FAIL=%d）" % (outs, state2.MAX_FAIL))
+
+    # ③ ★ b54c（真机 17:21/17:50）：进楼确认开图停在「全览」→ 必须点一次「我的位置」再读票，
+    #    不能连续 8 拍读不到 myloc 玩家 → 超时白耗 2~3 分钟。D006：开关 False 时逐字节旧行为。
+    class _VFull:
+        def tick(self, ctx):
+            return dict(status="unknown", view="fullview", reason="全览读不到本人玩家")
+    taps3, logs3 = [], []
+    ctx3 = _SN(log=lambda m: logs3.append(str(m)), inp=_SN(tap=lambda x, y: taps3.append((x, y))),
+               cap=_SN(quarantined=False), entry_node_interaction_complete=True,
+               entry_node_done=False, entry_node_requested=True, entry_node_pending=True,
+               gate_pending=False, strict=False, frame=None, quota=None,
+               motion=_SN(stop=lambda: None, move=lambda **_: None), stall=None,
+               loadout_armed=False, evacuating=False, evac_clicked_t=0.0,
+               badge=lambda: None, guide_ok=lambda: False)
+    state3 = _ts.EntryNodeState()
+    state3.controller = ctrl
+    state3._verifier = _VFull()
+    state3._verify_stage = "read"
+    state3._verify_ticks = state3.MAX_VERIFY_TICKS - 1   # 真机 18:09：第 8 拍才触发切视图
+    state3._verify_view_switched = False
+    state3._verify_zoom_taps = 0
+    state3._fails = 0
+    _orig_sw = config.ENTRY_NODE.get("verify_switch_myloc", True)
+    config.ENTRY_NODE["verify_switch_myloc"] = True
+    r3 = state3._verify_tick(ctx3)
+    check("EntryNode 进楼确认【b54c】：地图停在 fullview → 自动点「我的位置」(1820,980) 再读"
+          "（不当作失败、不空耗 8 拍；确认拍数重置，不因第 8 拍才切而超时）",
+          r3 is None and taps3 == [(1820, 980)] and state3._fails == 0
+          and state3._verify_ticks == 0
+          and any("切「我的位置」" in m or "我的位置" in m for m in logs3),
+          f"r={r3} taps={taps3} fails={state3._fails} ticks={state3._verify_ticks} logs={logs3[-2:]}")
+    # ★ b54e（真机 18:26 实证）：点完「我的位置」只切跟随态，缩放继承全览小档
+    #   （金盘 area=80）→ `view()` 仍报 fullview → 逐拍点「+」放大直到 myloc 或次数上限。
+    _orig_zi = config.ENTRY_NODE.get("verify_zoom_in", True)
+    _orig_zt = config.ENTRY_NODE.get("verify_zoom_taps", 8)
+    config.ENTRY_NODE["verify_zoom_in"] = True
+    config.ENTRY_NODE["verify_zoom_taps"] = 3
+    r3z = state3._verify_tick(ctx3)
+    check("EntryNode 进楼确认【b54e】：已切「我的位置」后仍 fullview（缩小档）→ 自动点「+」(1818,379)"
+          "放大并重置确认拍数（不误判超时）",
+          r3z is None and taps3 == [(1820, 980), (1818, 379)] and state3._fails == 0
+          and state3._verify_ticks == 0 and state3._verify_zoom_taps == 1
+          and any("放大 1/3" in m for m in logs3),
+          f"r={r3z} taps={taps3} fails={state3._fails} ticks={state3._verify_ticks} "
+          f"zoom={state3._verify_zoom_taps} logs={logs3[-2:]}")
+    for _ in range(10):
+        state3._verify_tick(ctx3)
+    check("EntryNode 进楼确认【b54e·有界】：一直 fullview 最多放大 verify_zoom_taps 次，之后不再点按并恢复计拍",
+          taps3.count((1818, 379)) == 3 and state3._verify_zoom_taps == 3
+          and state3._verify_ticks > 0,
+          f"taps={taps3} zoom={state3._verify_zoom_taps} ticks={state3._verify_ticks}")
+    config.ENTRY_NODE["verify_zoom_in"] = _orig_zi
+    config.ENTRY_NODE["verify_zoom_taps"] = _orig_zt
+    taps4, logs4 = [], []
+    ctx4 = _SN(**{**ctx3.__dict__})
+    ctx4.log = lambda m: logs4.append(str(m))
+    ctx4.inp = _SN(tap=lambda x, y: taps4.append((x, y)))
+    state4 = _ts.EntryNodeState()
+    state4.controller = ctrl
+    state4._verifier = _VFull()
+    state4._verify_stage = "read"
+    state4._verify_ticks = 0
+    state4._verify_view_switched = False
+    state4._fails = 0
+    config.ENTRY_NODE["verify_switch_myloc"] = False
+    r4 = state4._verify_tick(ctx4)
+    check("EntryNode 进楼确认【b54c·D006 回退】：verify_switch_myloc=False → 不点按、旧行为",
+          r4 is None and taps4 == [] and state4._fails == 0,
+          f"r={r4} taps={taps4}")
+    config.ENTRY_NODE["verify_switch_myloc"] = _orig_sw
+    taps5 = []
+    ctx5 = _SN(**{**ctx3.__dict__})
+    ctx5.log = lambda m: None
+    ctx5.inp = _SN(tap=lambda x, y: taps5.append((x, y)))
+    state5 = _ts.EntryNodeState()
+    state5.controller = ctrl
+    state5._verifier = _VFull()
+    state5._verify_stage = "read"
+    state5._verify_ticks = 0
+    state5._verify_view_switched = True
+    state5._verify_zoom_taps = 0
+    state5._fails = 0
+    config.ENTRY_NODE["verify_zoom_in"] = False
+    r5 = state5._verify_tick(ctx5)
+    check("EntryNode 进楼确认【b54e·D006 回退】：verify_zoom_in=False → 不点「+」放大（b54d 旧行为）",
+          r5 is None and taps5 == [] and state5._verify_zoom_taps == 0 and state5._fails == 0,
+          f"r={r5} taps={taps5}")
+    config.ENTRY_NODE["verify_zoom_in"] = _orig_zi
 
 
 def test_map_red_force_attack():

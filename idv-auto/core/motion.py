@@ -357,11 +357,31 @@ class KeyMotion:
             return self._turn_minitouch(mt, dx)
         return self._turn_ipc(dx, human)
 
+    def _recenter_after_turn(self):
+        """b59: silently pull the cursor back to centre once a turn finishes.
+
+        The child-session ``SetCursorPos`` path is denied, so the adapter uses a
+        temporary ClipCursor snap (only ~4px of raw delta).  Never uses the
+        SendInput absolute fallback here: that would cancel the turn itself.
+        """
+        cfg = dict(getattr(config, "PC_MOTION", {}) or {})
+        if not bool(cfg.get("cursor_recenter_after_turn_enabled", False)):
+            return
+        recenter = getattr(self.inp, "recenter_cursor", None)
+        if not callable(recenter):
+            return
+        try:
+            recenter(allow_synthetic=False)
+        except Exception:                      # noqa: BLE001
+            pass
+
     def _turn_windows(self, dx):
         """PC 鼠标相对位移：不点击、不借用 MuMu 的触摸锚点。"""
         if not hasattr(self.inp, "move_relative"):
             self._fail_touch("Windows 输入缺少 move_relative；拒绝退到左键拖动")
         remaining = dx
+        cfg = dict(getattr(config, "PC_MOTION", {}) or {})
+        park_enabled = bool(cfg.get("cursor_park_enabled", False))
         while remaining:
             step = max(-self.max_step_px, min(self.max_step_px, remaining))
             try:
@@ -371,12 +391,27 @@ class KeyMotion:
                                  (error, remaining), error)
             remaining -= step
             self.turn_count += 1
+            # ★ b55：每小步后静默把光标拉回屏幕中心，避免相对位移累积到屏幕边缘
+            #   后镜头被「光标偏移」持续带偏（真机无输入漂移根因）。
+            if park_enabled:
+                park = getattr(self.inp, "park_cursor", None)
+                if callable(park):
+                    try:
+                        ok = bool(park())
+                    except Exception:              # noqa: BLE001
+                        ok = False
+                    if not ok and not getattr(self, "_park_fail_logged", False):
+                        self._park_fail_logged = True
+                        if self.log:
+                            self.log("[转向] ⚠️ 光标居中复位未生效（SetCursorPos 被拒）；"
+                                     "相对转向可能继续累积到屏幕边缘")
             # 拆段帧间节流：最后一段发完不再等；step_sleep_s=0.0 时完全不调用（D006 回退）。
             if remaining != 0 and self.step_sleep_s > 0:
                 if hasattr(self.inp, "sleep_or_wait"):
                     self.inp.sleep_or_wait(self.step_sleep_s)
                 else:
                     time.sleep(self.step_sleep_s)
+        self._recenter_after_turn()
         return True
 
     def _turn_minitouch(self, mt, dx):
@@ -513,6 +548,7 @@ class KeyMotion:
                     self.inp.sleep_or_wait(self.step_sleep_s)
                 else:
                     time.sleep(self.step_sleep_s)
+        self._recenter_after_turn()
         return True
 
     def _pitch_minitouch(self, mt, dy):

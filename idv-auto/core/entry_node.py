@@ -276,6 +276,7 @@ class EntryNode:
         #   全帧匹配手形图标最高 0.685 且落在画面顶部 ⇒ **提示压根没弹出来**。
         #   ⇒ 等满之后**不许立刻失败**，要有界地再逼近几步（每步复查提示）。
         self._approach_tries = 0
+        self._approach_stuck = False
         self._approach_watch = None
         # ★ 2026-12-06（b18）：门口视觉判定（棕色大门面积 → 近/远）。
         #   到位后先记地图距门外点，再关图量面积；判近就不再奔跑、直接按 F。
@@ -592,6 +593,17 @@ class EntryNode:
             return anchor_off
         if prior is not None and tol > 0.0:
             drift = max(abs(base_off[0] - prior[0]), abs(base_off[1] - prior[1]))
+            # ★ b58（D006）：锚不可用 ⇒ 恒信「上次可信 base 反推」。地图每次开图视窗
+            #   都会平移（12-20 b43 实测），先验只是首开图的兜底，不能因差>tol 就把
+            #   玩家 base 拽回 150px 外（真机门口因此追不可达点、顶门框 90s）。
+            if bool(self.cfg.get("map_view_offset_prefer_base_inversion", False)):
+                if self.log:
+                    self.log("[首入节点] 地图相对定位：本次开图首读 (%.0f,%.0f)；绝对锚不可用（%s）；"
+                             "沿用上次可信 base 反推 (%.0f,%.0f)（视图已平移；与首开先验 (%.0f,%.0f) "
+                             "差 %.0fpx，不套先验）"
+                             % (cx, cy, note, base_off[0], base_off[1],
+                                prior[0], prior[1], drift))
+                return base_off
             if drift > tol:
                 if self.log:
                     self.log("[首入节点] 地图相对定位：本次开图首读 (%.0f,%.0f)；绝对锚不可用（%s）；"
@@ -1771,6 +1783,12 @@ class EntryNode:
                                 "视觉已贴门（棕色面积 %.1f%% ≥ 近阈 %.0f%%）→ "
                                 "补按 F 一次，等待门进度证据"
                                 % (ratio, near_ratio), map_closed=True)
+                        if (bool(self.cfg.get("gate_visual_near_abort_on_stuck_approach_enabled", False))
+                                and getattr(self, "_approach_stuck", False)):
+                            return self.abort(
+                                ctx, act,
+                                "视觉已贴门（棕色面积 %.1f%% ≥ %.0f%%）但补按与逼近后"
+                                "仍卡死且仍缺进楼证据；禁止伪报进楼" % (ratio, near_ratio))
                         if self._approach_tries < int(
                                 self.cfg.get("door_approach_max", 3)):
                             return self._approach_step(ctx, act, door)
@@ -1944,7 +1962,8 @@ class EntryNode:
                                  arrive_px=8.0,
                                  # ★ b21 P0-C③：步数配置化（默认兼容旧值 2，生产为 4）。
                                  max_steps=max(1, int(self.cfg.get("gate_visual_step_max_steps", 2))),
-                                 step_sec=float(self.cfg.get("gate_visual_step_sec", 0.22)))
+                                 step_sec=float(self.cfg.get("gate_visual_step_sec", 0.22)),
+                                 max_diverge_steps=int(self.cfg.get("gate_approach_max_diverge_steps", 0)))
         finally:
             walker.plan = _orig_plan
         # ★ 2026-12-06（b21）P0-C①：`walk_to(close_map=True)` 自己关图、**不经过**
@@ -2047,7 +2066,8 @@ class EntryNode:
                                  stop_check=self.stop_check,
                                  arrive_px=float(self.cfg.get("door_approach_arrive_px", 4.0)),
                                  max_steps=int(self.cfg.get("door_approach_max_steps", 6)),
-                                 step_sec=float(self.cfg.get("door_approach_sec", 0.5)))
+                                 step_sec=float(self.cfg.get("door_approach_sec", 0.5)),
+                                 max_diverge_steps=int(self.cfg.get("gate_approach_max_diverge_steps", 0)))
         finally:
             walker.plan = _orig_plan            # ★ 只在逼近段禁 s，恢复原 plan
         # ★ 2026-12-06（b21）P0-C①：`walk_to(close_map=True)` 关图不经过 `self._close()`
@@ -2067,6 +2087,9 @@ class EntryNode:
         if not res.get("map_closed"):
             # 图没关掉 → 本拍绝不能继续（门提示读数会被地图 UI 污染）
             return self.abort(ctx, act, "逼近后地图未确认关闭，禁止读门提示")
+        _reason = str(res.get("reason") or "")
+        self._approach_stuck = (not res.get("ok")) and (
+            "位置没变" in _reason or "偏离" in _reason or "发散" in _reason)
         # ★ 记下这轮**实际到达的最东位**（屏坐标 → base 坐标要减 offset；
         #   用 hist 里最后一点的玩家屏坐标近似 —— 差一个 offset 但单调性不变）
         _hist = res.get("hist") or []

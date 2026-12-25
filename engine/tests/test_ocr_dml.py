@@ -73,4 +73,14 @@ def test_dml_fallback_when_provider_init_fails_or_disabled(monkeypatch) -> None:
     disabled_engine = RapidOcrEngine(shared=False)
     assert disabled_engine.read_text(object()) == []
     assert calls == [{}]
+
+    # Explicit use_dml=False bypasses DML even when env enables it and uses a separate CPU cache.
+    monkeypatch.delenv("IVA_OCR_USE_DML", raising=False)
+    calls.clear()
+    cpu_a = RapidOcrEngine(shared=True, use_dml=False)
+    cpu_b = RapidOcrEngine(shared=True, use_dml=False)
+    assert cpu_a.read_text(object()) == []
+    assert cpu_b.read_text(object()) == []
+    assert calls == [{}]
+    assert cpu_a._engine is cpu_b._engine
     reset_shared_ocr()

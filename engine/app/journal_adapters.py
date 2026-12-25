@@ -155,6 +155,7 @@ class InputAdapter:
         self._sleep = sleep
         self._guard = dict(guard or {"enabled": True, "attempts": 4, "wait_sec": 0.35, "restore_window": True})
         self._log = log
+        self.last_recenter_method = "none"
 
     # ---------------- plumbing ----------------
     def _check_stop(self) -> None:
@@ -241,6 +242,7 @@ class InputAdapter:
             self._sleep(max(0.0, float(hold_ms)) / 1000.0)
         finally:
             self.controller.mouse_up("left")
+        self.park_cursor()
 
     click = tap
 
@@ -284,6 +286,8 @@ class InputAdapter:
             self._sleep(max(0.0, float(hold_ms)) / 1000.0)
         finally:
             self.controller.mouse_up(button)
+        if x is not None and y is not None:
+            self.park_cursor()
         return True
 
     def right_click(self, x: float | None = None, y: float | None = None,
@@ -302,6 +306,69 @@ class InputAdapter:
         self._check_stop()
         backend = self._backend()
         backend.move_relative(int(round(dx)), int(round(dy)))
+
+    def recenter_cursor(self, allow_synthetic: bool = False) -> bool:
+        """b59: return the cursor to the client centre (child-session safe).
+
+        ``allow_synthetic`` controls whether the SendInput absolute fallback may
+        be used.  UI taps/drags enable it (cursor moves while a panel/map is
+        open); after-turn recentring leaves it off so a large synthetic delta
+        cannot cancel the turn that was just issued.
+        """
+        cfg: dict[str, Any] = {}
+        try:
+            import sys
+            mod = sys.modules.get("idv_auto.config")
+            if mod is not None and hasattr(mod, "PC_MOTION"):
+                cfg = dict(getattr(mod, "PC_MOTION", {}) or {})
+            else:
+                import config  # fallback for standalone tests with IDV-auto on sys.path
+                if hasattr(config, "PC_MOTION"):
+                    cfg = dict(getattr(config, "PC_MOTION", {}) or {})
+        except Exception:
+            cfg = {}
+        park_enabled = bool(cfg.get("cursor_park_enabled", False))
+        recenter_enabled = bool(cfg.get("cursor_recenter_enabled", False))
+        if not (park_enabled or recenter_enabled):
+            self.last_recenter_method = "disabled"
+            return False
+        cx = float(cfg.get("cursor_park_x", EXPECTED_WIDTH / 2.0))
+        cy = float(cfg.get("cursor_park_y", EXPECTED_HEIGHT / 2.0))
+        try:
+            point = self._to_screen(cx, cy)
+            backend = self._backend()
+            if park_enabled:
+                warp = getattr(backend, "warp_mouse", None)
+                if callable(warp) and bool(warp(point)):
+                    self.last_recenter_method = "setcursorpos"
+                    return True
+            if recenter_enabled:
+                fn = getattr(backend, "recenter_cursor", None)
+                if callable(fn):
+                    allow = allow_synthetic and bool(
+                        cfg.get("cursor_recenter_allow_sendinput_fallback", True))
+                    method = str(fn(point, allow_synthetic=allow) or "failed")
+                    self.last_recenter_method = method
+                    return method != "failed"
+                warp = getattr(backend, "warp_mouse", None)
+                if callable(warp) and bool(warp(point)):
+                    self.last_recenter_method = "setcursorpos"
+                    return True
+        except Exception:
+            pass
+        self.last_recenter_method = "failed"
+        return False
+
+    def park_cursor(self) -> bool:
+        """b55/b59: silently move the OS cursor back to the game client centre.
+
+        SetCursorPos does not synthesise raw mouse deltas, so this stops the
+        cursor-offset camera drift without turning the view.  In the child RDP
+        session SetCursorPos is denied, so b59 falls back to a temporary
+        ClipCursor snap and (for UI taps only) a SendInput absolute move.
+        Failures are swallowed (the caller only logs them for diagnosis).
+        """
+        return self.recenter_cursor(allow_synthetic=True)
 
     def drag(self, start: tuple[float, float], end: tuple[float, float],
              total_ms: float | None = None, human: bool = True) -> None:
@@ -324,6 +391,7 @@ class InputAdapter:
                     y0 + (y1 - y0) * index / steps))
         finally:
             self.controller.mouse_up("left")
+        self.park_cursor()
 
     def sleep_or_wait(self, seconds: float) -> None:
         self._sleep(max(0.0, float(seconds)))

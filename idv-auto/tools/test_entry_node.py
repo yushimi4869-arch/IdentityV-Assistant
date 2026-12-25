@@ -2649,6 +2649,25 @@ class B23EntryNodeFixesTests(unittest.TestCase):
                       "D006 关 ⇒ 逐字节保持 b21 旧报因")
         self.assertNotIn(("tap", "f"), records)
 
+    def test_near_visual_aborts_immediately_when_approach_stuck(self):
+        ctx = Context()
+        ctx.map_open = False
+        node = self._door_near_node(
+            ctx,
+            gate_visual_near_retry_enabled=True,
+            gate_visual_near_abort_on_stuck_approach_enabled=True,
+            door_approach_max=3,
+        )
+        node._gate_visual_near_retries = 1
+        node._approach_tries = 1
+        node._approach_stuck = True
+        records = []
+        result = node._door_tick(ctx, self._act(records), time.monotonic())
+        self.assertEqual(result.get("status"), "failed", result)
+        self.assertIn("视觉已贴门", result.get("reason", ""))
+        self.assertIn("仍缺进楼证据", result.get("reason", ""))
+        self.assertEqual(node._approach_tries, 1)
+
     # ------------------------------------------------ ② pos_jump 按真实 dt 自适应
     def _jump_node(self, ctx, **cfg):
         full = dict(pos_jump_px=40.0, pos_jump_dt_px_per_sec=65.0)
@@ -3019,16 +3038,31 @@ class MapAbsoluteRealignTests(unittest.TestCase):
         self.assertTrue(any("越出室外合法范围" in m for m in ctx.logs), ctx.logs[-3:])
 
     def test_drifted_base_falls_back_to_view_prior(self):
-        """⑤ 锚不可用 + base 反推与先验差 >tol ⇒ **判基准漂移，改用视图先验**。"""
+        """⑤ D006：显式关掉 b58 新开关 ⇒ 旧行为（锚不可用+差>tol ⇒ 套视图先验）。"""
         ctx, node, landmarks = self.make(map_absolute_anchor_enabled=True,
                                          map_view_offset=(103.0, 39.0),
-                                         map_view_offset_tol_px=60.0)
+                                         map_view_offset_tol_px=60.0,
+                                         map_view_offset_prefer_base_inversion=False)
         landmarks.result = dict(found=False, reason="桩：锚被玩家扇形挡住")
         node._rel_base = (685.0, 298.0)
         ctx.position = (803, 540)
         r = node.tick(ctx, _Base().act)
         self.assertEqual(tuple(r["offset"]), (103.0, 39.0))
         self.assertTrue(any("改用视图先验" in m for m in ctx.logs), ctx.logs[-3:])
+
+    def test_base_inversion_kept_when_view_panned_b58(self):
+        """⑤b b58：锚不可用就信上次可信 base 反推（真机门口视图西移 154px 复原）。"""
+        ctx, node, landmarks = self.make(map_absolute_anchor_enabled=True,
+                                         map_view_offset=(103.0, 39.0),
+                                         map_view_offset_tol_px=60.0,
+                                         map_view_offset_prefer_base_inversion=True)
+        landmarks.result = dict(found=False, reason="右墙双门形 响应 0.501 < 0.900")
+        node._rel_base = (1374.0, 504.0)      # 门外点前已读到的可信 base
+        ctx.position = (1323, 540)            # 重开图视图平移后屏坐标
+        r = node.tick(ctx, _Base().act)
+        self.assertEqual(tuple(r["offset"]), (-51.0, 36.0))
+        self.assertTrue(any("沿用上次可信 base 反推" in m for m in ctx.logs), ctx.logs[-3:])
+        self.assertFalse(any("改用视图先验" in m for m in ctx.logs))
 
     def test_base_close_to_prior_is_kept(self):
         """⑥ base 反推与先验差 ≤tol ⇒ 沿用 base（视图真的平移了，不能一律拽回先验）。"""
@@ -3296,6 +3330,58 @@ class TreeDetourB45Tests(unittest.TestCase):
         self.assertIn("self._tree_skip(", esc, "绕障相位没接树区跳段")
         self.assertIn("gate_align_zone_enabled", walk, "走位 y 软约束没接作用域")
         self.assertIn("escape_pull_zone_enabled", esc, "绕障拉向开口中心没接作用域")
+
+
+class B60ApproachDivergeGuardTests(unittest.TestCase):
+    """b60：门外逼近连续偏离目标 ≥N 步立即止步，防朝向漂移狂走 300px。"""
+
+    def _run_walk(self, positions, max_diverge_steps):
+        from unittest import mock
+        from core.node_nav import MapWalker
+        idx = [0]
+        ctx = mock.Mock()
+        ctx.cap = mock.Mock(quarantined=False)
+        ctx.frame = object()
+        ctx.motion = None
+
+        class _Reader:
+            def is_open(self, _frame):
+                return True
+
+            def read(self, _frame):
+                i = min(idx[0], len(positions) - 1)
+                idx[0] += 1
+                return {"found": True, "view": "myloc", "player": {"center": positions[i]}}
+
+        walker = MapWalker(cfg=dict(
+            arrive_px=4.0, max_steps=6, step_sec=0.0, settle_sec=0.0,
+            dead_px=5.0, stuck_steps=10, continuous=False,
+        ))
+        walker.pulse = lambda *_a, **_k: True
+        walker._release = lambda _ctx: []
+        return walker.walk_to(
+            ctx, lambda *_a, **_k: True, (1300, 500), reader=_Reader(),
+            open_map=False, close_map=False, arrive_px=4.0, max_steps=6,
+            step_sec=0.0, max_diverge_steps=max_diverge_steps,
+        )
+
+    def test_diverging_steps_abort_early(self):
+        # Distance grows: 50 -> 100 -> 150 -> 200 -> 250
+        res = self._run_walk(
+            [(1250, 500), (1200, 500), (1150, 500), (1100, 500), (1050, 500)],
+            max_diverge_steps=2,
+        )
+        self.assertFalse(res["ok"])
+        self.assertIn("连续变大", res["reason"])
+        self.assertLessEqual(res["steps"], 3)
+
+    def test_d006_zero_disables_diverge_guard(self):
+        res = self._run_walk(
+            [(1250, 500), (1200, 500), (1150, 500), (1100, 500), (1050, 500), (1000, 500)],
+            max_diverge_steps=0,
+        )
+        self.assertFalse(res["ok"])
+        self.assertIn("走满 6 步", res["reason"])
 
 
 if __name__ == "__main__":

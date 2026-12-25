@@ -80,10 +80,10 @@ fn settle_game_window(pid: u32, width: i32, height: i32) {
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
-        SetWindowLongPtrW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOZORDER, SWP_SHOWWINDOW, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-        WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+        EnumWindows, GetClientRect, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+        IsWindowVisible, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+        WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
     };
 
     unsafe extern "system" fn pick_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -126,18 +126,28 @@ fn settle_game_window(pid: u32, width: i32, height: i32) {
     if target.0.is_null() {
         return;
     }
+    let frame_mask = WS_CAPTION.0
+        | WS_THICKFRAME.0
+        | WS_MINIMIZEBOX.0
+        | WS_MAXIMIZEBOX.0
+        | WS_SYSMENU.0;
     for delay in [900u64, 2200, 4200] {
         std::thread::sleep(std::time::Duration::from_millis(delay));
         unsafe {
             let style = GetWindowLongPtrW(target, GWL_STYLE) as u32;
-            let borderless = (style
-                & !(WS_CAPTION.0
-                    | WS_THICKFRAME.0
-                    | WS_MINIMIZEBOX.0
-                    | WS_MAXIMIZEBOX.0
-                    | WS_SYSMENU.0))
-                | WS_POPUP.0
-                | WS_VISIBLE.0;
+            let mut win_rect = RECT::default();
+            let mut client_rect = RECT::default();
+            let already_settled = (style & frame_mask) == 0
+                && GetWindowRect(target, &mut win_rect).is_ok()
+                && GetClientRect(target, &mut client_rect).is_ok()
+                && win_rect.left == 0
+                && win_rect.top == 0
+                && (client_rect.right - client_rect.left) == width
+                && (client_rect.bottom - client_rect.top) == height;
+            if already_settled {
+                continue;
+            }
+            let borderless = (style & !frame_mask) | WS_POPUP.0 | WS_VISIBLE.0;
             SetWindowLongPtrW(target, GWL_STYLE, borderless as isize);
             let _ = SetWindowPos(
                 target,

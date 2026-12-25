@@ -23,12 +23,24 @@ import numpy as np
 
 class EntryVerifier:
     def __init__(self, map_reader=None, panel_reader=None, required_frames=2,
-                 log=None, stop_check=None):
+                 log=None, stop_check=None, accept_fullview=None,
+                 landmark_reader=None):
         from .hud import MapReader, MapPanelReader
         if int(required_frames) < 2:
             raise ValueError("独立进楼验证至少需要两个新帧")
         self.map_reader = map_reader if map_reader is not None else MapReader()
         self.panel_reader = panel_reader if panel_reader is not None else MapPanelReader()
+        # ★ b57（D006）：全览视图 + 玩家 + 室内独有「导航至出口」按钮 + 无室外锚
+        #   同样证明「开图已不是室外那张图」；False 退回只认 myloc 的旧判据。
+        if accept_fullview is None:
+            try:
+                import config as _cfg
+                accept_fullview = bool((getattr(_cfg, "ENTRY_NODE", {}) or {}).get(
+                    "verify_accept_fullview", True))
+            except Exception:                              # noqa: BLE001
+                accept_fullview = True
+        self.accept_fullview = bool(accept_fullview)
+        self.landmark_reader = landmark_reader
         self.required_frames = int(required_frames)
         self.log = log
         self.stop_check = stop_check
@@ -48,9 +60,42 @@ class EntryVerifier:
                    required_frames=self.required_frames, capture_id=self._capture_id,
                    frame_object_id=None, frame_seq=self._last_seq, map_found=None,
                    map_score=None, player=None, nav_found=None, nav_score=None,
+                   view=None, fullview_accepted=False, outdoor_anchor=None,
+                   outdoor_anchor_score=None,
                    evidence_frames=[dict(item) for item in self._evidence])
         out.update(detail)
         return out
+
+    def _landmarks(self):
+        if self.landmark_reader is None:
+            from .map_landmark import MapLandmarkReader
+            self.landmark_reader = MapLandmarkReader()
+        return self.landmark_reader
+
+    def _fullview_ok(self, ctx, frame, data, player, detail):
+        """★ b57：全览视图的室内等价判据（室内独有「导航至出口」+ 无室外锚）。
+
+        返回 True 表示这一帧已满足进楼证据；否则返回 False 且已发布 unknown。
+        """
+        panel = self.panel_reader.read(frame)
+        detail.update(nav_found=bool(panel.get("found")), nav_score=panel.get("score"))
+        if not panel.get("found"):
+            self._unknown(ctx, "全览视图未见「导航至出口」按钮；阴性不反推室内",
+                          fullview_accepted=False, **detail)
+            return False
+        try:
+            lm = self._landmarks().read(frame, data, pin=player) or {}
+        except Exception as exc:                           # noqa: BLE001
+            self._unknown(ctx, "室外锚读取异常，保持未确认：%s: %s"
+                          % (type(exc).__name__, exc), **detail)
+            return False
+        detail.update(outdoor_anchor=bool(lm.get("found")),
+                      outdoor_anchor_score=lm.get("score"))
+        if lm.get("found"):
+            self._unknown(ctx, "全览视图仍认出室外锚（score=%s）；不能确认进楼"
+                          % lm.get("score"), fullview_accepted=False, **detail)
+            return False
+        return True
 
     def _publish(self, ctx, status, reason, **detail):
         self.result = self._result(status, reason, **detail)
@@ -160,30 +205,44 @@ class EntryVerifier:
                                          entered=True, map_closed=True, **detail)
                 return self._unknown(ctx, "地图未打开或状态未知，保持未确认", **detail)
             player = self._own_player(data.get("player"), frame)
+            view = data.get("view")
             detail["player"] = player
-            detail["view"] = data.get("view")
-            # ★ 2026-10-01：**视图必须是「我的位置」**才能确认进楼。
-            #   原注释写「全览或遮挡不能确认进楼」，靠的是"全览读不到 player"这个
-            #   当时（错误地）成立的前提。实测全览**也画**玩家标记（只是约 0.4×），
-            #   再靠 `player is None` 就守不住这条 ⇒ 改成**显式判视图**。
-            #   `view=None`（视图未知）同样不下结论 —— 与 `MapReader.view()` 的
+            detail["view"] = view
+            detail["fullview_accepted"] = False
+            # ★ 2026-10-01：myloc 视图 + 玩家 + 出口按钮 = 阳性。
+            #   `view=None`（视图未知）不下结论 —— 与 `MapReader.view()` 的
             #   "None 就是不知道，不许猜"一致。
-            if player is None or data.get("view") != "myloc":
+            # ★ 2026-12-24 b57（D006）：全览视图同样有玩家金盘（约 0.4×），且门后首开图
+            #   默认就是全览；此时用「室内独有『导航至出口』按钮 + 无室外锚」做等价确认。
+            #   accept_fullview=False ⇒ 退回 b56 旧行为（只认 myloc）。
+            if player is None:
                 return self._unknown(ctx, "当前地图读不到本人玩家（视图=%s）；"
-                                     "全览或遮挡不能确认进楼" % data.get("view"),
-                                     **detail)
-            panel = self.panel_reader.read(frame)
-            detail.update(nav_found=bool(panel.get("found")), nav_score=panel.get("score"))
-            if not panel.get("found"):
-                return self._unknown(ctx, "导航至出口按钮未确认；阴性不反推室外", **detail)
+                                     "遮挡或地图未画完不能确认进楼" % view, **detail)
+            if view == "myloc":
+                panel = self.panel_reader.read(frame)
+                detail.update(nav_found=bool(panel.get("found")), nav_score=panel.get("score"))
+                if not panel.get("found"):
+                    return self._unknown(ctx, "导航至出口按钮未确认；阴性不反推室外", **detail)
+            elif view == "fullview" and self.accept_fullview:
+                if not self._fullview_ok(ctx, frame, data, player, detail):
+                    return dict(self.result)
+                detail["fullview_accepted"] = True
+            else:
+                return self._unknown(ctx, "当前地图视图=%s 不能确认进楼"
+                                     "（全览需 verify_accept_fullview 开启）" % view, **detail)
         except Exception as exc:
             return self._unknown(ctx, "读图异常，保持未确认：%s: %s" % (type(exc).__name__, exc), **detail)
         if self.phase != "await_close":
             self._evidence.append(dict(capture_id=self._capture_id, frame_object_id=id(frame),
-                                       frame_seq=seq, player=player, map_score=detail["map_score"],
+                                       frame_seq=seq, player=player, view=view,
+                                       map_score=detail["map_score"],
                                        nav_score=detail["nav_score"]))
         if len(self._evidence) < self.required_frames:
-            return self._publish(ctx, "unknown", "当前位置地图与出口按钮阳性；还需另一新抓帧", **detail)
+            reason = ("全览视图已见玩家+导航至出口且无室外锚；还需另一新抓帧"
+                      if detail.get("fullview_accepted") else
+                      "当前位置地图与出口按钮阳性；还需另一新抓帧")
+            return self._publish(ctx, "unknown", reason, **detail)
         self.phase = "await_close"
-        return self._publish(ctx, "await_close", "两个连续新抓帧证明位于可导航区域；等待调用方关图并复读",
-                             **detail)
+        return self._publish(ctx, "await_close",
+                             "两个连续新抓帧证明位于可导航区域（视图=%s）；等待调用方关图并复读"
+                             % view, **detail)

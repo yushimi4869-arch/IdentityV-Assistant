@@ -352,6 +352,9 @@ impl EngineSupervisor {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if crate::child_session::runtime_info().in_child_session {
+            command.env("IVA_IN_CHILD_SESSION", "1");
+        }
         // Impersonation is a per-thread property and `RevertToSelf` does not always
         // clear it. Spawning from a fresh blocking-pool thread guarantees the engine
         // inherits this process's own token, which is what keeps engine integrity on

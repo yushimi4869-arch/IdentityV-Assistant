@@ -266,3 +266,28 @@ def test_select_season_tab_retries_text_when_point_lands_on_wrong_tab() -> None:
     assert selected.text.has("本周首次分享")
     assert _action_names(ui) == ["open_login_share_tab_point", "open_login_share_tab_text"]
 
+
+def test_share_mail_row_stamped_read_overrides_persistent_claim_all_button() -> None:
+    panel = SimpleNamespace(
+        text=build_snapshot(
+            (
+                OcrResult("分享奖励", 0.99, Rect(460, 422, 132, 38)),
+                OcrResult("已读", 0.99, Rect(725, 430, 148, 91)),
+                OcrResult("一键领取", 0.99, Rect(688, 857, 140, 45)),
+            )
+        )
+    )
+    assert LoginRoutineRunner._share_mail_state(panel.text) == "claimed"
+
+    # Another row's 已读 stamp must not mark an unread 分享奖励 row as claimed.
+    unread_panel = SimpleNamespace(
+        text=build_snapshot(
+            (
+                OcrResult("分享奖励", 0.99, Rect(460, 422, 132, 38)),
+                OcrResult("已读", 0.99, Rect(720, 549, 154, 93)),
+                OcrResult("一键领取", 0.99, Rect(688, 857, 140, 45)),
+            )
+        )
+    )
+    assert LoginRoutineRunner._share_mail_state(unread_panel.text) == "claimable"
+

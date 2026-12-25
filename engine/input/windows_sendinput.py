@@ -202,6 +202,9 @@ class WindowsSendInput(InputBackend):
         self._user32.GetSystemMetrics.restype = ctypes.c_int
         self._user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
         self._user32.ClientToScreen.restype = wintypes.BOOL
+        self._user32.ClipCursor.argtypes = [ctypes.POINTER(wintypes.RECT)]
+        self._user32.ClipCursor.restype = wintypes.BOOL
+        self.last_recenter_method = "none"
 
     def _send(self, item: _Input, require_foreground: bool = True) -> None:
         if require_foreground and self._expected_hwnd is not None:
@@ -253,6 +256,68 @@ class WindowsSendInput(InputBackend):
                 gate.record_turn_cap((dx, dy), (trimmed_x, trimmed_y))
                 dx, dy = trimmed_x, trimmed_y
         self._mouse(_MOUSE_MOVE, dx, dy)
+
+    def warp_mouse(self, point: Point) -> bool:
+        """Silently park the hardware cursor (SetCursorPos, no SendInput delta).
+
+        b55: the child RDP session leaves the game cursor free; when it sits away
+        from the client centre the game keeps steering the camera. SetCursorPos
+        does not synthesise raw mouse input, so recentring does not move the view.
+        """
+        try:
+            return bool(self._user32.SetCursorPos(int(point.x), int(point.y)))
+        except Exception:
+            return False
+
+    def recenter_cursor(self, point: Point, allow_synthetic: bool = True) -> str:
+        """b59: bring the OS cursor back to the client centre in a child RDP session.
+
+        Order:
+        1. ``SetCursorPos`` (silent, no raw delta);
+        2. temporary ``ClipCursor`` around ``point`` + a tiny relative wiggle
+           (the clamp snaps the cursor into the clip rect; only ~4px of raw
+           motion, far below the 20px turn step, so the camera barely moves);
+        3. optional ``SendInput`` absolute move (works in the child session for
+           UI clicks, but produces a large raw delta, so callers must opt in).
+        """
+        self.last_recenter_method = "failed"
+        px, py = int(point.x), int(point.y)
+        if self.warp_mouse(point):
+            self.last_recenter_method = "setcursorpos"
+            return "setcursorpos"
+        try:
+            rect = wintypes.RECT(px - 2, py - 2, px + 2, py + 2)
+            if self._user32.ClipCursor(ctypes.byref(rect)):
+                try:
+                    self._mouse(_MOUSE_MOVE, 1, 1, require_foreground=False)
+                    self._mouse(_MOUSE_MOVE, -1, -1, require_foreground=False)
+                finally:
+                    try:
+                        self._user32.ClipCursor(None)
+                    except Exception:
+                        pass
+                try:
+                    position = self.cursor_position()
+                    if abs(int(position.x) - px) <= 8 and abs(int(position.y) - py) <= 8:
+                        self.last_recenter_method = "clip"
+                        return "clip"
+                except Exception:
+                    pass
+        except Exception:
+            try:
+                self._user32.ClipCursor(None)
+            except Exception:
+                pass
+        if allow_synthetic:
+            try:
+                self.move_mouse(point)
+                position = self.cursor_position()
+                if abs(int(position.x) - px) <= 8 and abs(int(position.y) - py) <= 8:
+                    self.last_recenter_method = "sendinput_abs"
+                    return "sendinput_abs"
+            except Exception:
+                pass
+        return "failed"
 
     def cursor_position(self) -> Point:
         position = wintypes.POINT()

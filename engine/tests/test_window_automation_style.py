@@ -43,6 +43,26 @@ def test_window_manager_delegates_current_options_and_restoration():
     assert len(calls) == 5
 
 
+def test_child_session_env_forces_borderless_1920x1080_top_left_and_d006_opt_out(monkeypatch):
+    calls = []
+    manager = object.__new__(WindowsWindowManager)
+    manager.config = WindowConfig(resolution="1600x900", position="top_right", borderless_layout=False, always_on_top=False)
+    manager.current_hwnd = lambda: 42
+    manager._style_controller = SimpleNamespace(
+        apply=lambda hwnd, resolution, position, borderless=True, always_on_top=True: calls.append(
+            (hwnd, resolution, position, borderless, always_on_top)) or True,
+    )
+    monkeypatch.setenv("IVA_IN_CHILD_SESSION", "1")
+    monkeypatch.delenv("IVA_CHILD_SESSION_FORCE_BORDERLESS", raising=False)
+    assert manager.apply_automation_style()
+    monkeypatch.setenv("IVA_CHILD_SESSION_FORCE_BORDERLESS", "0")
+    assert manager.apply_automation_style()
+    assert calls == [
+        (42, "1920x1080", "top_left", True, False),
+        (42, "1600x900", "top_right", False, False),
+    ]
+
+
 @pytest.mark.parametrize("start_mode", ["diagnostic", "engine", "task"])
 def test_window_layout_requires_explicit_engine_or_task_start(start_mode: str) -> None:
     heartbeat = asyncio.Event()

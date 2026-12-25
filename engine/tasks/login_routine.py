@@ -350,8 +350,33 @@ class LoginRoutineRunner:
         return "unknown"
 
     @classmethod
+    def _share_mail_row_claimed(cls, text) -> bool:
+        """Return True when the mail list's 分享奖励 row itself is stamped 已读/已领取."""
+        items = getattr(text, "items", ()) or ()
+        share_rows = [
+            item for item in items
+            if item.confidence >= 0.55
+            and "分享奖励" in item.text
+            and item.bbox.left < 900
+        ]
+        if not share_rows:
+            return False
+        for row in share_rows:
+            for item in items:
+                if item.confidence < 0.55:
+                    continue
+                if not any(label in item.text for label in cls.SHARE_MAIL_CLAIMED_LABELS):
+                    continue
+                if item.bbox.left > row.bbox.left and abs(item.bbox.top - row.bbox.top) <= 60:
+                    return True
+        return False
+
+    @classmethod
     def _share_mail_state(cls, text) -> str:
         """Classify the share-reward mail entry as claimable / claimed / unknown."""
+        # The mail toolbar's 一键领取 stays visible even after 分享奖励 is read/claimed.
+        if cls._share_mail_row_claimed(text):
+            return "claimed"
         if text.has(*cls.SHARE_MAIL_CLAIMABLE_LABELS):
             return "claimable"
         if text.has(*cls.SHARE_MAIL_CLAIMED_LABELS):
@@ -369,6 +394,23 @@ class LoginRoutineRunner:
             if text.has(label)
         ]
         return ", ".join(matched) if matched else "无"
+
+    @staticmethod
+    def _save_share_diag(tag: str, frame: Any) -> None:
+        image = getattr(frame, "image", None)
+        if image is None or not hasattr(image, "shape"):
+            return
+        try:
+            import cv2
+
+            out_dir = Path(os.environ.get("LOCALAPPDATA", ".")) / "IdentityV-Assistant" / "logs" / "share_diag"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_path = out_dir / f"{tag}.png"
+            ok, buf = cv2.imencode(".png", image)
+            if ok:
+                out_path.write_bytes(buf.tobytes())
+        except Exception:
+            pass
 
     async def _share_log(self, level: str, message: str) -> None:
         log_fn = getattr(self.ui, "log", None)
@@ -445,6 +487,8 @@ class LoginRoutineRunner:
             frame = await self.ui.read() or frame
         card_state = self._share_card_state(frame.text)
         await log("info", f"分享奖励：卡片状态判定={card_state}；判定依据={self._basis_labels(frame.text)}")
+        if card_state == "unknown":
+            LoginRoutineRunner._save_share_diag("card_unknown", frame)
         if verify_status:
             if card_state == "claimed" and not claimed:
                 await log("info", "分享奖励：识别为已领取，跳过且不重复点击")
@@ -487,6 +531,8 @@ class LoginRoutineRunner:
             else:
                 mail_state = self._share_mail_state(panel.text)
                 await log("info", f"分享奖励：面板状态判定={mail_state}；判定依据={self._basis_labels(panel.text)}")
+                if mail_state == "unknown":
+                    LoginRoutineRunner._save_share_diag("panel_unknown", panel)
                 if mail_state == "claimed":
                     shared = True
                     await log("info", "分享奖励：邮件条目已是已领取，跳过且不重复点击")
@@ -511,6 +557,8 @@ class LoginRoutineRunner:
                             shared = True
                             break
                     if not shared:
+                        if panel is not None:
+                            LoginRoutineRunner._save_share_diag("panel_after", panel)
                         return RoutineResult(name, "failed", "分享奖励领取后状态未复核到已领取")
 
         if claimed or shared:

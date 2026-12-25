@@ -64,6 +64,13 @@ class StateMachine:
             self.states[self.current].enter(self.ctx)
             self._entered = True
 
+        # ★ 2026-12-24（b54 真机）：先处理会吞掉游戏输入的全局模态弹窗
+        #   （如「检测到您当前帧率过低，是否要降低画面精度？」）。
+        #   本拍若认出了弹窗就直接跳过状态更新，避免角色在弹窗背后空转/误判卡死。
+        dialog = getattr(self.ctx, "poll_blocking_dialog", None)
+        if callable(dialog) and dialog():
+            return self.current
+
         # ★ 全局检查：**本局是否已结束**（结算界面）。任何状态都可能撞上 ——
         #   状态机卡在等坐标/等样本时，游戏那边可能早就打完了（回放已复现该漏洞）。
         #   `Context.poll_settle` 里做了"便宜预筛（HUD 亮度）+ 节流"，所以每 tick 调也不贵。
@@ -131,6 +138,9 @@ class Context:
         self._percept = None
         self._settle_t = 0.0          # 「本局已结束」全局轮询的时间戳
         self._settle_last = False
+        # ★ 2026-12-24（b54 真机）：全局模态提示（低帧率弹窗）轮询状态。
+        self._dialog_poll_t = 0.0
+        self._lowfps_dialog_reader = None
         # ★ 2026-12-06（b25 · D006 可回退）：开图态预筛用的 `MapReader` 惰性单例。
         #   见 `poll_settle` / `config.SETTLE["poll_skip_map_open"]`：只读模板匹配
         #   （实测 1.79ms），比 1920×1080 全屏 CPU OCR（1.70~4.63s）便宜三个数量级。
@@ -306,6 +316,78 @@ class Context:
 
     # 「本局已结束」轮询间隔（秒）。全屏 OCR 贵，必须节流。
     SETTLE_POLL_SEC = 3.0
+
+    def poll_blocking_dialog(self):
+        """全局处理会吞输入的模态提示弹窗（当前：低帧率降画质提示）。
+
+        返回 True = 本拍认出了弹窗（已点击或等待按钮出现）→ 调用方跳过本拍状态更新。
+        仅在识别到标题关键词 + 精确「确定」时才点击（D008 不盲点）。
+        D006：config.GAME_DIALOG["enabled"/"low_fps_enabled"] 关闭即完全回退旧行为。
+        """
+        import time
+        try:
+            import config as _cfg
+            dcfg = dict(getattr(_cfg, "GAME_DIALOG", {}) or {})
+        except Exception:                        # noqa: BLE001
+            return False
+        if not bool(dcfg.get("enabled", False)) or not bool(dcfg.get("low_fps_enabled", False)):
+            return False
+        now = time.time()
+        interval = max(0.2, float(dcfg.get("poll_sec", 1.0) or 1.0))
+        if now - self._dialog_poll_t < interval:
+            return False
+        self._dialog_poll_t = now
+        frame = self.frame
+        if frame is None or not (hasattr(frame, "shape")
+                                 and int(getattr(frame, "ndim", 0) or 0) >= 2):
+            return False
+        reader = self._lowfps_dialog_reader
+        if reader is None:
+            from . import hud as _hud
+            reader = _hud.LowFpsDialogReader(
+                band=dcfg.get("low_fps_band"),
+                title_keys=dcfg.get("low_fps_title_keys"),
+                confirm=dcfg.get("confirm_text", "确定"))
+            self._lowfps_dialog_reader = reader
+        try:
+            r = reader.read(frame)
+        except Exception as exc:                 # noqa: BLE001
+            self.log("[弹窗] 低帧率弹窗识别异常（按无弹窗继续）：%s: %s"
+                     % (type(exc).__name__, exc))
+            return False
+        if not r.get("found"):
+            return False
+        pt = (r.get("buttons") or {}).get(reader.confirm)
+        if pt is None:
+            self.log("[弹窗] 认出「帧率过低」提示，但没读到「确定」→ 不盲点、暂不动作")
+            return True
+        # 先松开所有移动/转向输入，避免点击后角色带着旧按键乱跑。
+        try:
+            m = getattr(self, "motion", None)
+            if m is not None:
+                m.stop()
+        except Exception as exc:                 # noqa: BLE001
+            self.log("[弹窗] motion.stop 失败：%s: %s" % (type(exc).__name__, exc))
+        try:
+            inp = getattr(self, "inp", None)
+            rel = getattr(inp, "release_all", None)
+            if callable(rel):
+                rel()
+        except Exception as exc:                 # noqa: BLE001
+            self.log("[弹窗] inp.release_all 失败：%s: %s" % (type(exc).__name__, exc))
+        try:
+            self.inp.tap(pt[0], pt[1])
+        except Exception as exc:                 # noqa: BLE001
+            self.log("[弹窗] 点击「确定」失败：%s: %s" % (type(exc).__name__, exc))
+            return True
+        self.log("[弹窗] 检测到「帧率过低」提示 → 点「确定」降低画面精度 @(%d,%d)（OCR %.0fms）"
+                 % (pt[0], pt[1], float(r.get("ms", 0.0) or 0.0)))
+        if getattr(self, "stall", None) is not None:
+            try:
+                self.stall.reset()
+            except Exception:                    # noqa: BLE001
+                pass
+        return True
 
     def poll_settle(self):
         """全局「本局已结束吗」检查 —— 返回 True 表示当前帧是结算界面。

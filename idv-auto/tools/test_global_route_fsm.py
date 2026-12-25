@@ -7459,6 +7459,26 @@ class Fix140658CountdownAndChestNativeTests(unittest.TestCase):
         c2._raid_deadline_at = 500.0
         self.assertIs(c2.should_defer_threshold_evac(now=300.0), True)
 
+    def test_production_countdown_evac_margin_covers_extraction(self):
+        """b58：生产硬保底必须 ≥300s（实测完整撤离 3m17s~3m33s + 余量）。"""
+        gr = config.GLOBAL_ROUTE
+        hard = float(gr.get("raid_countdown_hard_evac_sec", 0.0) or 0.0)
+        thresh = float(gr.get("raid_countdown_threshold_evac_sec", 0.0) or 0.0)
+        self.assertGreaterEqual(hard, 300.0, "硬保底倒计时不足，达标局会跑到超时")
+        self.assertGreaterEqual(thresh, hard, "阈值撤离不应晚于硬保底")
+        # 用生产新值模拟：余 290s 就该硬保底切撤离（旧 210/165 不会触发）。
+        c, ctx = self._ctl(
+            raid_countdown_evac_enabled=True,
+            raid_countdown_threshold_evac_sec=thresh,
+            raid_countdown_hard_evac_sec=hard,
+            time_budget_sec=570.0)
+        c._started_at = 0.0
+        c._raid_deadline_at = 500.0
+        c.tick(ctx, 210.0, lambda *a, **kw: True,
+               ready={"motion": True, "nav_map": True})
+        self.assertTrue(c._evac_mode)
+        self.assertEqual(c._evac_reason, "raid_countdown")
+
     def test_chest_native_triggers_on_stuck_replan_and_d006(self):
         c, ctx = self._ctl(chest_native_nav_enabled=True,
                            chest_native_trigger_replans=2,
@@ -17107,6 +17127,75 @@ class B49IndoorBlindSweepTests(unittest.TestCase):
         self.assertIsNone(c._blind_sweep)
         self.assertEqual(c.phase, STUCK_3D_ESCAPE, "D006 关 → 逐字节旧 STUCK_3D_ESCAPE")
         self.assertFalse(any("盲扫脱困" in s for s in act.labels + ctx.logs))
+
+
+class B60OutdoorDetourHardeningTests(unittest.TestCase):
+    """b60：室外返程绕行防 cross↔drop 乒乓、南向 max_y 封顶、贴北界直转 cross。"""
+
+    def _ctl(self, **overrides):
+        from core.global_route import GlobalRouteController
+        cfg = dict(config.GLOBAL_ROUTE)
+        cfg.update(overrides)
+        logs = []
+        c = GlobalRouteController(cfg=cfg, log=logs.append)
+        c._exit_outdoor_start_y = 540.0
+        return c, logs
+
+    def test_drop_blocked_does_not_ping_pong_with_cross_bypass(self):
+        c, logs = self._ctl(
+            exit_outdoor_detour_bypass_px=120.0,
+            exit_outdoor_detour_drop_clear_px=40.0,
+            exit_outdoor_detour_drop_max_retries=2,
+            exit_outdoor_detour_max_y=720.0,
+        )
+        c._od_detour_state = "drop"
+        c._od_detour_origin = (1189.0, 540.0)
+        c._od_detour_dir = -1.0
+        c._od_detour_goal_x = 909.0
+        c._od_detour_goal_y = 370.0
+        # drop stalled at (985, 631) where ox-x = 204 >= 120
+        c._od_detour_update((985.0, 631.0))
+        c._od_detour_update((985.0, 631.0))
+        out = c._od_detour_update((985.0, 631.0))
+        self.assertEqual(out[2], "b47绕行·横穿")
+        self.assertTrue(c._od_detour_drop_blocked)
+        # stalling again at the SAME x must NOT shortcut straight back to drop
+        c._od_detour_update((985.0, 631.0))
+        c._od_detour_update((985.0, 631.0))
+        out2 = c._od_detour_update((985.0, 631.0))
+        self.assertNotEqual(out2[2], "b47绕行·回落")
+
+    def test_southbound_flip_respects_max_y_cap(self):
+        c, _logs = self._ctl(
+            exit_outdoor_detour_lift_px=170.0,
+            exit_outdoor_detour_max_y=720.0,
+        )
+        c._od_detour_state = "lift"
+        c._od_detour_origin = (1189.0, 650.0)
+        c._od_detour_dir = -1.0
+        c._od_detour_goal_y = 480.0
+        c._od_detour_update((1189.0, 650.0))
+        c._od_detour_update((1189.0, 650.0))
+        c._od_detour_update((1189.0, 650.0))
+        self.assertEqual(c._od_detour_dir, 1.0)
+        self.assertLessEqual(c._od_detour_goal_y, 720.0)
+
+    def test_north_edge_lift_stall_transitions_directly_to_cross(self):
+        c, logs = self._ctl(
+            exit_outdoor_detour_min_y=230.0,
+        )
+        c._od_detour_state = "lift"
+        c._od_detour_origin = (1189.0, 420.0)
+        c._od_detour_dir = -1.0
+        c._od_detour_goal_y = 230.0
+        c._od_detour_goal_x = 909.0
+        c._od_detour_update((1189.0, 245.0))
+        c._od_detour_update((1189.0, 245.0))
+        out = c._od_detour_update((1189.0, 245.0))
+        self.assertEqual(c._od_detour_dir, -1.0)
+        self.assertEqual(c._od_detour_state, "cross")
+        self.assertEqual(out[2], "b47绕行·横穿")
+        self.assertTrue(any("贴北界" in s for s in logs), logs)
 
 
 if __name__ == "__main__":

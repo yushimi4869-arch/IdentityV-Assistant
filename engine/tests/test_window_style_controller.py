@@ -311,3 +311,15 @@ def test_already_borderless_window_at_the_requested_placement_is_left_alone():
     assert controller(native).apply(7, "1920x1080", "center", True, False)
     assert native.mutations == []
 
+
+def test_borderless_false_skips_framed_resize_when_outer_exceeds_work_area():
+    """Framed 1920x1080 on a 1920x1080 screen exceeds max-track and clamps to 1920x1061."""
+
+    native = FakeWin32()
+    native.work = (0, 0, 1920, 1080)
+    native.frame = (16, 39)
+    native.rect = (293, 165, 293 + 1334 + 16, 165 + 750 + 39)
+
+    assert not controller(native).apply(7, "1920x1080", "top_left", False, False)
+    assert native.mutations == []
+

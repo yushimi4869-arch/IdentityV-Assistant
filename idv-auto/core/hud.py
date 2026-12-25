@@ -2900,7 +2900,7 @@ PORTAL_BAND = dict(hue=(95, 135), sat_min=100, val_min=150)
 #   于是 ALIGN 判丢门 → SEEK 11 步扫空 → 交还 Explore 在准备房死循环。
 #   回放 24 帧真正不在视野的 seek 帧（022~045）：wide 读全部 found=False（最大 76px，≪3000），
 #   左缘 ESC/G/Y 灰色图标不命中蓝色带 → 无新增误检。
-PORTAL_ROI = (0, 150, 1700, 900)        # (x1, y1, x2, y2)：前向区域，避开顶/底 HUD（b50 含左缘）
+PORTAL_ROI = (0, 150, 1920, 900)        # (x1, y1, x2, y2)：前向区域，避开顶/底 HUD（b50 含左缘；b53 含右缘 1920）
 PORTAL_MIN_AREA = 3000                  # 最大连通域面积下限（空档 (39, 6875) 内取 3000）
 CROSSHAIR_XY = (960, 540)               # 准心 = 屏幕正中（实测：白横线中点 x=960 / y=540）
 
@@ -3106,6 +3106,63 @@ class BagEmptyDialogReader:
             for name in ("确定", "取消"):
                 if it["text"].strip() == name:
                     out["buttons"][name] = (int(round(it["cx"])), int(round(it["cy"])))
+        return out
+
+
+# ==================== 低帧率提示弹窗（2026-12-24 b54 真机新增） ====================
+# 真机首局截图（1920×1080）：
+#   左侧中部（x≈0..550, y≈330..550）弹出：
+#     「检测到您当前帧率过低，是否要降低画面精度？」
+#     「部分配置于更换场景后生效」
+#     按钮「取消」@(126,522)、「确定」@(386,521)
+# 模态弹窗会吞掉地图/移动输入；必须读全标题关键词 + 精确「确定」才允许点击。
+LOW_FPS_DIALOG_BAND = (0, 250, 650, 650)
+LOW_FPS_DIALOG_TITLE_KEYS = ("帧率过低", "降低画面精度")
+
+
+class LowFpsDialogReader:
+    """认出「检测到您当前帧率过低」模态弹窗，并给出「确定」点击点。"""
+
+    BAND = LOW_FPS_DIALOG_BAND
+    TITLE_KEYS = LOW_FPS_DIALOG_TITLE_KEYS
+
+    def __init__(self, band=None, title_keys=None, confirm="确定"):
+        self.band = tuple(band or self.BAND)
+        self.title_keys = tuple(title_keys or self.TITLE_KEYS)
+        self.confirm = str(confirm or "确定")
+
+    def read(self, img):
+        out = {"found": False, "title": "", "buttons": {}, "items": [], "ms": 0.0}
+        if img is None or not hasattr(img, "shape") or int(getattr(img, "ndim", 0) or 0) < 2:
+            return out
+        h, w = img.shape[:2]
+        x1, y1, x2, y2 = self.band
+        x1, y1 = max(0, min(int(x1), w - 1)), max(0, min(int(y1), h - 1))
+        x2, y2 = max(x1 + 1, min(int(x2), w)), max(y1 + 1, min(int(y2), h))
+        if (x2 - x1) < 32 or (y2 - y1) < 32:
+            return out
+        t0 = time.perf_counter()
+        try:
+            res, _ = get_ocr(OCR_PANEL)(np.ascontiguousarray(img[y1:y2, x1:x2]))
+        except Exception:                       # noqa: BLE001
+            return out                          # OCR 挂了按没认出来，不发点击
+        out["ms"] = (time.perf_counter() - t0) * 1000.0
+        for r in (res or []):
+            box = r[0]
+            xs = [p[0] for p in box]
+            ys = [p[1] for p in box]
+            out["items"].append({"text": str(r[1] or ""),
+                                 "cx": sum(xs) / 4.0 + x1,
+                                 "cy": sum(ys) / 4.0 + y1})
+        blob = " ".join(it["text"] for it in out["items"]).replace(" ", "")
+        if not any(k in blob for k in self.title_keys):
+            return out                          # 标题没读到就不认，防误点别的弹窗
+        out["found"] = True
+        out["title"] = blob
+        for it in out["items"]:
+            if it["text"].strip() == self.confirm:
+                out["buttons"][self.confirm] = (
+                    int(round(it["cx"])), int(round(it["cy"])))
         return out
 
 

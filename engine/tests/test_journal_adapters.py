@@ -236,3 +236,33 @@ def test_input_ensure_foreground_restores_and_fails_loudly() -> None:
         guard={"enabled": False})
     with pytest.raises(ForegroundLostError):
         disabled.ensure_foreground()
+
+
+def test_recenter_cursor_reads_idv_auto_config_when_engine_config_shadows(monkeypatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    fake_engine_cfg = SimpleNamespace()  # no PC_MOTION, mirrors IVA engine config package
+    fake_idv_cfg = SimpleNamespace(
+        PC_MOTION={
+            "cursor_park_enabled": False,
+            "cursor_recenter_enabled": True,
+            "cursor_recenter_allow_sendinput_fallback": True,
+            "cursor_park_x": 960,
+            "cursor_park_y": 540,
+        }
+    )
+    monkeypatch.setitem(sys.modules, "config", fake_engine_cfg)
+    monkeypatch.setitem(sys.modules, "idv_auto.config", fake_idv_cfg)
+
+    adapter, controller, _ = make_input(sleep=lambda _s: None)
+    called: list[tuple[int, int, bool]] = []
+
+    def fake_recenter(point, allow_synthetic=True):
+        called.append((point.x, point.y, allow_synthetic))
+        return "clip"
+
+    controller.backend.recenter_cursor = fake_recenter
+    assert adapter.recenter_cursor(allow_synthetic=False) is True
+    assert adapter.last_recenter_method == "clip"
+    assert called == [(1060, 590, False)]

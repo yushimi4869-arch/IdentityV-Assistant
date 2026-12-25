@@ -364,25 +364,64 @@ class RealSampleTests(unittest.TestCase):
                 self.assertGreater(second["nav_score"], 0.99)
                 self.assertEqual(verify.tick(ctx)["status"], "complete")
 
-    def test_overview_view_cannot_confirm_entry_even_with_player(self):
-        """**全览视图不能确认进楼**，即使它读出了玩家标记。
+    def test_indoor_overview_with_panel_and_no_anchor_confirms_entry(self):
+        """★ b57：室内全览 + 玩家金盘 + 室内独有「导航至出口」+ 无室外锚 = 进楼阳性。
 
-        ⚠️ 2026-10-01 **重写**：原断言是 `assertIsNone(read(frame)["player"])`
-           （"全览不画玩家"）—— 那个前提**已被实测推翻**：全览**画**玩家标记，
-           只是缩到约 0.4×（area 101 vs 我的位置 517~655），
-           旧代码是用 `min_area=400` 把它滤掉才显得"读不到"。
-           （回归根因：`MapReader.read()` 曾把 `out["player"]` 永远写成 None。）
-           ⇒ 现在守住这条边界的是**显式视图门**（`view != "myloc"` ⇒ unknown），
-             所以本测试改为断言"有 player 也仍然 unknown"，比原来更强。
+        b56 真机 20:02 实证：门开后迈进 1.4s 人已进屋，开图默认停在全览
+        （`pngshots/map_f9/map_overview.png` 即同形态：view=fullview、金盘 area=101、
+        出口按钮命中、室外锚不命中）；旧判据只认 myloc ⇒ 连续 unknown 超时。
         """
-        rel = "pngshots/map_f9/map_overview.png"
-        frame = image(rel)
-        self.assertTrue(MapPanelReader().read(frame)["found"])
-        data = MapReader().read(frame)
-        self.assertEqual(data["view"], "fullview")
-        self.assertIsNotNone(data["player"])      # 全览**会**读出玩家标记
-        ctx = Context([frame.copy(), frame.copy()])
+        frame = image("pngshots/map_f9/map_overview.png")
+        ctx = Context([frame.copy(), frame.copy(),
+                       image("logs/evac_probe/map_01.png")])
         verify = EntryVerifier()
+        verify.begin(ctx)
+        first = verify.tick(ctx)
+        self.assertEqual(first["status"], "unknown")
+        self.assertEqual(first["view"], "fullview")
+        self.assertTrue(first["fullview_accepted"])
+        self.assertEqual(first["positive_count"], 1)
+        second = verify.tick(ctx)
+        self.assertEqual(second["status"], "await_close")
+        self.assertTrue(second["fullview_accepted"])
+        final = verify.tick(ctx)
+        self.assertEqual(final["status"], "complete")
+        self.assertTrue(final["entered"])
+
+    def test_fullview_without_panel_or_with_outdoor_anchor_stays_unknown(self):
+        """★ b57 边界：全览若没有「导航至出口」或仍认出室外锚 → 绝不确认进楼。"""
+        frame = image("pngshots/map_f9/map_overview.png")
+
+        class Landmark:
+            def __init__(self, found):
+                self.found = found
+
+            def read(self, frame, data=None, pin=None):
+                return {"found": self.found, "score": 0.93 if self.found else 0.10}
+
+        for nav_found, anchor_found, rel in (
+                (False, False, "全览无出口按钮"),
+                (True, True, "全览仍有室外锚")):
+            with self.subTest(case=rel):
+                ctx = Context()
+                ctx.frames = [frame.copy()]
+                ctx.nav_found = nav_found
+                verify = EntryVerifier(panel_reader=Panel(ctx),
+                                       accept_fullview=True,
+                                       landmark_reader=Landmark(anchor_found))
+                verify.begin(ctx)
+                result = verify.tick(ctx)
+                self.assertEqual(result["status"], "unknown")
+                self.assertFalse(result["fullview_accepted"])
+                self.assertEqual(result["positive_count"], 0)
+                self.assertFalse(result["entered"])
+
+    def test_overview_rejected_when_fullview_switch_off(self):
+        """D006：`verify_accept_fullview=False` ⇒ 退回 b56 只认 myloc 的旧行为。"""
+        frame = image("pngshots/map_f9/map_overview.png")
+        ctx = Context()
+        ctx.frames = [frame.copy(), frame.copy()]
+        verify = EntryVerifier(accept_fullview=False)
         verify.begin(ctx)
         for _ in range(2):
             result = verify.tick(ctx)

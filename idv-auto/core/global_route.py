@@ -1431,6 +1431,12 @@ class GlobalRouteController:
             c.get("exit_outdoor_detour_bypass_px", 120.0) or 0.0)
         self.exit_outdoor_detour_min_y = float(
             c.get("exit_outdoor_detour_min_y", 230.0) or 0.0)
+        self.exit_outdoor_detour_max_y = float(
+            c.get("exit_outdoor_detour_max_y", 720.0) or 0.0)
+        self.exit_outdoor_detour_drop_clear_px = float(
+            c.get("exit_outdoor_detour_drop_clear_px", 40.0) or 0.0)
+        self.exit_outdoor_detour_drop_max_retries = max(
+            0, int(c.get("exit_outdoor_detour_drop_max_retries", 3) or 0))
         # ★ 2026-12-16 b39（全部 D006 可回退）：99% 稳定与满目标剩余配置读取。
         self.exit_safebox_loot_keep_trying_enabled = bool(
             c.get("exit_safebox_loot_keep_trying_enabled", True))
@@ -1923,6 +1929,9 @@ class GlobalRouteController:
         self._od_detour_stall_n = 0         # 绕行各阶段连续零位移拍数
         self._od_detour_ticks = 0           # 本轮绕行已走拍数
         self._od_detour_flips = 0           # 抬升撞墙翻向次数（≤1）
+        self._od_detour_drop_blocked = False  # b60: drop 被挡切回 cross 后的防乒乓锁
+        self._od_detour_drop_retry_x = 0.0    # b60: drop 被挡瞬间的 x（须再西移 ≥ clear_px）
+        self._od_detour_drop_retries = 0      # b60: drop 被挡重试次数
 
     @property
     def map_open(self):
@@ -7201,6 +7210,9 @@ class GlobalRouteController:
             self._od_detour_goal_x = x - self.exit_outdoor_detour_span_px
             self._od_detour_ticks = 0
             self._od_detour_flips = 0
+            self._od_detour_drop_blocked = False
+            self._od_detour_drop_retry_x = 0.0
+            self._od_detour_drop_retries = 0
             self._od_detour_stall_n = 0
             self._od_detour_stuck = 0
             self._od_detour_last_pos = None
@@ -7227,10 +7239,27 @@ class GlobalRouteController:
                     self._od_detour_stall_n = 0
                     continue
                 if self._od_detour_move_stalled((x, y)):
+                    if (self._od_detour_dir < 0 and self.exit_outdoor_detour_min_y > 0
+                            and y <= self.exit_outdoor_detour_min_y + 30.0):
+                        # b60: already at the north edge -> don't flip all the way south.
+                        self._od_detour_state = st = "cross"
+                        self._od_detour_stall_n = 0
+                        if self.log:
+                            self.log("[GlobalRoute] b47 绕行抬升已贴北界（y≈%.0f）→ 直接向西横穿"
+                                     % y)
+                        continue
                     if self._od_detour_flips < 1:
                         self._od_detour_flips += 1
                         self._od_detour_dir = -self._od_detour_dir
                         self._od_detour_goal_y = oy + self._od_detour_dir * lift
+                        if (self.exit_outdoor_detour_max_y > 0
+                                and self._od_detour_dir > 0):
+                            self._od_detour_goal_y = min(self._od_detour_goal_y,
+                                                         self.exit_outdoor_detour_max_y)
+                        elif (self.exit_outdoor_detour_min_y > 0
+                                and self._od_detour_dir < 0):
+                            self._od_detour_goal_y = max(self._od_detour_goal_y,
+                                                         self.exit_outdoor_detour_min_y)
                         self._od_detour_stall_n = 0
                         if self.log:
                             self.log("[GlobalRoute] b47 绕行抬升被挡 → 反向向%s抬升到 y≈%.0f"
@@ -7248,26 +7277,49 @@ class GlobalRouteController:
             if st == "cross":
                 if x <= self._od_detour_goal_x:
                     self._od_detour_state = st = "drop"
+                    self._od_detour_drop_blocked = False
                     self._od_detour_stall_n = 0
                     continue
                 if self._od_detour_move_stalled((x, y)):
+                    drop_cleared = (
+                        (not self._od_detour_drop_blocked)
+                        or self.exit_outdoor_detour_drop_clear_px <= 0.0
+                        or (self._od_detour_drop_retry_x - x)
+                        >= self.exit_outdoor_detour_drop_clear_px
+                    )
                     if (self.exit_outdoor_detour_bypass_px > 0
-                            and (ox - x) >= self.exit_outdoor_detour_bypass_px):
-                        # ★ b48：已向西跨过 bypass_px（撞到的是左侧围墙，树已绕过去）
-                        #   → 不再往上抬（b47 第 3 局抬到 y≈160 被地图上沿裁掉玩家圆点），
-                        #   直接转「回落」回中线。
+                            and (ox - x) >= self.exit_outdoor_detour_bypass_px
+                            and drop_cleared):
+                        # ★ b48/b60：已向西跨过 bypass_px 且若刚从 drop 退回已继续西移 ≥ clear_px
+                        #   → 直接转「回落」回中线，杜绝 cross↔drop 乒乓。
                         self._od_detour_state = st = "drop"
+                        self._od_detour_drop_blocked = False
                         self._od_detour_stall_n = 0
                         if self.log:
                             self.log("[GlobalRoute] b47 绕行横穿被挡（已西移 %.0fpx ≥ %.0f）"
                                      "→ 已绕过挡路物，直接回落" % (ox - x,
                                                             self.exit_outdoor_detour_bypass_px))
                         continue
+                    prev_goal_y = self._od_detour_goal_y
                     self._od_detour_goal_y += self._od_detour_dir * 80.0
                     if (self.exit_outdoor_detour_min_y > 0
                             and self._od_detour_dir < 0):
                         self._od_detour_goal_y = max(self._od_detour_goal_y,
                                                      self.exit_outdoor_detour_min_y)
+                    if (self.exit_outdoor_detour_max_y > 0
+                            and self._od_detour_dir > 0):
+                        self._od_detour_goal_y = min(self._od_detour_goal_y,
+                                                     self.exit_outdoor_detour_max_y)
+                    if (self._od_detour_drop_blocked and not drop_cleared
+                            and abs(self._od_detour_goal_y - prev_goal_y) < 1.0):
+                        if self.log:
+                            self.log("[GlobalRoute] b47 绕行横穿与回落均贴边受阻（@(%.0f,%.0f)）"
+                                     "→ 停绕，回原直走逻辑" % (x, y))
+                        self._od_detour_state = ""
+                        self._od_detour_drop_blocked = False
+                        self._od_detour_last_pos = (x, y)
+                        self._od_detour_stuck = 0
+                        return None
                     self._od_detour_state = st = "lift"
                     self._od_detour_stall_n = 0
                     if self.log:
@@ -7284,12 +7336,27 @@ class GlobalRouteController:
                         self.log("[GlobalRoute] b47 绕行完成（屏幕 @(%.0f,%.0f)）→ 恢复直走返程"
                                  % (x, y))
                     self._od_detour_state = ""
+                    self._od_detour_drop_blocked = False
                     self._od_detour_last_pos = (x, y)
                     self._od_detour_stuck = 0
                     return None
                 if self._od_detour_move_stalled((x, y)):
-                    # ★ 回落时又撞到树的西缘（实测树区在屏幕 x≈959 处仍占到 y≈486）→
-                    # 继续向西横穿 80px 再回落。
+                    self._od_detour_drop_retries += 1
+                    if (self.exit_outdoor_detour_drop_max_retries > 0
+                            and self._od_detour_drop_retries
+                            > self.exit_outdoor_detour_drop_max_retries):
+                        if self.log:
+                            self.log("[GlobalRoute] b47 绕行回落被挡超过 %d 次（@(%.0f,%.0f)）"
+                                     "→ 停绕，回原直走逻辑"
+                                     % (self.exit_outdoor_detour_drop_max_retries, x, y))
+                        self._od_detour_state = ""
+                        self._od_detour_drop_blocked = False
+                        self._od_detour_last_pos = (x, y)
+                        self._od_detour_stuck = 0
+                        return None
+                    # ★ 回落时又撞到树的西缘 → 标记 drop_blocked 防止 cross↔drop 乒乓。
+                    self._od_detour_drop_blocked = True
+                    self._od_detour_drop_retry_x = x
                     self._od_detour_goal_x -= 80.0
                     self._od_detour_state = st = "cross"
                     self._od_detour_stall_n = 0

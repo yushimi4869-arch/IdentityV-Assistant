@@ -1973,6 +1973,24 @@ class EnterGate(_Base):
         self._last_turn_off = None
         # ★ b50 P0-3：转向实测遥测的"每条命令只打一次"签名（每局复位）。
         self._b50_tele_sig = None
+        # ★ b53 P0-1/P0-2：开场镜头稳定闸 + 扫视帧差核验（每局复位）。
+        self._seek_stable_ok = False        # 本局已过「开场镜头稳定」闸（之后不再等）
+        self._stable_t0 = 0.0               # 「画面还在动」连续等待起点（等稳上限计时）
+        self._align_stable_skip = False     # 旧 b53 兼容字段；b54 不再因超时永久跳过
+        self._seek_dead_streak = 0          # 扫视后画面零变化的连续步数
+        self._seek_unlock_retries = 0       # 死通道「换向 + 等待重扫」已重试次数
+        self._seek_sig_before = None        # 上一步扫视发令前的缩略图（帧差核验基准）
+        self._seek_last_deg = 0.0           # 上一步扫视发出的转角（仅日志）
+        # ★ b54 P0（2026-12-24）：无输入镜头漂移守卫。
+        #   真机 prep_diag 实证：进入准备房后脚本未发任何转向，蓝门却在画面里连续
+        #   整圈扫过（x 1118→1011→…→45→消失，再 1714→1205→…）。旧 b53 先 `if found`
+        #   后等稳，首帧就切 ALIGN；ALIGN 等稳 5s 超时又把 `_align_stable_skip` 永久
+        #   置 True，拿运动中的画面算偏差，整局迷失。b54 改为：先等稳/复位输入再读门，
+        #   超时不永久放行；持续漂移有界退出；门面积过小不做候选；读数两帧不一致拒绝。
+        self._drift_reset_t = 0.0           # 本次漂移等待里最近一次复位输入的 now
+        self._cam_drift_detected = False    # 本局是否已记录过「无输入持续漂移」
+        self._guard_probed = False          # 本拍等稳探针是否真的抓过第二帧
+        self._last_probe_t = 0.0
         # ★ b38：穿门单向锁每局/每段 WALK 复位。
         self._reset_walk_commit()
         # ★ 2026-12-05 夜（b17）：交接**双确认**的计数（enter 复位）。
@@ -2056,6 +2074,245 @@ class EnterGate(_Base):
         if msg != self._last_msg:
             self._last_msg = msg
             ctx.log("[对准大门] " + msg)
+
+    # --------------------------------------------------------------- b53
+    @staticmethod
+    def _frame_sig(frame):
+        """★ b53：把一帧压成 64×36 灰度模糊缩略图（float32 ndarray）；不可用 → None。
+
+        不可用（离线桩 `object()`/None/Mock/小图）一律 None ⇒ 所有 b53 新逻辑自动跳过，
+        既有单测零受影响。
+        """
+        try:
+            import cv2
+            import numpy as np
+            if frame is None or not hasattr(frame, "shape"):
+                return None
+            shp = tuple(int(v) for v in frame.shape)
+            if len(shp) < 2 or shp[0] < 108 or shp[1] < 192:
+                return None
+            g = frame if len(shp) == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            sm = cv2.resize(g, (64, 36), interpolation=cv2.INTER_AREA).astype(np.float32)
+            return cv2.GaussianBlur(sm, (3, 3), 0)
+        except Exception:                      # noqa: BLE001
+            return None
+
+    @staticmethod
+    def _sig_corr(a, b):
+        """两个缩略图的零均值归一化相关 [-1,1]；退化（全平/空）→ 1.0（视为没动）。"""
+        try:
+            import numpy as np
+            fa = a.ravel().astype(np.float64)
+            fb = b.ravel().astype(np.float64)
+            fa = fa - fa.mean()
+            fb = fb - fb.mean()
+            den = float(np.sqrt(float((fa * fa).sum()) * float((fb * fb).sum())))
+            if den <= 1e-9:
+                return 1.0
+            return float((fa * fb).sum() / den)
+        except Exception:                      # noqa: BLE001
+            return 1.0
+
+    def _probe_frames_moving(self, ctx, c):
+        """★ b53：抓两帧（间隔 `entry_stable_gap_sec`）比缩略图相关。
+
+        返回 `(moving, corr)`：`moving=None` ⇒ 无可用帧（不判断、照常往下走）；
+        `True` ⇒ 画面还在动；`False` ⇒ 已静止。阈值按 b52/b49 prep_diag 实测：
+        静止对 0.92~0.998、转动/滑移对 ≤0.83 ⇒ `entry_stable_corr=0.90` 居中。
+        """
+        sig0 = self._frame_sig(getattr(ctx, "frame", None))
+        if sig0 is None:
+            return None, None
+        gap = max(0.05, float(c.get("entry_stable_gap_sec", 0.20) or 0.20))
+        time.sleep(gap)
+        if callable(getattr(ctx, "grab", None)):
+            try:
+                ctx.grab()
+            except Exception:                  # noqa: BLE001
+                return None, None
+        sig1 = self._frame_sig(getattr(ctx, "frame", None))
+        if sig1 is None:
+            return None, None
+        corr = self._sig_corr(sig0, sig1)
+        thr = float(c.get("entry_stable_corr", 0.90) or 0.90)
+        return (corr < thr), corr
+
+    def _wait_scene_stable(self, ctx, c, now, tag):
+        """★ b53 P0-1：开场镜头滑入（约 3~4s）/转场期间画面在动 ⇒ 先不发转向，等稳。
+
+        返回 `"stable"`（已稳，`ctx.frame` 是刚抓的新帧）/ `"moving"`（还在动，本拍别做事）/
+        `"skip"`（无可用帧 ⇒ 调用方照常往下走）/ `"timeout"`（等满
+        `entry_stable_max_wait_sec` 仍动 ⇒ 记一行日志后放行，有界）。
+        """
+        moving, corr = self._probe_frames_moving(ctx, c)
+        if moving is None:
+            return "skip"
+        if not moving:
+            if self._stable_t0 > 0.0:
+                _w = max(0.0, float(now) - float(self._stable_t0))
+                ctx.log("[对准大门] 镜头已稳（corr=%.3f，等了 %.1fs）→ 继续（%s）"
+                        % (corr, _w, tag))
+            self._stable_t0 = 0.0
+            return "stable"
+        if self._stable_t0 <= 0.0:
+            self._stable_t0 = float(now)
+            self._last_msg = ""                # 允许本轮等稳重新打一行提示
+        waited = max(0.0, float(now) - float(self._stable_t0))
+        max_wait = float(c.get("entry_stable_max_wait_sec", 5.0) or 0.0)
+        if max_wait > 0.0 and waited >= max_wait:
+            ctx.log("[对准大门] 等镜头稳定超时 %.1fs（corr=%.3f）→ 照常开始（有界）"
+                    % (waited, corr))
+            self._stable_t0 = 0.0
+            return "timeout"
+        self._note(ctx, "镜头还在动（开场镜头滑入/转场中）→ 先不发转向，等稳（%s）" % tag)
+        return "moving"
+
+    # --------------------------------------------------------------- b54
+    def _reset_camera_inputs(self, ctx, reason):
+        """★ b54：释放所有按键/鼠标并确保相对鼠标为 false（软调用，幂等）。
+
+        真机 b53 四连败时准备房镜头无输入连续整圈自转；b54 在检测到运动时
+        先尝试清掉可能残留的输入通道状态，再继续等稳。任何失败都只记日志不抛。
+        """
+        m = getattr(ctx, "motion", None)
+        stop = getattr(m, "stop", None)
+        if callable(stop):
+            try:
+                stop()
+            except Exception as exc:               # noqa: BLE001
+                try:
+                    ctx.log("[对准大门] 漂移复位 motion.stop 失败：%s: %s"
+                            % (type(exc).__name__, exc))
+                except Exception:                  # noqa: BLE001
+                    pass
+        inp = getattr(ctx, "inp", None)
+        release_all = getattr(inp, "release_all", None)
+        if callable(release_all):
+            try:
+                release_all()
+            except Exception as exc:               # noqa: BLE001
+                try:
+                    ctx.log("[对准大门] 漂移复位 inp.release_all 失败：%s: %s"
+                            % (type(exc).__name__, exc))
+                except Exception:                  # noqa: BLE001
+                    pass
+        _rel_mouse_set(ctx, False, reason)
+        # ★ b55/b59：把光标移回屏幕中心（优先 SetCursorPos 静默；分身子会话被拒时
+        #   改走临时 ClipCursor 夹回中心，仅 ~4px 原始位移，不反向带偏镜头）。
+        #   真机 b54f 19:05~19:11 的“无输入漂移”实锤：光标停在屏幕右侧边缘，
+        #   游戏按光标相对中心的偏移持续带偏镜头。复位后等稳闸才有机会通过。
+        pm = dict(getattr(config, "PC_MOTION", {}) or {})
+        want_park = bool(pm.get("cursor_park_enabled", False))
+        want_recenter = bool(pm.get("cursor_recenter_enabled", False))
+        if want_park or want_recenter:
+            park = getattr(inp, "park_cursor", None)
+            if callable(park):
+                try:
+                    ok = bool(park())
+                except Exception as exc:       # noqa: BLE001
+                    ok = False
+                    try:
+                        ctx.log("[对准大门] 光标居中复位异常：%s: %s"
+                                % (type(exc).__name__, exc))
+                    except Exception:          # noqa: BLE001
+                        pass
+                now_p = time.monotonic()
+                last_p = float(getattr(self, "_cursor_park_log_t", 0.0) or 0.0)
+                if (not ok) or (now_p - last_p) >= 5.0:
+                    self._cursor_park_log_t = now_p
+                    method = str(getattr(inp, "last_recenter_method", "none") or "none")
+                    try:
+                        ctx.log("[对准大门] 光标居中复位%s（%s，方法=%s）"
+                                % ("成功" if ok else "失败：SetCursorPos/ClipCursor 均被拒",
+                                   reason, method))
+                    except Exception:          # noqa: BLE001
+                        pass
+
+    def _gate_scene_stable(self, ctx, c, now, tag, after_turn=False):
+        """★ b54：镜头稳定/无输入漂移守卫（替换 b53 在 SEEK 里「先 found 后等稳」）。
+
+        返回：
+          `"ok"`    已稳定（或探针不可用）→ 调用方可读门；
+          `"wait"`  画面还在动/持续漂移 → 本拍什么都不做，先等；
+          `"abort"` 持续漂移超过 `camera_drift_timeout_sec` → 有界交还 Explore。
+
+        与 b53 的区别：
+          1. 由调用方在读门/切 ALIGN **之前**调用，首帧 `found` 也必须先过闸；
+          2. `entry_stable_max_wait_sec` 超时不再「照常开始」，更不记永久 skip；
+             先复位输入并继续等稳，持续漂移才在 `camera_drift_timeout_sec` 退出；
+          3. `self._guard_probed=True` 表示本拍真的抓过第二帧，调用方可做读数一致性比较；
+          4. D006：`camera_guard_enabled=False` 退回 b53 `_wait_scene_stable` 旧语义。
+        """
+        if not bool(c.get("entry_stable_enabled", False)):
+            return "ok"
+        legacy = not bool(c.get("camera_guard_enabled", False))
+        if legacy:
+            if tag == "align" and self._align_stable_skip:
+                return "ok"
+            st = self._wait_scene_stable(ctx, c, now, tag)
+            if st == "skip":
+                return "ok"
+            if st == "stable":
+                return "ok"
+            if st == "moving":
+                return "wait"
+            # timeout：旧 b53 有界放行；ALIGN 记一次永久跳过（仅 legacy）
+            if tag == "align":
+                self._align_stable_skip = True
+            return "ok"
+
+        self._guard_probed = False
+        moving, corr = self._probe_frames_moving(ctx, c)
+        if moving is None:
+            return "ok"
+        self._guard_probed = True
+        self._last_probe_t = float(now)
+        if not moving:
+            if self._stable_t0 > 0.0:
+                waited = max(0.0, float(now) - float(self._stable_t0))
+                ctx.log("[对准大门] 镜头已稳（corr=%.3f，等了 %.1fs）→ 继续（%s）"
+                        % (corr, waited, tag))
+            self._stable_t0 = 0.0
+            self._drift_reset_t = 0.0
+            self._seek_stable_ok = True
+            return "ok"
+
+        if after_turn and self._stable_t0 <= 0.0:
+            # 本拍刚消费完自己发的扫视转向：画面还在动属于正常到位过程，
+            # 先不判漂移、不复位输入，下一拍再探（避免把自家转向误报成漂移）。
+            self._stable_t0 = float(now)
+            self._drift_reset_t = 0.0
+            self._last_msg = ""
+            self._note(ctx, "刚发过转向，镜头还在到位中 → 先不发令（%s）" % tag)
+            return "wait"
+        if self._stable_t0 <= 0.0:
+            self._stable_t0 = float(now)
+            self._drift_reset_t = 0.0
+            self._last_msg = ""
+            self._note(ctx, "镜头还在动（开场镜头滑入/转场/无输入漂移）"
+                             "→ 先不发转向，等稳（%s）" % tag)
+        waited = max(0.0, float(now) - float(self._stable_t0))
+        interval = max(0.05, float(c.get("camera_guard_reset_interval_sec", 1.0) or 1.0))
+        if self._drift_reset_t <= 0.0 or (float(now) - self._drift_reset_t) >= interval:
+            self._drift_reset_t = float(now)
+            self._reset_camera_inputs(ctx, "camera_drift_reset")
+            ctx.log("[对准大门] 无输入运动检测：复位输入并关闭相对鼠标"
+                    "（%s，corr=%.3f）" % (tag, corr))
+        max_wait = float(c.get("entry_stable_max_wait_sec", 5.0) or 0.0)
+        if max_wait <= 0.0 or waited < max_wait:
+            return "wait"
+        if not self._cam_drift_detected:
+            self._cam_drift_detected = True
+            ctx.log("[对准大门] 等镜头稳定超时 %.1fs（corr=%.3f）→ 判定无输入镜头漂移，"
+                    "继续复位并等待（不进入对准）" % (waited, corr))
+        drift_timeout = float(c.get("camera_drift_timeout_sec", 12.0) or 0.0)
+        if drift_timeout > 0.0 and waited >= drift_timeout:
+            ctx.log("[对准大门] 镜头持续漂移 %.1fs 未恢复（corr=%.3f）"
+                    "→ 放弃本轮对准（camera_drift），交还 Explore" % (waited, corr))
+            self._stable_t0 = 0.0
+            self._drift_reset_t = 0.0
+            return "abort"
+        return "wait"
 
     def _settle_align(self, ctx, r, c, now):
         """**发完一条转向后，等画面读数稳定**（2026-09-30 真机第 4 局后新增）。
@@ -2265,6 +2522,7 @@ class EnterGate(_Base):
         self._arm_weapon(ctx)
 
         if self._phase == self.SEEK:
+            _b54_after_turn = bool(self._just_turned)
             # ★ 2026-12-06（b24）P0-2a：**扫视一步后先等画面稳定，再重抓帧**。
             #   事故（`journal_20261206_144543.log`）：常驻 WGC 取帧 <5ms 后，旧逻辑
             #   发完 +35° 只置 `_just_turned`、不等相机转到位 ⇒ 1 秒内连发 5~6 步、
@@ -2285,16 +2543,106 @@ class EnterGate(_Base):
                     found = bool(r["found"])
                     area = int(r["area"])
                     self._just_turned = False
-            if found:
-                self._phase = self.ALIGN
-                self._note(ctx, "看到大门了（面积 %d、屏幕 x=%d；准心 x=%d）→ 开始对准"
-                           % (area, r["center"][0], self._cx))
+                    # ★ b53 P0-2（D006 可回退）：**扫视帧差核验** —— 发令前存的缩略图
+                    #   与 settle 后刚抓的新帧比相关：转 35° 后画面几乎没变 ⇒ 转向没生效。
+                    if (bool(c.get("seek_turn_verify_enabled", False))
+                            and self._seek_sig_before is not None):
+                        _b53_sig1 = self._frame_sig(getattr(ctx, "frame", None))
+                        if _b53_sig1 is not None:
+                            _b53_corr = self._sig_corr(self._seek_sig_before, _b53_sig1)
+                            _b53_thr = float(c.get("seek_turn_verify_corr", 0.90) or 0.90)
+                            if not found and _b53_corr >= _b53_thr:
+                                self._seek_dead_streak += 1
+                                ctx.log("[对准大门] 扫视实测：转 %+.0f° 后画面几乎没变"
+                                        "（corr=%.3f ≥ %.2f）→ 转向没生效（连续 %d 步）"
+                                        % (self._seek_last_deg, _b53_corr, _b53_thr,
+                                           self._seek_dead_streak))
+                            else:
+                                self._seek_dead_streak = 0
+                        self._seek_sig_before = None
+            # ★ b54：先过镜头稳定/无输入漂移闸，再读门决定是否切 ALIGN。
+            _b54_prev_r = r
+            _b54_prev_found = found
+            _b54_prev_area = area
+            _b54_st = self._gate_scene_stable(ctx, c, now, "seek",
+                                               after_turn=_b54_after_turn)
+            if _b54_st == "wait":
                 return None
+            if _b54_st == "abort":
+                self._turn_no_effect_ticks = 0
+                return "Explore"
+            if _b54_st == "ok" and self._guard_probed:
+                r = self._rd.read(getattr(ctx, "frame", None))
+                found = bool(r["found"])
+                area = int(r["area"])
+                _b54_min_area = int(c.get("seek_accept_min_area", 0) or 0)
+                if (_b54_prev_found and found and _b54_min_area > 0
+                        and _b54_prev_area >= _b54_min_area
+                        and area >= _b54_min_area):
+                    _b54_dx = abs(int(r["center"][0]) - int(_b54_prev_r["center"][0]))
+                    _b54_dx_lim = float(c.get("seek_confirm_dx_px", 0.0) or 0.0)
+                    _b54_ratio_lim = float(c.get("seek_confirm_area_ratio", 0.0) or 0.0)
+                    _b54_a0 = max(float(_b54_prev_area), 1.0)
+                    _b54_ratio = abs(float(area) - float(_b54_prev_area)) / _b54_a0
+                    if ((_b54_dx_lim > 0.0 and _b54_dx > _b54_dx_lim)
+                            or (_b54_ratio_lim > 0.0
+                                and _b54_ratio > _b54_ratio_lim)):
+                        ctx.log("[对准大门] 门读数两帧不一致（x %d→%d，面积 %d→%d）"
+                                "→ 暂不接受，下一拍复读"
+                                % (int(_b54_prev_r["center"][0]),
+                                   int(r["center"][0]), _b54_prev_area, area))
+                        return None
+            if found:
+                _b54_min_area = int(c.get("seek_accept_min_area", 0) or 0)
+                if _b54_min_area > 0 and area < _b54_min_area:
+                    self._note(ctx, "蓝色候选面积过小（%d < %d）→ 不当作大门，继续扫视"
+                               % (area, _b54_min_area))
+                else:
+                    self._phase = self.ALIGN
+                    self._note(ctx, "看到大门了（面积 %d、屏幕 x=%d；准心 x=%d）→ 开始对准"
+                               % (area, r["center"][0], self._cx))
+                    return None
             if self._steps >= int(c.get("look_max_steps", 11)):
                 self._note(ctx, "原地转了 %d 步仍看不到大门（门还没开？/ 不在视野）"
                            "→ 交还 Explore" % self._steps)
                 self._turn_no_effect_ticks = 0
                 return "Explore"
+            # ★★★ 2026-12-21 b53 P0-2（D006 可回退）：**死通道处置** ★★★
+            #   b54：纯色墙面转 35° 也可能 corr≥0.90；不再据此反向/提前放弃，
+            #   默认保持原方向扫满 `look_max_steps`（385° 覆盖整圈）。
+            #   `seek_dead_keep_direction_enabled=False` ⇒ 退回 b53 旧语义（D006）。
+            if (bool(c.get("seek_turn_verify_enabled", False))
+                    and self._seek_dead_streak >= int(c.get("seek_dead_steps", 2) or 2)):
+                _b53_n = int(c.get("seek_dead_steps", 2) or 2)
+                self._seek_dead_streak = 0
+                if bool(c.get("seek_dead_keep_direction_enabled", False)):
+                    ctx.log("[对准大门] 扫视连续 %d 步帧差偏低（可能纯色墙面）"
+                            "→ 保持原方向继续扫满一圈（不反向）" % _b53_n)
+                else:
+                    _b53_retries = max(0, int(c.get("seek_dead_max_retries", 2) or 0))
+                    if self._seek_unlock_retries < _b53_retries:
+                        self._seek_unlock_retries += 1
+                        self._seek_dir = -float(self._seek_dir or 1.0)
+                        _b53_wait = max(0.0, float(c.get("seek_dead_wait_sec", 1.5) or 0.0))
+                        self._steps = 0
+                        ctx.log("[对准大门] 扫视连续 %d 步画面零变化 ⇒ 转向没生效 → 等 %.1fs "
+                                "并换向 %+.0f° 重扫（第 %d/%d 次）"
+                                % (_b53_n, _b53_wait,
+                                   float(c.get("look_step_deg", 35.0)) * self._seek_dir,
+                                   self._seek_unlock_retries, _b53_retries))
+                        if _b53_wait > 0.0:
+                            time.sleep(_b53_wait)
+                        if callable(getattr(ctx, "grab", None)):
+                            try:
+                                ctx.grab()
+                            except Exception:          # noqa: BLE001
+                                pass
+                        self._stable_t0 = 0.0
+                        return None
+                    ctx.log("[对准大门] 换向等待重扫后转向仍无响应（画面零变化）"
+                            "→ 提前交还 Explore（不再白烧扫视步数）")
+                    self._turn_no_effect_ticks = 0
+                    return "Explore"
             # ★★★ 2026-12-07 b32 P0-2（D006 可回退）：**SEEK 跟随最近一次 ALIGN 转向方向**。
             #   现场（`journal_20261207_115303.log` L278-314）：ALIGN 刚向左转 -30°
             #   （门在 off=-426px）就丢门掉回 SEEK，而旧 SEEK **永远 +35°（顺时针）**
@@ -2306,6 +2654,10 @@ class EnterGate(_Base):
                               if bool(c.get("seek_follow_last_turn_dir_enabled", True))
                               else 1.0)
             self._steps += 1
+            # ★ b53 P0-2：发令前存缩略图（下一步 settle 后比对是否真转了）。
+            _b53_sig0 = None
+            if bool(c.get("seek_turn_verify_enabled", False)):
+                _b53_sig0 = self._frame_sig(getattr(ctx, "frame", None))
             with _relative_mouse(ctx, "enter_seek"):
                 sent = self.act(ctx, "对准大门：扫视第 %d/%d 步（转 %+.0f°）"
                                 % (self._steps, int(c.get("look_max_steps", 11)), deg),
@@ -2315,6 +2667,8 @@ class EnterGate(_Base):
             #   （x=1344），但相机**还在完成那 35° 扫视**，ALIGN 读到瞬时 +591px 又发 +17°
             #   ⇒ 两条命令叠加 ~52°，门直接转出视野 ⇒ 第 11 步再转空 ⇒ 交还 Explore。
             self._just_turned = bool(sent)
+            self._seek_last_deg = float(deg)
+            self._seek_sig_before = _b53_sig0 if sent else None
             self._last_turn_off = None          # ★ b37 P0-3：SEEK 的转向不参与零变化判据
             return None
 
@@ -2347,6 +2701,19 @@ class EnterGate(_Base):
             if not r["found"]:
                 return self._align_lost(ctx, c)
             self._align_lost_streak = 0
+            # ★★★ 2026-12-21 b53 P0-1（D006 可回退）：**对准前镜头稳定闸** ★★★
+            #   b54：改走 `_gate_scene_stable`；不再因一次超时永久跳过等稳。
+            _b54_ast = self._gate_scene_stable(ctx, c, now, "align")
+            if _b54_ast == "wait":
+                return None
+            if _b54_ast == "abort":
+                self._turn_no_effect_ticks = 0
+                return "Explore"
+            if _b54_ast == "ok" and self._guard_probed:
+                # `ctx.frame` 已被等稳探针刷新（刚抓的新帧）⇒ 重读
+                r = self._rd.read(getattr(ctx, "frame", None))
+                if not r["found"]:
+                    return self._align_lost(ctx, c)
             off = int(r["center"][0]) - self._cx      # >0 = 门在准心右边
             # ★★★ 2026-12-20 b50 P0-2（D006 可回退）：**同拍读数跳变 → 再等一次重读** ★★★
             #   b49 真机 prep_diag 实录（journal_20261220_220822.log 22:09:57~59）：
@@ -2489,7 +2856,10 @@ class EnterGate(_Base):
                     eff_dead = max(dead, min(70, int(_math.ceil(0.5 * min_step_px)) + 2))
             if abs(off) <= eff_dead:
                 self._phase = self.WALK
-                self._walk_t0 = now
+                # ★ b54b：`now` 是拍首时间，等稳/抓帧可能已过去数秒；WALK 计时必须在
+                #   真正按下 W 的那一刻起算（`_drive_walk`/`_hold_walk` 里置位），否则
+                #   下一拍一发 W 就被判 `walk_sec` 超时 → 同拍「停步」。
+                self._walk_t0 = 0.0
                 self._last_cmd = None
                 self._ppd_prev_deg = None       # 走路会改 off ⇒ 清掉待收样本
                 self._ppd_prev_box = None       # ★ b26：同生命周期清掉裁边过滤样本
@@ -2513,7 +2883,7 @@ class EnterGate(_Base):
             self._align_ticks += 1
             if self._align_ticks > int(c.get("align_max_ticks", 40)):
                 self._phase = self.WALK
-                self._walk_t0 = now
+                self._walk_t0 = 0.0      # ★ b54b：按下 W 时才起算（同 `eff_dead` 分支）
                 self._last_cmd = None
                 self._ppd_prev_deg = None
                 self._ppd_prev_box = None       # ★ b26：同生命周期清掉裁边过滤样本
@@ -2611,7 +2981,9 @@ class EnterGate(_Base):
         #   再由 `_finish_walk` 开图三态确认。
         if self._walk_commit:
             self._hold_walk(ctx)
-            if (now - self._walk_commit_t0
+            now = time.time()      # ★ b54b：按真实按下 W 的时刻计时，不用拍首旧时间
+            if (self._walk_t0 > 0.0
+                    and (now - self._walk_t0)
                     >= float(c.get("walk_commit_hold_sec", 0.9) or 0.0)):
                 return self._finish_walk(ctx, c, why_lost=True, area=area)
             return None
@@ -2733,6 +3105,8 @@ class EnterGate(_Base):
         if changed:
             self._last_cmd = cmd
             self._drive_walk(ctx, cmd, cmd_deg, off_px=off_px)
+        # ★ b54b：转向/发键可能阻塞数秒，必须用动作完成后的真实时间判走满。
+        now = time.time()
         if self._walk_t0 > 0 and now - self._walk_t0 >= float(c.get("walk_sec", 3.0)):
             # ★★★ 2026-10-02 P0-1：**一轮走满不再无脑交还**（真机 v6 第 8 局的报废形态）。
             #   旧行为：门还在视野 ⇒ 直接 `return "Explore"` —— 而**一次独立确认都没做过**，
@@ -2748,8 +3122,11 @@ class EnterGate(_Base):
         if self._walk_commit_sent:
             return
         self._walk_commit_sent = True
-        self.act(ctx, "对准大门：已穿门保持直走", READY["motion"],
-                 _motion(ctx).move, forward=1)
+        sent = self.act(ctx, "对准大门：已穿门保持直走", READY["motion"],
+                        _motion(ctx).move, forward=1)
+        # ★ b54b：以真实按下 W 的时刻起算（供 `walk_commit_hold_sec` 判走满）。
+        if sent and self._walk_t0 <= 0.0:
+            self._walk_t0 = time.time()
 
     def _stop_walk(self, ctx):
         """停步（松 W）：WALK 中止/回 ALIGN 前必须调用，否则 W 是有状态按键会继续走。"""
@@ -2758,6 +3135,8 @@ class EnterGate(_Base):
                      _motion(ctx).stop)
         except Exception:
             pass
+        # ★ b54b：停步后允许再次 `_hold_walk` 重新按下 W（双确认复核会用到）。
+        self._walk_commit_sent = False
 
     def _drive_walk(self, ctx, cmd, deg, off_px=None):
         """把 WALK 这一拍的动作发出去（**先转到位，再按住 W**）。
@@ -2783,11 +3162,16 @@ class EnterGate(_Base):
                                 READY["motion"], _motion(ctx).turn_deg, float(deg))
             if sent:
                 self._last_servo_t = time.time()   # 只在这条命令**真发出去**后才计节流
-            self.act(ctx, "对准大门：穿门直走", READY["motion"],
-                     _motion(ctx).move, forward=1)
-            return
-        self.act(ctx, "对准大门：穿门直走" + ("（微调 %+.2f）" % cmd if cmd else ""),
-                 READY["motion"], _drive, ctx, cmd, 1)
+            moved = self.act(ctx, "对准大门：穿门直走", READY["motion"],
+                             _motion(ctx).move, forward=1)
+            if moved and self._walk_t0 <= 0.0:
+                self._walk_t0 = time.time()   # ★ b54b：真正按下 W 才开始计 walk_sec
+            return moved
+        moved = self.act(ctx, "对准大门：穿门直走" + ("（微调 %+.2f）" % cmd if cmd else ""),
+                         READY["motion"], _drive, ctx, cmd, 1)
+        if moved and self._walk_t0 <= 0.0:
+            self._walk_t0 = time.time()
+        return moved
 
     def _update_ppd(self, ctx, c, off, r=None):
         """用「上一条 ALIGN 转角 vs 本次门偏变化」实测本局 `px/°`（b19）。
@@ -2834,12 +3218,12 @@ class EnterGate(_Base):
         if bool(c.get("align_calib_filter_clipped_enabled", True)):
             roi = getattr(self._rd, "roi", None)
             if not (isinstance(roi, (list, tuple)) and len(roi) == 4):
-                # ★ b50：回退值跟 `hud.PORTAL_ROI` 走（原先硬编码 300 左界，b50 起左界=0）。
+                # ★ b50：回退值跟 `hud.PORTAL_ROI` 走（b50 左界=0；b53 右界=1920）。
                 try:
                     from core import hud as _hud_roi
                     roi = tuple(_hud_roi.PORTAL_ROI)
                 except Exception:                  # noqa: BLE001
-                    roi = (0, 150, 1700, 900)
+                    roi = (0, 150, 1920, 900)
             cur_box = r.get("box") if isinstance(r, dict) else None
             cur_area = r.get("area") if isinstance(r, dict) else None
             for box in (prev_box, cur_box):
@@ -2999,7 +3383,7 @@ class EnterGate(_Base):
         —— 刻意不去动那两个旧分支（D006：旧路径一个字节都不变）。
         """
         self._phase = self.WALK
-        self._walk_t0 = now
+        self._walk_t0 = 0.0      # ★ b54b：按下 W 时才起算（`now` 可能已过期数秒）
         self._last_cmd = None
         self._ppd_prev_deg = None
         self._ppd_prev_box = None
@@ -3119,7 +3503,8 @@ class EnterGate(_Base):
                 self._note(ctx, "⚠️ 走了 %.1fs 但**地图上仍没有玩家标记** ⇒ 还在准备房间里，"
                            "门没进去 → **继续往前走一轮**（第 %d/%d 轮）"
                            % (float(c.get("walk_sec", 3.0)), self._walk_extend, max_e))
-                self._walk_t0 = time.time()
+                # ★ b54b：重走一轮也等下一拍真正按下 W 时再起算（确认开图耗时不算走路）。
+                self._walk_t0 = 0.0
                 self._lost_mono_t0 = 0.0      # ★ b24：重走一轮 ⇒ 蓝带计时清零
                 self._last_cmd = None
                 return None
@@ -5633,6 +6018,10 @@ class EntryNodeState(_Base):
         self._verifier = None
         self._verify_stage = "open"      # open → read → closed（关过就不再开）
         self._verify_ticks = 0
+        self._verify_view_switched = False   # ★ b54c：本确认相位是否已点过「我的位置」
+        self._verify_zoom_taps = 0           # ★ b54e：本确认相位已点过几次缩放「+」
+        self._verify_stepped_inside = False  # ★ b56：门交互完成后是否已迈进屋内
+        self._last_verify_view = None        # ★ b58：记录关图前最后一次视图读数（供完成日志）
         self._fails = 0
 
     # ---------------- 对外：一拍 ----------------
@@ -5721,6 +6110,41 @@ class EntryNodeState(_Base):
         if getattr(getattr(ctx, "cap", None), "quarantined", False):
             return self._fail_or_retry(ctx, "采集已隔离，不凭旧帧确认进楼")
 
+        # ★ b56（D006 可回退）：门交互完成只是**把门打开**，人还站在门外/门框下。
+        #   真机 19:45 实证：此时开图仍是室外图（view=fullview）、金盘被门图标挡住
+        #   player=None ⇒ 8 拍超时 ⇒ Explore 盲目“穿门直走”来回进出。先迈进屋里
+        #   再开图确认，成功后再把 entry_node_done 置位。
+        _en_pre = getattr(config, "ENTRY_NODE", {}) or {}
+        _step_sec = float(_en_pre.get("verify_step_inside_sec", 1.40) or 0.0)
+        if (bool(_en_pre.get("verify_step_inside", True)) and _step_sec > 0
+                and getattr(ctx, "motion", None) is not None
+                and self._verify_stage == "open"
+                and not getattr(self, "_verify_stepped_inside", False)):
+            self._verify_stepped_inside = True
+            delay = float(_en_pre.get("verify_step_inside_delay_sec", 0.40) or 0.0)
+            settle = float(_en_pre.get("verify_step_inside_settle_sec", 0.45) or 0.0)
+            ctx.log("[EntryNode] 门已开 → 先向前迈进 %.1fs 走进门内，再开图确认进楼"
+                    % _step_sec)
+            if delay > 0:
+                time.sleep(delay)
+            try:
+                self.act(ctx, "对准大门：进楼迈进", READY["motion"],
+                         _motion(ctx).move, forward=1)
+                time.sleep(min(_step_sec, 3.0))
+            finally:
+                try:
+                    self.act(ctx, "对准大门：停步", READY["motion"],
+                             _motion(ctx).stop)
+                except Exception:                       # noqa: BLE001
+                    pass
+                try:
+                    ctx.inp.release_all()
+                except Exception:                       # noqa: BLE001
+                    pass
+            if settle > 0:
+                time.sleep(settle)
+            return None
+
         self._verify_ticks += 1
         if self._verify_ticks > self.MAX_VERIFY_TICKS:
             return self._fail_or_retry(ctx, "进楼确认超时（%d 拍）" % self.MAX_VERIFY_TICKS)
@@ -5737,7 +6161,64 @@ class EntryNodeState(_Base):
             return None
 
         result = self._verifier.tick(ctx)
+        if result.get("view"):
+            self._last_verify_view = result.get("view")
         status = result.get("status")
+        # ★ b54c（真机 17:21/17:50 实证）：上一局 GlobalRoute 把地图留在「全览」，
+        #   下一局开图确认时 `EntryVerifier` 只认 view=myloc → 连续 unknown 8 拍超时，
+        #   白耗 2~3 分钟甚至拖垮整局。先点一次「我的位置」再看票（D006 可回退）。
+        if (status == "unknown"
+                and not bool(result.get("fullview_accepted"))
+                and str(result.get("view") or "") == "fullview"
+                and bool((getattr(config, "ENTRY_NODE", {}) or {}).get(
+                    "verify_switch_myloc", True))
+                and not self._verify_view_switched):
+            self._verify_view_switched = True
+            try:
+                ix, iy = (getattr(config, "MAP_UI", {}) or {}).get(
+                    "my_location", (1820, 980))
+                ctx.log("[EntryNode] 进楼确认地图停在「全览」→ 点「我的位置」(%d,%d) 后重读"
+                        % (int(ix), int(iy)))
+                self.act(ctx, "对准大门：确认进楼切「我的位置」",
+                         READY["open_map"], ctx.inp.tap, int(ix), int(iy))
+                time.sleep(float((getattr(config, "NAV", {}) or {}).get(
+                    "view_wait", 0.6) or 0.0))
+                # 切视图这一拍不消耗确认拍数（真机 18:09：第 8 拍才切完，下一拍直接被
+                # `> MAX_VERIFY_TICKS` 判超时）。重置后最多再读 MAX_VERIFY_TICKS 拍；
+                # 因 `_verify_view_switched` 只切一次，总拍数仍有界。
+                self._verify_ticks = 0
+            except Exception as exc:                        # noqa: BLE001
+                ctx.log("[EntryNode] 切「我的位置」异常（继续原确认）：%s" % exc)
+            return None
+        # ★ b54e（真机 18:26 实证）：点「我的位置」只把视角切到跟随态（玩家标记钉在
+        #   (1086,539)），但缩放倍率继承「全览」缩小档 ⇒ 金盘 area 仅 80，myloc 判据要
+        #   400~1400，`MapReader.view()` 仍报 fullview → 8 拍超时。点右侧「+」逐级放大，
+        #   每拍点一次并重置确认拍数（最多 verify_zoom_taps 次，总拍数仍有界）；
+        #   放大到 myloc 带后 EntryVerifier 正常收两帧票。D006：verify_zoom_in=False 停用。
+        _en = getattr(config, "ENTRY_NODE", {}) or {}
+        _max_zoom = int(_en.get("verify_zoom_taps", 8) or 0)
+        _zoom_taps = int(getattr(self, "_verify_zoom_taps", 0) or 0)
+        if (status == "unknown"
+                and not bool(result.get("fullview_accepted"))
+                and str(result.get("view") or "") == "fullview"
+                and bool(_en.get("verify_zoom_in", True))
+                and self._verify_view_switched
+                and _zoom_taps < _max_zoom):
+            try:
+                zx, zy = (getattr(config, "MAP_UI", {}) or {}).get(
+                    "zoom_in", (1818, 379))
+                self._verify_zoom_taps = _zoom_taps + 1
+                ctx.log("[EntryNode] 进楼确认「我的位置」仍是缩小档（玩家标记偏小被认作全览）"
+                        "→ 点「+」放大 %d/%d 后重读"
+                        % (self._verify_zoom_taps, _max_zoom))
+                self.act(ctx, "对准大门：确认进楼放大「我的位置」",
+                         READY["open_map"], ctx.inp.tap, int(zx), int(zy))
+                time.sleep(float(_en.get("verify_zoom_wait", 0.35) or 0.0))
+                # 与切视图同理：放大这一拍不消耗确认拍数；次数受 verify_zoom_taps 限界。
+                self._verify_ticks = 0
+            except Exception as exc:                        # noqa: BLE001
+                ctx.log("[EntryNode] 放大「我的位置」异常（继续原确认）：%s" % exc)
+            return None
         if status == "complete":
             ctx.entry_node_done = True
             ctx.entry_just_finished = True
@@ -5766,7 +6247,9 @@ class EntryNodeState(_Base):
             except Exception:
                 pass
             ctx.log("[EntryNode] ✔ 独立进楼确认成立：开图已不是室外那张图"
-                    "（门交互完成 + 两帧玩家/出口按钮阳性）→ 节点完成，交还 Explore")
+                    "（门交互完成 + 两帧玩家/出口按钮阳性；视图=%s%s）→ 节点完成，交还 Explore"
+                    % (getattr(self, "_last_verify_view", None) or result.get("view") or "?",
+                       "·全览+无室外锚" if result.get("fullview_accepted") else ""))
             return None
         if status == "await_close":
             if self._verify_stage == "closed":
@@ -5807,33 +6290,50 @@ class EntryNodeState(_Base):
 
     def _fail_or_retry(self, ctx, why):
         """有界重试；超限**交还 Explore**（绝不永久停在节点 —— 那会让产出归零）。"""
-        self._fails += 1
-        ctx.log("[EntryNode] %s（第 %d/%d 次）" % (why, self._fails, self.MAX_FAIL))
-        if self._fails >= self.MAX_FAIL:
-            closed = self._ensure_closed(ctx)
-            # ★ 2026-12-06（b24）P0-3：记下"失败交还"的时刻 —— Explore 的室外重拉
-            #   用它做冷却（`explore_outdoor_reentry_cooldown_sec`），防止刚失败
-            #   出来就被立刻拉回去、在门口原地抖动。
+        en_cfg = getattr(config, "ENTRY_NODE", {}) or {}
+        _why_s = str(why or "")
+        # ★ b58（D006：gate_visual_fail_fast_handoff=False 退回旧重试）：
+        #   门口视觉判贴门、按 F/逼近/探图仍无进楼证据时，节点重试只会重新导航到
+        #   门内航点 3（真机被门框/墙挡住，同点卡死约 90s 后才交还）。此时立即交还
+        #   Explore，由门提示 + F（Loot gate_f）兜底；仍不伪报进楼。
+        _fast_gate = (
+            bool(en_cfg.get("gate_visual_fail_fast_handoff", False))
+            and "视觉已贴门" in _why_s
+            and "仍缺进楼证据" in _why_s)
+        if _fast_gate:
+            self._fails = self.MAX_FAIL
+            ctx.log("[EntryNode] %s → 视觉贴门无进展，跳过节点重试、立即交还 Explore"
+                    "（b58，不伪报进楼）" % _why_s)
+        else:
+            self._fails += 1
+            ctx.log("[EntryNode] %s（第 %d/%d 次）" % (why, self._fails, self.MAX_FAIL))
+        if self._fails < self.MAX_FAIL:
+            # 重试：先关图兜底，再让节点重新开始
+            self._ensure_closed(ctx)
+            self._verifier = None
+            self._verify_stage = "open"
+            self._verify_ticks = 0
+            self._verify_view_switched = False
+            self._verify_zoom_taps = 0
             try:
-                ctx._entry_failed_at = time.time()
-            except Exception:                      # noqa: BLE001
-                pass
-            ctx.entry_node_requested = False
-            ctx.entry_node_pending = False
-            ctx.log("[EntryNode] 节点未完成 → **交还 Explore**（不伪报进楼）%s"
-                     % ("" if closed else "；⚠️ 地图未确认关闭"))
-            return "Explore"
-        # 重试：先关图兜底，再让节点重新开始
-        self._ensure_closed(ctx)
-        self._verifier = None
-        self._verify_stage = "open"
-        self._verify_ticks = 0
+                self.controller.begin(ctx, waypoint=getattr(ctx, "entry_start_waypoint", 0))
+            except Exception as exc:
+                ctx.log("[EntryNode] 重试时节点初始化异常：%s: %s" % (type(exc).__name__, exc))
+                return self._fail_or_retry(ctx, why)
+            return None
+        closed = self._ensure_closed(ctx)
+        # ★ 2026-12-06（b24）P0-3：记下"失败交还"的时刻 —— Explore 的室外重拉
+        #   用它做冷却（`explore_outdoor_reentry_cooldown_sec`），防止刚失败
+        #   出来就被立刻拉回去、在门口原地抖动。
         try:
-            self.controller.begin(ctx, waypoint=getattr(ctx, "entry_start_waypoint", 0))
-        except Exception as exc:
-            ctx.log("[EntryNode] 重试时节点初始化异常：%s: %s" % (type(exc).__name__, exc))
-            return self._fail_or_retry(ctx, why)
-        return None
+            ctx._entry_failed_at = time.time()
+        except Exception:                      # noqa: BLE001
+            pass
+        ctx.entry_node_requested = False
+        ctx.entry_node_pending = False
+        ctx.log("[EntryNode] 节点未完成 → **交还 Explore**（不伪报进楼）%s"
+                 % ("" if closed else "；⚠️ 地图未确认关闭"))
+        return "Explore"
 
     def exit(self, ctx):
         if not getattr(ctx, "entry_node_done", False) and self.controller.phase not in \
@@ -6163,6 +6663,7 @@ class Submit(_Base):
     _l_done = False
     _l_count = 0
     _l_last_at = 0.0
+    _l_goal_warned = False
 
     def enter(self, ctx):
         super().enter(ctx)
@@ -6177,6 +6678,7 @@ class Submit(_Base):
         self._l_done = False
         self._l_count = 0
         self._l_last_at = 0.0
+        self._l_goal_warned = False
 
     def update(self, ctx):
         now = time.time()
@@ -6260,6 +6762,18 @@ class Submit(_Base):
         elif (retry_on
               and self._l_count < retry_max
               and now - self._l_last_at >= retry_sec):
+            if bool(scfg.get("submit_l_goal_check_enabled", False)):
+                import re as _re
+                _blob = " ".join(str(x) for x in (s.get("texts") or ()))
+                _gm = _re.search(r"(\d{1,6})\s*/\s*(\d{4,6})", _blob)
+                if _gm and int(_gm.group(1)) < int(_gm.group(2)):
+                    if not self._l_goal_warned:
+                        self._l_goal_warned = True
+                        ctx.log(
+                            "[Submit] ⚠️ 探索目标未达标（%s/%s），"
+                            "揭示真相(L)未解锁，停止继续重试按 L"
+                            % (_gm.group(1), _gm.group(2)))
+                    return None
             if self.act(ctx, "重试按 L「揭示真相」", READY["reveal_truth"],
                         ctx.inp.key_tap, "l",
                         why_not="L 按下后的表现未实测 + 不可逆（D027）→ 灰度未晋级"):

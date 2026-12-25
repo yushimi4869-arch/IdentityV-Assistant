@@ -862,7 +862,8 @@ class MapWalker:
 
     # ---------------- 对外入口 ----------------
     def walk_to(self, ctx, act, target, reader=None, open_map=True, close_map=True,
-                stop_check=None, arrive_px=None, max_steps=None, step_sec=None):
+                stop_check=None, arrive_px=None, max_steps=None, step_sec=None,
+                max_diverge_steps=0):
         """从当前位置走到地图坐标 `target=(x, y)`。返回结果字典。
 
         target 可为本次开图内的 tuple，或 callable(frame,map_read) 返回同帧坐标。
@@ -891,6 +892,9 @@ class MapWalker:
         t0 = time.monotonic()
         miss = 0
         stuck = 0
+        diverge = 0
+        prev_dist = None
+        diverge_cap = max(0, int(max_diverge_steps or 0))
         try:
             initial_errors = self._release(ctx)
             if initial_errors:
@@ -963,6 +967,15 @@ class MapWalker:
                 if dist <= arrive:
                     res["ok"] = True
                     res["reason"] = "已到达（距离 %.0f ≤ %.0f）" % (dist, arrive)
+                    return res
+                # ★ b60：连续偏离目标（距离持续增大 >8px）→ 立即止步，防朝向漂移狂跑 300px。
+                if prev_dist is not None and dist > prev_dist + 8.0:
+                    diverge += 1
+                else:
+                    diverge = 0
+                prev_dist = dist
+                if diverge_cap > 0 and diverge >= diverge_cap:
+                    res["reason"] = ("目标距离连续变大（%d 步，朝向可能已偏转）" % diverge)
                     return res
                 # ★ 卡死判据：**位置没变**（"雷达没有卡死"是用户的前提）
                 if len(res["hist"]) >= 2:

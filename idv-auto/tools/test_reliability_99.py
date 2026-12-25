@@ -243,6 +243,41 @@ class Fix2PrepSafeboxAndSubmitRetryTests(unittest.TestCase):
             config.SETTLE.clear()
             config.SETTLE.update(old_scfg)
 
+    def test_submit_l_stops_retrying_when_goal_short_of_15000(self):
+        sb = ts.Submit()
+        ctx = _DummyCtx()
+        ctx._percept.submit = {
+            "found": True, "keys": ["一键提交"], "carry": (1, 6),
+            "texts": ["探索目标 12000/15000", "可带出辞章 1/6"],
+        }
+        old_ready = dict(ts.READY)
+        old_scfg = dict(config.SETTLE)
+        t = [100.0]
+        try:
+            ts.READY["submit_click"] = True
+            ts.READY["reveal_truth"] = True
+            config.SETTLE.update(
+                submit_l_retry_enabled=True, submit_l_retry_sec=8.0,
+                submit_l_retry_max=3, submit_l_goal_check_enabled=True,
+            )
+            with mock.patch.object(ts.time, "time", side_effect=lambda: t[0]):
+                sb.enter(ctx)
+                sb._clicks = 1
+                sb._gone = sb.GONE_CONFIRM - 1
+                sb.update(ctx)
+                self.assertEqual(ctx.inp.taps, ["l"])
+                t[0] = 109.0
+                sb.update(ctx)
+                t[0] = 117.5
+                sb.update(ctx)
+            self.assertEqual(ctx.inp.taps, ["l"])
+            self.assertTrue(any("未达标" in m for m in ctx.logs))
+        finally:
+            ts.READY.clear()
+            ts.READY.update(old_ready)
+            config.SETTLE.clear()
+            config.SETTLE.update(old_scfg)
+
 
 class Fix3FightHardSuppressAndMapNoHitTests(unittest.TestCase):
     def test_giveup_streak_blocks_close_radar_until_hp_drops(self):

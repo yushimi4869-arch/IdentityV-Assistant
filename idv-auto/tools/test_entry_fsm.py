@@ -220,8 +220,11 @@ class EntryFsmTests(unittest.TestCase):
         self.assertFalse(ctx.entry_node_done, "离线桩下绝不许伪报进楼")
         self.assertIn("Explore", seen, "确认不成立后必须能交还 Explore：%s" % seen)
         # ⚠️ 断言要精确：确认相位**必须**开图/关图，所以 `key_tap('g')` 是**允许**的；
-        #    该禁的是**移动与转向**（`motion.move` / 拖拽 tap），别把"开图"也当成违规。
-        ctx.motion.move.assert_not_called()
+        #    b56 起门开后允许一次向**正前方**迈进（`move(forward=1)`），但**不许转向/拖拽**。
+        moves = [c for c in ctx.motion.move.call_args_list]
+        self.assertLessEqual(len(moves), 1, "进楼确认只允许一次迈进：%s" % moves)
+        self.assertTrue(all(c.kwargs.get("forward") == 1 for c in moves),
+                        "只许正向迈进，实测 %s" % moves)
         keys = [c.args[0] for c in ctx.inp.key_tap.call_args_list]
         self.assertTrue(all(k in ("g", "esc") for k in keys),
                         "确认相位只许发开图/关图键，实测 %s" % keys)
@@ -236,6 +239,35 @@ class EntryFsmTests(unittest.TestCase):
         seen2 = [machine2.run_once() for _ in range(EntryNodeState.MAX_FAIL + 4)]
         self.assertIn("Explore", seen2, "节点失败后必须能交还 Explore：%s" % seen2)
         self.assertFalse(ctx2.entry_node_done)
+
+    def test_entry_node_gate_visual_fail_fast_handoff_and_d006(self):
+        """b58：门口视觉贴门无进展 → 第一次失败就交还 Explore，不再重置追点3。"""
+        why = ("节点失败：视觉已贴门（棕色面积 49% ≥ 45%）但补按与逼近后"
+               "仍缺进楼证据；禁止伪报进楼")
+        with patch.dict(config.ENTRY_NODE, {"gate_visual_fail_fast_handoff": True}):
+            ctrl = controller("failed", "failed")
+            ctrl.result = {"status": "failed", "phase": "failed", "reason": why[5:]}
+            ctx = context(entry_node_controller=ctrl, entry_node_requested=True,
+                          entry_node_pending=True)
+            state = EntryNodeState()
+            state.enter(ctx)
+            self.assertEqual(state.update(ctx), "Explore")
+            ctrl.begin.assert_not_called()
+            self.assertFalse(ctx.entry_node_requested)
+            self.assertFalse(ctx.entry_node_pending)
+            self.assertFalse(ctx.entry_node_done)
+            self.assertEqual(state._fails, EntryNodeState.MAX_FAIL)
+        # D006：关掉开关 → 仍走原「节点内重试一次」路径（不立即交还）。
+        with patch.dict(config.ENTRY_NODE, {"gate_visual_fail_fast_handoff": False}):
+            ctrl2 = controller("failed", "failed")
+            ctrl2.result = {"status": "failed", "phase": "failed", "reason": why[5:]}
+            ctx2 = context(entry_node_controller=ctrl2, entry_node_requested=True,
+                           entry_node_pending=True)
+            state2 = EntryNodeState()
+            state2.enter(ctx2)
+            self.assertIsNone(state2.update(ctx2))
+            ctrl2.begin.assert_called_once()
+            self.assertEqual(state2._fails, 1)
 
     def test_independent_entry_confirmation_releases_request_and_resumes_explore(self):
         ctrl = controller(status="interaction_complete", phase="await_confirmation")
@@ -303,7 +335,11 @@ class EntryFsmTests(unittest.TestCase):
         self.assertEqual(outs[-1], "Explore",
                          "门完成后必须能走出去（失败出边）；轨迹 %s" % outs)
         self.assertFalse(ctx.entry_node_done)
-        ctx.motion.move.assert_not_called()
+        # b56：门开后先迈进屋内一次（正向），但不许转向/乱走
+        moves = [c for c in ctx.motion.move.call_args_list]
+        self.assertLessEqual(len(moves), 1, "进楼确认只允许一次迈进：%s" % moves)
+        self.assertTrue(all(c.kwargs.get("forward") == 1 for c in moves),
+                        "只许正向迈进，实测 %s" % moves)
         keys = [c.args[0] for c in ctx.inp.key_tap.call_args_list]
         self.assertTrue(all(k in ("g", "esc") for k in keys),
                         "确认相位只许发开图/关图键，实测 %s" % keys)
@@ -345,7 +381,8 @@ class EntryFsmTests(unittest.TestCase):
                 patch("core.nav.close_map", return_value=True), \
                 patch("core.entry_verify.EntryVerifier", return_value=verify):
             # 开图 → 读第一帧（await_close）→ 关图 → 读第二帧（complete）→ 下一拍回 Explore
-            results = [state.update(ctx) for _ in range(4)]
+            # （b56：首拍先是迈进屋内 1 次，多给一拍）
+            results = [state.update(ctx) for _ in range(5)]
         self.assertEqual(opened["n"], 1, "确认相位只开一次图（关过就不再开）")
         self.assertTrue(ctx.entry_node_done, "确认成立后必须置位")
         self.assertEqual(results[-1], "Explore")
@@ -353,7 +390,9 @@ class EntryFsmTests(unittest.TestCase):
         self.assertFalse(ctx.entry_node_pending)
         ctx.inp.key_tap.assert_not_called()
         ctx.inp.key_tap.assert_not_called()
-        ctx.motion.move.assert_not_called()
+        self.assertEqual(ctx.motion.move.call_count, 1)
+        self.assertEqual(ctx.motion.move.call_args.kwargs.get("forward"), 1)
+        ctx.motion.stop.assert_called()
 
     def test_align_waits_for_settle_before_next_turn(self):
         """★★★ 2026-09-30 真机（第 4 局）：**对准发完一条命令要等画面稳定**。
@@ -1737,6 +1776,7 @@ class B24EnterGateAndOutdoorReentryTests(unittest.TestCase):
             #   `B46DeterministicGateTests` 单独覆盖。
             align_walk_off_enabled=False, align_worsen_guard_enabled=False,
             prep_diag_enabled=False,
+            entry_stable_enabled=False, seek_accept_min_area=0,
             walk_sec=99.0, walk_servo=True, walk_servo_every=0.0,
             walk_gain=1.0, walk_servo_mode="px", walk_rebreak_off_px=260.0,
             lost_need=2, lost_hold_sec=0.0,
@@ -2354,7 +2394,8 @@ class B26EnterGatePrepRecoveryTests(unittest.TestCase):
         """③ 贴 ROI 左右边界（≤4px）与面积突变 >1.8× 的样本一律丢弃。"""
         cfg = self._gate_cfg(align_auto_calib=True)
         cases = {
-            "prev_right_clipped": ((1100, 200, 600, 400), (856, 200, 300, 400),
+            # ★ b53：PORTAL_ROI 右界 1700→1920，贴右边界的用例跟着挪到 1920（1320+600）。
+            "prev_right_clipped": ((1320, 200, 600, 400), (856, 200, 300, 400),
                                    120000, 118000),
             "cur_left_clipped": ((900, 200, 300, 400), (0, 200, 70, 400),
                                  120000, 118000),
@@ -3938,6 +3979,455 @@ class B50PrepGateReadJumpTests(unittest.TestCase):
         self.assertIn("align_turn_telemetry_enabled", src)
         self.assertIn("同拍读数跳变", src)
         self.assertIn("转向实测", src)
+
+
+class B53StableGateAndSeekVerifyTests(unittest.TestCase):
+    """★ 2026-12-21 b53：开场镜头稳定闸 + 扫视帧差核验 + PORTAL_ROI 含右缘。
+
+    b52 真机 `journal_20261221_094237.log` + prep_diag 44 帧实证：进局后 ~3.5s
+    游戏自己在放开场镜头滑入（大门 x 1528→…→110→消失），期间读门/扫视都建在
+    运动画面上，第 1 轮 11 步 -35° 扫视画面零变化（转向没生效）却白烧到交还。
+    全部只跑离线桩，不发真实输入。
+    """
+
+    def setUp(self):
+        self.clock = 100.0
+        self._clock_patch = patch("tasks.states.time.time",
+                                  side_effect=lambda: self.clock)
+        self._clock_patch.start()
+        self.addCleanup(self._clock_patch.stop)
+        # 等稳 gap / settle / 换向等待都不要真睡。
+        self._sleep_patch = patch("tasks.states.time.sleep", return_value=None)
+        self._sleep_patch.start()
+        self.addCleanup(self._sleep_patch.stop)
+
+    @staticmethod
+    def _cfg(**over):
+        cfg = dict(config.ENTER_GATE)
+        cfg.update(dict(
+            enabled=True, align_dead_px=30, align_max_ticks=40,
+            align_settle_sec=0.0, align_mode="px", px_per_deg=35.0,
+            align_auto_calib=False, align_gain=1.0, align_max_step_deg=30.0,
+            align_deadband_guard_enabled=True,
+            align_calib_filter_clipped_enabled=False,
+            align_calib_reject_jump_enabled=False,
+            align_zero_change_guard_enabled=False,
+            seek_settle_sec=0.0, look_max_steps=11, look_step_deg=35.0,
+            walk_sec=99.0, walk_servo=False, lost_need=2,
+            verify_player=False, max_sec=999.0, max_sec_abs=0.0,
+            verify_min_rounds=0,
+            align_walk_off_enabled=False, align_worsen_guard_enabled=False,
+            prep_diag_enabled=False,
+            align_read_jump_reread_enabled=False,
+            align_turn_telemetry_enabled=False,
+        ))
+        cfg.update(over)
+        return cfg
+
+    @staticmethod
+    def _gate(cfg, phase=EnterGate.SEEK, portal_x=None):
+        ctx = context(gate_pending=True)
+        ctx.motion.dead_zone_px = 8
+        ctx.motion.deg_per_px = 0.2336
+        ctx.perceive.return_value = SimpleNamespace(
+            prep={"prep": False}, ui_mode={"mode": "prepare"})
+        gate = EnterGate()
+        with patch.object(config, "ENTER_GATE", cfg):
+            gate.enter(ctx)
+        gate._phase = phase
+        if phase == EnterGate.SEEK:
+            gate._rd = _Portal(found=False)
+        else:
+            gate._rd = _Portal(x=portal_x if portal_x is not None else gate._cx + 160,
+                               area=42000)
+        return ctx, gate
+
+    # ---------------- P0-1：等镜头稳定闸 ----------------
+    def test_seek_waits_while_scene_moving_then_sweeps_after_stable(self):
+        """画面在动 ⇒ 一扫视都不发；稳了才发第 1 步（+35°）。"""
+        cfg = self._cfg()
+        ctx, gate = self._gate(cfg)
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch.object(EnterGate, "_probe_frames_moving",
+                             return_value=(True, 0.42)):
+            self.assertIsNone(gate.update(ctx))
+            ctx.motion.turn_deg.assert_not_called()
+            self.assertEqual(gate._phase, gate.SEEK)
+            self.assertFalse(gate._seek_stable_ok)
+        self.assertIn("镜头还在动", _joined_logs(ctx))
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch.object(EnterGate, "_probe_frames_moving",
+                             return_value=(False, 0.97)):
+            self.assertIsNone(gate.update(ctx))
+        ctx.motion.turn_deg.assert_called_once()
+        self.assertAlmostEqual(ctx.motion.turn_deg.call_args[0][0], 35.0, places=3)
+        self.assertTrue(gate._seek_stable_ok)
+        self.assertIn("镜头已稳", _joined_logs(ctx))
+
+    def test_stable_gate_off_sweeps_immediately(self):
+        """D006：`entry_stable_enabled=False` ⇒ 不探测、直接旧行为发扫视。"""
+        cfg = self._cfg(entry_stable_enabled=False)
+        ctx, gate = self._gate(cfg)
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch.object(EnterGate, "_probe_frames_moving",
+                             side_effect=AssertionError("off 不得探测")):
+            self.assertIsNone(gate.update(ctx))
+        ctx.motion.turn_deg.assert_called_once()
+
+    def test_seek_stable_wait_times_out_bounded(self):
+        """b54：等稳超时只判定漂移并继续复位等待；持续漂移超时才放弃（不永久放行）。"""
+        cfg = self._cfg(entry_stable_max_wait_sec=5.0,
+                        camera_drift_timeout_sec=12.0)
+        ctx, gate = self._gate(cfg)
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch.object(EnterGate, "_probe_frames_moving",
+                             return_value=(True, 0.40)):
+            gate.update(ctx)                       # clock=100：起等，复位输入
+            ctx.motion.turn_deg.assert_not_called()
+            self.assertTrue(ctx.motion.stop.called)
+            self.assertTrue(ctx.inp.release_all.called)
+            self.clock += 6.0
+            self.assertIsNone(gate.update(ctx))    # 超时 5s ⇒ 判漂移但继续等
+            ctx.motion.turn_deg.assert_not_called()
+            self.assertTrue(gate._cam_drift_detected)
+            self.clock += 6.5
+            self.assertEqual(gate.update(ctx), "Explore")  # 12.5s ⇒ 放弃本轮
+            ctx.motion.turn_deg.assert_not_called()
+        logs = _joined_logs(ctx)
+        self.assertIn("等镜头稳定超时", logs)
+        self.assertIn("判定无输入镜头漂移", logs)
+        self.assertIn("镜头持续漂移", logs)
+
+    # ---------------- P0-2：扫视帧差核验 ----------------
+    @staticmethod
+    def _sig_a():
+        a = np.zeros((36, 64), np.float32)
+        a[:, :32] = 1.0
+        return a
+
+    @staticmethod
+    def _sig_b():
+        b = np.zeros((36, 64), np.float32)
+        b[:, 32:] = 1.0
+        return b
+
+    def test_seek_zero_change_detected_and_flips_direction(self):
+        """转完画面零变化 ⇒ 计死步；连续 2 步 ⇒ 换向 + 步数清零重扫。"""
+        cfg = self._cfg(seek_settle_sec=0.01, seek_turn_verify_enabled=True,
+                        seek_dead_keep_direction_enabled=False)
+        ctx, gate = self._gate(cfg)
+        sig = self._sig_a()
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch.object(EnterGate, "_probe_frames_moving",
+                             return_value=(False, 0.99)), \
+                patch.object(EnterGate, "_frame_sig", return_value=sig):
+            gate.update(ctx)                       # 第 1 步 +35°
+            self.assertAlmostEqual(ctx.motion.turn_deg.call_args[0][0], 35.0, places=3)
+            gate.update(ctx)                       # settle 后画面没变 → 死步 1 → 第 2 步
+            self.assertEqual(gate._seek_dead_streak, 1)
+            self.assertAlmostEqual(ctx.motion.turn_deg.call_args[0][0], 35.0, places=3)
+            gate.update(ctx)                       # 死步 2 ⇒ 换向 + 步数清零（本拍不发令）
+            self.assertEqual(gate._seek_dir, -1.0)
+            self.assertEqual(gate._steps, 0)
+            self.assertEqual(gate._seek_unlock_retries, 1)
+            self.assertEqual(ctx.motion.turn_deg.call_count, 2)
+            gate.update(ctx)                       # 换向后第 1 步 = -35°
+            self.assertAlmostEqual(ctx.motion.turn_deg.call_args[0][0], -35.0, places=3)
+            self.assertEqual(gate._steps, 1)
+        logs = _joined_logs(ctx)
+        self.assertIn("扫视实测", logs)
+        self.assertIn("换向", logs)
+
+    def test_seek_dead_channel_gives_up_early_after_retries(self):
+        """重试次数耗尽仍零变化 ⇒ 提前交还 Explore（不再白烧 11 步）。"""
+        cfg = self._cfg(seek_settle_sec=0.01, seek_turn_verify_enabled=True,
+                        seek_dead_max_retries=0,
+                        seek_dead_keep_direction_enabled=False)
+        ctx, gate = self._gate(cfg)
+        sig = self._sig_a()
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch.object(EnterGate, "_probe_frames_moving",
+                             return_value=(False, 0.99)), \
+                patch.object(EnterGate, "_frame_sig", return_value=sig):
+            gate.update(ctx)                       # 第 1 步
+            gate.update(ctx)                       # 死步 1 → 第 2 步
+            nxt = gate.update(ctx)                 # 死步 2 → 无重试额度 → Explore
+        self.assertEqual(nxt, "Explore")
+        self.assertIn("提前交还 Explore", _joined_logs(ctx))
+
+    def test_seek_changed_frame_resets_dead_streak(self):
+        """画面真的变了（corr≈-1）⇒ 死步清零、不触发换向。"""
+        cfg = self._cfg(seek_settle_sec=0.01, seek_turn_verify_enabled=True)
+        ctx, gate = self._gate(cfg)
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch.object(EnterGate, "_probe_frames_moving",
+                             return_value=(False, 0.99)), \
+                patch.object(EnterGate, "_frame_sig",
+                             side_effect=[self._sig_a(), self._sig_b(),
+                                          self._sig_a(), self._sig_b()]):
+            gate.update(ctx)                       # 第 1 步（发令前存 sig_a）
+            gate.update(ctx)                       # settle 后 sig_b ⇒ 真转了
+        self.assertEqual(gate._seek_dead_streak, 0)
+        self.assertEqual(gate._seek_dir, 1.0)
+        self.assertNotIn("扫视实测", _joined_logs(ctx))
+
+    def test_seek_turn_verify_off_keeps_legacy(self):
+        """D006：`seek_turn_verify_enabled=False` ⇒ 不核验、不记忆签名。"""
+        cfg = self._cfg(seek_settle_sec=0.01, seek_turn_verify_enabled=False)
+        ctx, gate = self._gate(cfg)
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch.object(EnterGate, "_probe_frames_moving",
+                             return_value=(False, 0.99)), \
+                patch.object(EnterGate, "_frame_sig",
+                             side_effect=AssertionError("off 不得取缩略图")):
+            gate.update(ctx)
+            gate.update(ctx)
+        self.assertEqual(gate._seek_dead_streak, 0)
+        self.assertIsNone(gate._seek_sig_before)
+
+    # ---------------- P0-1：ALIGN 等稳闸 ----------------
+    def test_align_waits_while_scene_moving_then_turns(self):
+        cfg = self._cfg()
+        ctx, gate = self._gate(cfg, phase=EnterGate.ALIGN, portal_x=960 + 160)
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch.object(EnterGate, "_probe_frames_moving",
+                             return_value=(True, 0.55)):
+            self.assertIsNone(gate.update(ctx))
+            ctx.motion.turn_deg.assert_not_called()
+            self.assertEqual(gate._phase, gate.ALIGN)
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch.object(EnterGate, "_probe_frames_moving",
+                             return_value=(False, 0.98)):
+            gate.update(ctx)
+        ctx.motion.turn_deg.assert_called_once()
+        self.assertAlmostEqual(ctx.motion.turn_deg.call_args[0][0], 160.0 / 35.0,
+                               places=2)
+
+    def test_align_stable_timeout_skips_gate_for_session(self):
+        """D006 回退：`camera_guard_enabled=False` 时保留旧 b53「超时放行并永久跳过」。"""
+        cfg = self._cfg(entry_stable_max_wait_sec=5.0,
+                        camera_guard_enabled=False)
+        ctx, gate = self._gate(cfg, phase=EnterGate.ALIGN, portal_x=960 + 160)
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch.object(EnterGate, "_probe_frames_moving",
+                             return_value=(True, 0.50)):
+            gate.update(ctx)                       # 起等
+            ctx.motion.turn_deg.assert_not_called()
+            self.clock += 6.0
+            gate.update(ctx)                       # 超时 ⇒ 照常转
+        ctx.motion.turn_deg.assert_called_once()
+        self.assertTrue(gate._align_stable_skip)
+        self.assertIn("等镜头稳定超时", _joined_logs(ctx))
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch.object(EnterGate, "_probe_frames_moving",
+                             side_effect=AssertionError("超时后不得再探测")):
+            gate.update(ctx)
+        self.assertEqual(ctx.motion.turn_deg.call_count, 2)
+
+    def test_align_drift_never_permanently_skips_gate(self):
+        """b54：ALIGN 持续漂移超时只放弃本轮，不置永久 skip；稳定后下一拍照常转。"""
+        cfg = self._cfg(entry_stable_max_wait_sec=5.0,
+                        camera_drift_timeout_sec=12.0)
+        ctx, gate = self._gate(cfg, phase=EnterGate.ALIGN, portal_x=960 + 160)
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch.object(EnterGate, "_probe_frames_moving",
+                             return_value=(True, 0.50)):
+            gate.update(ctx)
+            ctx.motion.turn_deg.assert_not_called()
+            self.clock += 13.0
+            self.assertEqual(gate.update(ctx), "Explore")
+            ctx.motion.turn_deg.assert_not_called()
+        self.assertFalse(gate._align_stable_skip)
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch.object(EnterGate, "_probe_frames_moving",
+                             return_value=(False, 0.98)):
+            gate.update(ctx)
+        ctx.motion.turn_deg.assert_called_once()
+        self.assertAlmostEqual(ctx.motion.turn_deg.call_args[0][0], 160.0 / 35.0,
+                               places=2)
+
+    # ---------------- b54：无输入镜头漂移守卫 / 读数一致性 ----------------
+    def _b54_cfg(self, **over):
+        base = dict(
+            entry_stable_max_wait_sec=5.0, camera_drift_timeout_sec=12.0,
+            camera_guard_reset_interval_sec=1.0,
+            seek_accept_min_area=15000, seek_confirm_dx_px=24.0,
+            seek_confirm_area_ratio=0.35, seek_dead_keep_direction_enabled=True,
+        )
+        base.update(over)
+        return self._cfg(**base)
+
+    def test_b54_seek_first_frame_found_but_moving_stays_seek(self):
+        """b54：首帧已看到门但画面还在动 ⇒ 不切 ALIGN、不发令，先复位输入等稳。"""
+        cfg = self._b54_cfg()
+        ctx, gate = self._gate(cfg)
+        gate._rd = _Portal(x=1000, area=44000)
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch.object(EnterGate, "_probe_frames_moving",
+                             return_value=(True, 0.35)):
+            self.assertIsNone(gate.update(ctx))
+        self.assertEqual(gate._phase, gate.SEEK)
+        ctx.motion.turn_deg.assert_not_called()
+        self.assertTrue(ctx.motion.stop.called)
+        self.assertTrue(ctx.inp.release_all.called)
+        self.assertIn("无输入运动检测", _joined_logs(ctx))
+        self.clock += 0.5
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch.object(EnterGate, "_probe_frames_moving",
+                             return_value=(False, 0.97)):
+            self.assertIsNone(gate.update(ctx))
+        self.assertEqual(gate._phase, gate.ALIGN)
+        ctx.motion.turn_deg.assert_not_called()
+        self.assertIn("看到大门了", _joined_logs(ctx))
+
+    def test_b59_drift_reset_recenters_cursor_when_recenter_enabled(self):
+        """b59：cursor_park_enabled=False 但 cursor_recenter_enabled=True 时仍须回中。"""
+        cfg = self._b54_cfg()
+        ctx, gate = self._gate(cfg)
+        ctx.inp = Mock()
+        ctx.inp.park_cursor.return_value = True
+        ctx.inp.last_recenter_method = "clip"
+        pm = dict(cursor_park_enabled=False, cursor_recenter_enabled=True,
+                  cursor_park_x=960, cursor_park_y=540)
+        with patch.object(config, "PC_MOTION", pm):
+            gate._reset_camera_inputs(ctx, "camera_drift_reset")
+        ctx.inp.park_cursor.assert_called_once()
+        self.assertIn("光标居中复位成功", _joined_logs(ctx))
+        self.assertIn("方法=clip", _joined_logs(ctx))
+
+    def test_b59_drift_reset_no_cursor_call_when_both_off(self):
+        """D006：两个光标开关都关 ⇒ 不调用 park_cursor（b58 旧行为）。"""
+        cfg = self._b54_cfg()
+        ctx, gate = self._gate(cfg)
+        ctx.inp = Mock()
+        pm = dict(cursor_park_enabled=False, cursor_recenter_enabled=False,
+                  cursor_park_x=960, cursor_park_y=540)
+        with patch.object(config, "PC_MOTION", pm):
+            gate._reset_camera_inputs(ctx, "camera_drift_reset")
+        ctx.inp.park_cursor.assert_not_called()
+
+    def test_b54_seek_rejects_small_blue_candidate_accepts_oblique_portal(self):
+        """b54：小面积蓝光（6000）不当作门；真实斜视角门 44000 仍接受。"""
+        cfg = self._b54_cfg()
+        ctx, gate = self._gate(cfg)
+        gate._rd = _Portal(x=1000, area=6000)
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch.object(EnterGate, "_probe_frames_moving",
+                             return_value=(False, 0.97)):
+            self.assertIsNone(gate.update(ctx))
+        self.assertEqual(gate._phase, gate.SEEK)
+        self.assertIn("面积过小", _joined_logs(ctx))
+        ctx.motion.turn_deg.assert_called_once()     # 继续扫视而不是对准
+        ctx2, gate2 = self._gate(cfg)
+        gate2._rd = _Portal(x=1000, area=44000)
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch.object(EnterGate, "_probe_frames_moving",
+                             return_value=(False, 0.97)):
+            self.assertIsNone(gate2.update(ctx2))
+        self.assertEqual(gate2._phase, gate2.ALIGN)
+        self.assertNotIn("面积过小", _joined_logs(ctx2))
+
+    def test_b54_seek_rejects_two_frame_inconsistent_reading(self):
+        """b54：等稳前后门位差 >24px 或面积变化 >35% ⇒ 暂不接受、不发令。"""
+        cfg = self._b54_cfg()
+        for second in (dict(found=True, area=44000, center=(1100, 540)),
+                       dict(found=True, area=70000, center=(1000, 540))):
+            ctx, gate = self._gate(cfg)
+            gate._rd = _Portal(readings=[
+                dict(found=True, area=44000, center=(1000, 540)),
+                second])
+            with patch.object(config, "ENTER_GATE", cfg), \
+                    patch.object(EnterGate, "_probe_frames_moving",
+                                 return_value=(False, 0.97)):
+                self.assertIsNone(gate.update(ctx))
+            self.assertEqual(gate._phase, gate.SEEK)
+            ctx.motion.turn_deg.assert_not_called()
+            self.assertIn("两帧不一致", _joined_logs(ctx))
+
+    def test_b54_pure_wall_high_corr_keeps_direction_no_early_exit(self):
+        """b54：连续高相关只记日志，保持原方向扫满 look_max_steps，不换向/不提前退出。"""
+        cfg = self._b54_cfg(seek_settle_sec=0.01, seek_turn_verify_enabled=True,
+                            look_max_steps=4)
+        ctx, gate = self._gate(cfg)
+        sig = self._sig_a()
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch.object(EnterGate, "_probe_frames_moving",
+                             return_value=(False, 0.99)), \
+                patch.object(EnterGate, "_frame_sig", return_value=sig):
+            nxt = None
+            for _ in range(6):
+                nxt = gate.update(ctx)
+                if nxt == "Explore":
+                    break
+        self.assertEqual(nxt, "Explore")
+        self.assertEqual([round(c.args[0]) for c in ctx.motion.turn_deg.call_args_list],
+                         [35, 35, 35, 35])
+        self.assertEqual(gate._seek_dir, 1.0)
+        logs = _joined_logs(ctx)
+        self.assertIn("保持原方向继续扫满一圈", logs)
+        self.assertNotIn("提前交还 Explore", logs)
+        self.assertNotIn("并换向", logs)
+
+    def test_b54_camera_guard_off_keeps_b53_seek_timeout_release(self):
+        """D006：`camera_guard_enabled=False` ⇒ 退回 b53 等稳超时照常放行扫视。"""
+        cfg = self._cfg(entry_stable_max_wait_sec=5.0,
+                        camera_guard_enabled=False)
+        ctx, gate = self._gate(cfg)
+        with patch.object(config, "ENTER_GATE", cfg), \
+                patch.object(EnterGate, "_probe_frames_moving",
+                             return_value=(True, 0.40)):
+            gate.update(ctx)
+            ctx.motion.turn_deg.assert_not_called()
+            self.clock += 6.0
+            gate.update(ctx)
+        ctx.motion.turn_deg.assert_called_once()
+        self.assertFalse(gate._cam_drift_detected)
+
+    # ---------------- 工具函数 / 生产默认 / 接线钉子 ----------------
+    def test_frame_sig_degrades_on_stub_frames(self):
+        self.assertIsNone(EnterGate._frame_sig(object()))
+        self.assertIsNone(EnterGate._frame_sig(None))
+        self.assertIsNone(EnterGate._frame_sig(np.zeros((2, 2, 3), np.uint8)))
+        f = np.zeros((1080, 1920, 3), np.uint8)
+        f[300:700, 500:900] = 255
+        s = EnterGate._frame_sig(f)
+        self.assertIsNotNone(s)
+        self.assertEqual(tuple(s.shape), (36, 64))
+        self.assertAlmostEqual(EnterGate._sig_corr(s, s), 1.0, places=6)
+        self.assertLess(EnterGate._sig_corr(self._sig_a(), self._sig_b()), 0.0)
+
+    def test_b53_production_defaults_and_roi(self):
+        eg = config.ENTER_GATE
+        self.assertTrue(bool(eg.get("entry_stable_enabled")))
+        self.assertTrue(bool(eg.get("seek_turn_verify_enabled")))
+        self.assertGreater(float(eg.get("entry_stable_max_wait_sec", 0)), 0.0)
+        self.assertGreater(int(eg.get("seek_dead_max_retries", 0)), 0)
+        from core import hud
+        self.assertEqual(int(hud.PORTAL_ROI[2]), 1920,
+                         "b53：PortalReader 右边界必须含屏幕右缘（门贴右缘曾被裁偏 110px）")
+
+    def test_b54_production_defaults(self):
+        eg = config.ENTER_GATE
+        self.assertTrue(bool(eg.get("camera_guard_enabled")))
+        self.assertGreater(float(eg.get("camera_drift_timeout_sec", 0)), 0.0)
+        self.assertGreater(float(eg.get("camera_guard_reset_interval_sec", 0)), 0.0)
+        self.assertEqual(int(eg.get("seek_accept_min_area", 0)), 15000)
+        self.assertGreater(float(eg.get("seek_confirm_dx_px", 0)), 0.0)
+        self.assertGreater(float(eg.get("seek_confirm_area_ratio", 0)), 0.0)
+        self.assertTrue(bool(eg.get("seek_dead_keep_direction_enabled")))
+
+    def test_wiring_nails(self):
+        src = inspect.getsource(EnterGate)
+        for needle in ("entry_stable_enabled", "seek_turn_verify_enabled",
+                       "等镜头稳定超时", "扫视实测", "换向", "提前交还 Explore",
+                       "camera_guard_enabled", "camera_drift_timeout_sec",
+                       "判定无输入镜头漂移", "保持原方向继续扫满一圈"):
+            self.assertIn(needle, src)
+        src_up = inspect.getsource(EnterGate.update)
+        for needle in ("seek_turn_verify_enabled", "扫视实测",
+                       "提前交还 Explore", "seek_accept_min_area",
+                       "seek_confirm_dx_px", "_gate_scene_stable"):
+            self.assertIn(needle, src_up)
 
 
 if __name__ == "__main__":

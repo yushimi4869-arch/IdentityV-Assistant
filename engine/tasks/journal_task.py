@@ -1225,7 +1225,10 @@ class JournalTask(AutomationTask):
         """
         sell_raw = ctx.config.journal.model_dump() if hasattr(ctx.config, "journal") else {}
         return ChapterSellRunner(
-            UiAutomation(ctx, control, self._clock() + 120.0, "chapter_sell"),
+            UiAutomation(
+                ctx, control, self._clock() + 120.0, "chapter_sell",
+                ocr=RapidOcrEngine(shared=True, use_dml=False),
+            ),
             ChapterSellSettings.from_journal(sell_raw),
         )
 
@@ -1359,7 +1362,24 @@ class JournalTask(AutomationTask):
                 if self._sell_runner is not None and cycles_now > self._last_sell_cycles:
                     self._last_sell_cycles = cycles_now
                     self._sell_runner = self._build_sell_runner(ctx, control)
-                    await self._sell_runner.run_after_settle(cycles_now)
+                    sell_settings = getattr(self._sell_runner, "settings", None)
+                    should_sell = (
+                        bool(sell_settings.should_sell(cycles_now))
+                        if callable(getattr(sell_settings, "should_sell", None))
+                        else False
+                    )
+                    if should_sell:
+                        was_resumed = control.resumed.is_set()
+                        if was_resumed:
+                            control.resumed.clear()
+                            await asyncio.sleep(0.8)  # wait for FSM tick to park & stop DML OCR
+                        try:
+                            await self._sell_runner.run_after_settle(cycles_now)
+                        finally:
+                            if was_resumed:
+                                control.resumed.set()
+                    else:
+                        await self._sell_runner.run_after_settle(cycles_now)
                 # ★ 2026-12-19 b41（D006 可回退）：轮间领取对局奖励。
                 #   12-18 夜 loop=150 使 `_maybe_claim_battle_rewards`（只在 COMPLETED
                 #   调用）永不触发 ⇒ 3 局后不领奖。这里在每局 Settle 回大厅后的

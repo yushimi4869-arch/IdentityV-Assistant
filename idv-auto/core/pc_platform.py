@@ -945,6 +945,26 @@ class WindowsInput:
             x, y = humanize.jitter_point(x, y)
         self._move_absolute(x, y)
 
+    def park_cursor(self):
+        """★ b55：用 SetCursorPos 静默把光标移回客户区中心（不产生鼠标位移事件）。
+
+        桌面分身子会话里游戏没锁住光标，光标一旦停在屏幕边缘附近，镜头会被
+        「光标相对中心的偏移」持续带偏。SetCursorPos 不会生成原始鼠标输入，
+        所以不会反向转动镜头。返回是否成功；失败不抛。
+        """
+        cfg = dict(getattr(config, "PC_MOTION", {}) or {})
+        if not bool(cfg.get("cursor_park_enabled", False)):
+            return False
+        try:
+            vw, vh = self.view_size
+            x = cfg.get("cursor_park_x", vw / 2.0)
+            y = cfg.get("cursor_park_y", vh / 2.0)
+            cx, cy = self._client_point(x, y)
+            sx, sy = self._transport.client_to_screen(cx, cy)
+            return bool(ctypes.windll.user32.SetCursorPos(int(sx), int(sy)))
+        except Exception:                          # noqa: BLE001
+            return False
+
     def down(self, x, y, human=True):
         if human:
             x, y = humanize.jitter_point(x, y)
@@ -985,6 +1005,8 @@ class WindowsInput:
             time.sleep(max(0.0, float(hold_ms)) / 1000.0)
         finally:
             self.right_up()
+        if x is not None and y is not None:
+            self.park_cursor()
 
     def mouse_click(self, button="right", x=None, y=None, hold_ms=70):
         """点一次指定鼠标键：right / middle / x1 / x2（PC SendInput 通道）。
@@ -1033,6 +1055,7 @@ class WindowsInput:
             time.sleep(hold_ms / 1000.0)
         finally:
             self.up()
+        self.park_cursor()
 
     def left_click(self, hold_ms=70):
         """原地左键：不移动光标，直接发 MOUSE_LEFT_DOWN（PC 3D 锁鼠态出刀）。
@@ -1066,6 +1089,7 @@ class WindowsInput:
                 self._move_absolute(x, y)
         finally:
             self.up()
+        self.park_cursor()
 
     def release_all(self):
         errors = []
