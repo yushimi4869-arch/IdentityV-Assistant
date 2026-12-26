@@ -2475,6 +2475,10 @@ SETTLE = dict(
     # ★ 2026-12-25 b62（D006 可回退）：Submit 已按过 1 次 L 后若探索目标未达标（如 12000/15000），
     #   停止盲重试并明确日志告警（揭示真相 L 被游戏锁定）
     submit_l_goal_check_enabled=True,
+    # ★ 2026-12-26 b67（D006 可回退）：本会话已结算过对局（ctx.rounds > 0）回到 Prepare 后，
+    #   尚未点「开始推演」前若单帧 OCR 未定论（如退出背包/出售淡入帧），禁止盲信大厅易误阳性的
+    #   in_match() 直接交棒 Explore；False 回退旧行为。
+    post_round_skip_unknown_in_match_enabled=True,
 )
 
 # ---------- 画面「僵死」看门狗（`core/watchdog.StallWatchdog`）----------

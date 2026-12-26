@@ -227,6 +227,12 @@ class JournalSettings:
     # 2026-12-21 起默认开启「活动 → 每日签到」确定性流程；False 回退到不签到（D006）。
     journal_checkin: bool = True
     journal_rewards: bool = False
+    # 2026-12-19 b41（D006 可回退）：轮间领取「今日前三场战斗」奖励。
+    battle_claim_midrun_enabled: bool = True
+    battle_claim_midrun_min_matches: int = 0
+    # 2026-12-26 b65（D006 可回退）：跨午夜会话局数计数修复；False 回退旧的
+    # rounds_today - _start_rounds 算法。
+    cross_midnight_cycle_fix_enabled: bool = True
 
     @classmethod
     def from_config(cls, config: EngineConfig) -> "JournalSettings":
@@ -268,6 +274,11 @@ class JournalSettings:
                 _DEFAULT_JOURNAL["disconnect_max_reconnects"], 0, 10),
             journal_checkin=bool(raw.get("journal_checkin", True)),
             journal_rewards=bool(raw.get("journal_rewards", False)),
+            battle_claim_midrun_enabled=bool(raw.get("battle_claim_midrun_enabled", True)),
+            battle_claim_midrun_min_matches=_integer(
+                raw.get("battle_claim_midrun_min_matches"), 0, 0, 30),
+            cross_midnight_cycle_fix_enabled=bool(
+                raw.get("cross_midnight_cycle_fix_enabled", True)),
         )
 
 
@@ -621,6 +632,11 @@ class IdvAutoJournalRuntime:
         self._previous_backend = None
         self._start_rounds = 0
         self._recorded_rounds = 0
+        self._session_rounds = 0
+        self._recorded_session_rounds = 0
+        self._last_quota_day: str | None = None
+        self._last_rounds_today = 0
+        self._last_ctx_rounds = 0
         self._round_started_at: str | None = None
         self._round_started_mono: float | None = None
         self._round_peaks: dict[str, Any] | None = None
@@ -662,6 +678,10 @@ class IdvAutoJournalRuntime:
             log_path=str(self._runtime_dir / "logs" / "rounds.jsonl"))
         self._start_rounds = self.quota.rounds_today
         self._recorded_rounds = self.quota.rounds_today
+        self._session_rounds = 0
+        self._recorded_session_rounds = 0
+        self._last_quota_day = getattr(self.quota, "day", None)
+        self._last_rounds_today = int(getattr(self.quota, "rounds_today", 0) or 0)
 
         log_path = self._runtime_dir / "logs" / f"journal_{time.strftime('%Y%m%d_%H%M%S')}.log"
         ctx = modules.state.Context(
@@ -670,6 +690,7 @@ class IdvAutoJournalRuntime:
             log_path=str(log_path), quota=self.quota, motion=self.motion, strict=False)
         ctx.entry_start_waypoint = 0
         ctx.entry_node_kick_needed = True
+        self._last_ctx_rounds = int(getattr(ctx, "rounds", 0) or 0)
         self.journal_ctx = ctx
 
         try:
@@ -805,6 +826,44 @@ class IdvAutoJournalRuntime:
         return self._fsm_started_at
 
     # ---- per-round ledger ----
+    def _sync_session_rounds(self) -> int:
+        """Return completed rounds for this runtime session, surviving midnight rollover.
+
+        ``quota.rounds_today`` resets to 0 when ``quota.day`` advances past
+        midnight; subtracting ``_start_rounds`` then pins ``completed_cycles``
+        at 0 and blocks ``_write_history_row()`` for every later round.
+        """
+        quota = self.quota
+        if not bool(getattr(self.settings, "cross_midnight_cycle_fix_enabled", True)):
+            return max(0, (int(getattr(quota, "rounds_today", 0) or 0) if quota else 0) - self._start_rounds)
+        ctx = self.journal_ctx
+        ctx_rounds = int(getattr(ctx, "rounds", 0) or 0) if ctx is not None else 0
+        ctx_delta = max(0, ctx_rounds - self._last_ctx_rounds)
+        if ctx_rounds > self._last_ctx_rounds:
+            self._last_ctx_rounds = ctx_rounds
+
+        quota_delta = 0
+        if quota is not None:
+            day = getattr(quota, "day", None)
+            rounds_today = int(getattr(quota, "rounds_today", 0) or 0)
+            if self._last_quota_day is not None and day != self._last_quota_day:
+                self._last_quota_day = day
+                # Only fall back to rounds_today on rollover when ctx.rounds did
+                # not track this round and a round was actually in flight.
+                quota_delta = (
+                    max(0, rounds_today)
+                    if (ctx_delta == 0 and self._round_started_at is not None)
+                    else 0
+                )
+                self._last_rounds_today = rounds_today
+            else:
+                quota_delta = max(0, rounds_today - self._last_rounds_today)
+                if rounds_today >= self._last_rounds_today:
+                    self._last_rounds_today = rounds_today
+
+        self._session_rounds += ctx_delta if ctx_delta > 0 else quota_delta
+        return self._session_rounds
+
     def _track_round(self) -> None:
         """Capture one history row per round; never raises into the FSM thread.
 
@@ -827,7 +886,12 @@ class IdvAutoJournalRuntime:
                 return
             if self._round_started_at is None:
                 return
-            if quota.rounds_today > self._recorded_rounds:
+            completed = self._sync_session_rounds()
+            if bool(getattr(self.settings, "cross_midnight_cycle_fix_enabled", True)):
+                should_record = completed > self._recorded_session_rounds
+            else:
+                should_record = quota.rounds_today > self._recorded_rounds
+            if should_record:
                 self._sample_peaks()
                 self._write_history_row()
             self._round_started_at = None
@@ -902,6 +966,7 @@ class IdvAutoJournalRuntime:
                              encoding="utf-8")
         os.replace(temporary, path)
         self._recorded_rounds = self.quota.rounds_today if self.quota else self._recorded_rounds
+        self._recorded_session_rounds = self._session_rounds
         self._say(f"[journal] 跑局记录 +1：{row['outcome']} · {row['duration_sec']}s · "
                   f"价值 {row['value']} · 紫箱 {row['purple_confirmed']}/{row['purple_max']}")
 
@@ -997,7 +1062,7 @@ class IdvAutoJournalRuntime:
             self._snapshot.update({
                 "stage": _progress_stage(state),
                 "fsm_state": state,
-                "completed_cycles": max(0, (self.quota.rounds_today if self.quota else 0) - self._start_rounds),
+                "completed_cycles": self._sync_session_rounds(),
                 "blocked_actions": int(getattr(ctx, "blocked", 0) or 0) if ctx else 0,
                 "intent_count": len(getattr(ctx, "intents", []) or []) if ctx else 0,
                 **metrics,
@@ -1177,6 +1242,14 @@ class JournalTask(AutomationTask):
         self._last_claim_cycles = 0
         self._sell_runner: ChapterSellRunner | None = None
         self._last_sell_cycles = 0
+        # 2026-12-26 b65: dedicated FSM hold events between Settle->Prepare so
+        # chapter_sell / battle_claim_midrun never clear control.resumed (which
+        # deadlocks UiAutomation.check) and never race Prepare's repair clicks.
+        self._cycle_lock = threading.Lock()
+        self._cycle_pause_event = threading.Event()
+        self._cycle_resume_event = threading.Event()
+        self._cycle_resume_event.set()
+        self._cycle_done_for = 0
 
     async def _maybe_run_journal_daily(
         self,
@@ -1237,6 +1310,11 @@ class JournalTask(AutomationTask):
         self._base_cycles = 0
         self.cycles = 0
         self._last_sell_cycles = 0
+        self._last_claim_cycles = 0
+        self._claim_attempts = 0
+        self._cycle_done_for = 0
+        self._cycle_pause_event.clear()
+        self._cycle_resume_event.set()
         self._sell_runner = self._build_sell_runner(ctx, control)
         await self._log(ctx, "info",
                         f"journal 启动：地图 {settings.map}，难度 {settings.map_difficulty}，"
@@ -1317,7 +1395,7 @@ class JournalTask(AutomationTask):
             await self._progress(ctx, runtime, settings, started, control)
             thread = threading.Thread(
                 target=self._fsm_loop,
-                args=(runtime, control, stop, settings, started),
+                args=(runtime, control, stop, settings, started, ctx),
                 name="journal-fsm", daemon=True,
             )
             thread.start()
@@ -1359,6 +1437,7 @@ class JournalTask(AutomationTask):
                     await self._progress(ctx, runtime, settings, started, control)
                     last_state = state_key
                     last_emit = time.monotonic()
+                should_sell = False
                 if self._sell_runner is not None and cycles_now > self._last_sell_cycles:
                     self._last_sell_cycles = cycles_now
                     self._sell_runner = self._build_sell_runner(ctx, control)
@@ -1368,32 +1447,44 @@ class JournalTask(AutomationTask):
                         if callable(getattr(sell_settings, "should_sell", None))
                         else False
                     )
-                    if should_sell:
-                        was_resumed = control.resumed.is_set()
-                        if was_resumed:
-                            control.resumed.clear()
-                            await asyncio.sleep(0.8)  # wait for FSM tick to park & stop DML OCR
-                        try:
-                            await self._sell_runner.run_after_settle(cycles_now)
-                        finally:
-                            if was_resumed:
-                                control.resumed.set()
-                    else:
+                    if not should_sell:
                         await self._sell_runner.run_after_settle(cycles_now)
                 # ★ 2026-12-19 b41（D006 可回退）：轮间领取对局奖励。
-                #   12-18 夜 loop=150 使 `_maybe_claim_battle_rewards`（只在 COMPLETED
-                #   调用）永不触发 ⇒ 3 局后不领奖。这里在每局 Settle 回大厅后的
-                #   第一个 tick（completed_cycles 递增瞬间）检查门槛并领一次。
+                need_claim = False
                 if (self._claim_attempts < 2
-                        and bool(getattr(settings, "battle_claim_midrun_enabled", True))):
+                        and bool(getattr(settings, "battle_claim_midrun_enabled", True))
+                        and cycles_now > self._last_claim_cycles):
                     claim_ok, min_matches = self._claim_gate(ctx)
                     override = int(getattr(settings, "battle_claim_midrun_min_matches", 0) or 0)
                     if override > 0:
                         min_matches = override
-                    if (claim_ok and min_matches > 0 and cycles_now >= min_matches
-                            and cycles_now > self._last_claim_cycles):
-                        self._last_claim_cycles = cycles_now
-                        await self._claim_battle_rewards_midrun(ctx, control, cycles_now)
+                    need_claim = bool(claim_ok and min_matches > 0 and cycles_now >= min_matches)
+                if should_sell or need_claim:
+                    hold_deadline = self._clock() + 2.0
+                    while (not self._cycle_pause_event.is_set()
+                           and not control.cancelled.is_set()
+                           and thread is not None and thread.is_alive()
+                           and self._clock() < hold_deadline):
+                        await asyncio.sleep(0.02)
+                    try:
+                        if should_sell and not control.cancelled.is_set():
+                            await self._sell_runner.run_after_settle(cycles_now)
+                            if (getattr(ctx, "window", None) is not None
+                                    and not control.cancelled.is_set()):
+                                # Let the backpack/sell -> lobby fade-in finish before Prepare grabs a frame.
+                                await asyncio.sleep(1.0)
+                        if need_claim and not control.cancelled.is_set():
+                            self._last_claim_cycles = cycles_now
+                            self.cycles = max(self.cycles, cycles_now)
+                            keep_in_journal = settings.loop <= 0 or cycles_now < settings.loop
+                            await self._claim_battle_rewards_midrun(
+                                ctx, control, cycles_now, keep_in_journal=keep_in_journal,
+                            )
+                    finally:
+                        with self._cycle_lock:
+                            if cycles_now > self._cycle_done_for:
+                                self._cycle_done_for = cycles_now
+                            self._cycle_resume_event.set()
                 await asyncio.sleep(0.05)
         except JournalResolutionError as error:
             reason = await self._fail(ctx, ErrorCode.RESOLUTION_UNSUPPORTED, error, runtime=runtime)
@@ -1410,6 +1501,8 @@ class JournalTask(AutomationTask):
             reason = await self._fail(ctx, ErrorCode.ENGINE_CRASHED, error, runtime=runtime)
         finally:
             stop.set()
+            with self._cycle_lock:
+                self._cycle_resume_event.set()
             if hasattr(runtime, "request_stop"):
                 runtime.request_stop()
             await self._release(runtime)
@@ -1449,31 +1542,50 @@ class JournalTask(AutomationTask):
             return False, 0
         return True, max(1, int(getattr(routine_cfg, "battle_stats_min_matches", 3) or 3))
 
+    def _needs_midrun_hold(
+        self,
+        ctx: AutomationContext | None,
+        settings: JournalSettings,
+        cycles_total: int,
+    ) -> bool:
+        sell_runner = self._sell_runner
+        if sell_runner is not None:
+            sell_settings = getattr(sell_runner, "settings", None)
+            if callable(getattr(sell_settings, "should_sell", None)) and sell_settings.should_sell(cycles_total):
+                if cycles_total > self._last_sell_cycles:
+                    return True
+        if (ctx is not None
+                and self._claim_attempts < 2
+                and bool(getattr(settings, "battle_claim_midrun_enabled", True))
+                and cycles_total > self._last_claim_cycles):
+            claim_ok, min_matches = self._claim_gate(ctx)
+            override = int(getattr(settings, "battle_claim_midrun_min_matches", 0) or 0)
+            if override > 0:
+                min_matches = override
+            if claim_ok and min_matches > 0 and cycles_total >= min_matches:
+                return True
+        return False
+
     async def _claim_battle_rewards_midrun(
         self,
         ctx: AutomationContext,
         control: TaskControl,
         cycles_now: int,
+        *,
+        keep_in_journal: bool = False,
     ) -> None:
         """轮间领取「今日前三场战斗」奖励。
 
-        ★ 2026-12-19 b41（D006 回退：`battle_claim_midrun_enabled=False`）。
-        为什么必须挂起 FSM：领取流程在**大厅**（推理之径→对战统计）点击 OCR 文本，
-        与 FSM 的 `Prepare` 采购点击共用同一窗口，同时跑会互相抢焦点/误点。
-        这里复用 FSM 自带的暂停闸（`control.resumed`）：清标志 → FSM 下一拍
-        `release_all()` 并原地等待 → 领完恢复。领取本身有 120s 硬 deadline，
-        失败只记 warning，绝不影响下一局。
+        ★ 2026-12-19 b41 / 2026-12-26 b65：
+        不再清除 ``control.resumed``（``UiAutomation.check()`` 会将其视作用户暂停而
+        永久死锁），改由 ``_fsm_loop`` 在 Settle→Prepare 边界通过独立事件挂起。
         """
-        was_resumed = control.resumed.is_set()
         await self._log(
             ctx, "info",
             f"已完成 {cycles_now} 局，暂停 FSM 前往推理之径领取对局奖励",
         )
         status = "failed"
         message = ""
-        if was_resumed:
-            control.resumed.clear()
-            await asyncio.sleep(0.8)     # 让 FSM 走到暂停分支并释放按键
         try:
             runner = LoginRoutineRunner(ctx, control, time.monotonic() + 120)
             result = await runner.run_battle_stats_only(return_home=True)
@@ -1483,13 +1595,17 @@ class JournalTask(AutomationTask):
                 ctx, "info" if status in ("done", "skipped_already") else "warning",
                 f"轮间领取对局奖励：{status} {message}".strip(),
             )
+            if (keep_in_journal
+                    and self._reconnect_handler is None
+                    and getattr(ctx, "window", None) is not None
+                    and getattr(ctx, "capture", None) is not None):
+                entry = await ensure_mode_entry(ctx, control, "journal")
+                if entry.status == "unknown":
+                    await self._log(ctx, "warning", f"领奖后返回加页手记未确定：{entry.detail}")
         except asyncio.CancelledError:
             raise
         except Exception as error:      # noqa: BLE001 - 领取失败不影响下一局
             await self._log(ctx, "warning", f"轮间领取对局奖励失败：{error}")
-        finally:
-            if was_resumed:
-                control.resumed.set()
         self._claim_attempts += 1
         if status in ("done", "skipped_already"):
             self._claim_attempts = 99
@@ -1500,6 +1616,8 @@ class JournalTask(AutomationTask):
         runtime: Any,
         control: TaskControl,
     ) -> None:
+        if self._claim_attempts >= 99:
+            return
         enabled, min_matches = self._claim_gate(ctx)
         if not enabled:
             return
@@ -1537,8 +1655,11 @@ class JournalTask(AutomationTask):
 
     # ---- thread loop ----
     def _fsm_loop(self, runtime: Any, control: TaskControl, stop: threading.Event,
-                  settings: JournalSettings, started: float) -> None:
+                  settings: JournalSettings, started: float,
+                  ctx: AutomationContext | None = None) -> None:
         paused = False
+        prev_cycles = 0
+        hold_ctx = ctx if ctx is not None else getattr(runtime, "engine_ctx", None)
         try:
             while not stop.is_set():
                 if control.cancelled.is_set():
@@ -1594,6 +1715,33 @@ class JournalTask(AutomationTask):
                 except BaseException as error:      # noqa: BLE001
                     runtime._record_error("error", error, where="fsm:tick")
                     return
+                cycles_after = int(runtime.snapshot().get("completed_cycles", 0) or 0)
+                if cycles_after > prev_cycles:
+                    prev_cycles = cycles_after
+                    if not (settings.loop > 0 and cycles_after >= settings.loop):
+                        cycles_total = self._base_cycles + cycles_after
+                        with self._cycle_lock:
+                            need_hold = (
+                                cycles_total > self._cycle_done_for
+                                and self._needs_midrun_hold(hold_ctx, settings, cycles_total)
+                            )
+                            if need_hold:
+                                self._cycle_resume_event.clear()
+                                self._cycle_pause_event.set()
+                        if need_hold:
+                            self._safe_release(runtime)
+                            self._say_safe(runtime, f"[journal] 第 {cycles_total} 局完成，挂起 FSM 等待轮间流程")
+                            while (not self._cycle_resume_event.is_set()
+                                   and not stop.is_set()
+                                   and not control.cancelled.is_set()):
+                                self._cycle_resume_event.wait(0.05)
+                            self._cycle_pause_event.clear()
+                            if control.cancelled.is_set():
+                                runtime.mark_finished("stopped")
+                                return
+                            if stop.is_set():
+                                return
+                            self._say_safe(runtime, "[journal] 轮间流程完成，恢复 FSM")
         except BaseException as outer:      # noqa: BLE001 - handler must not die silently
             try:
                 runtime._record_error("error", outer, where="fsm_loop:outer")

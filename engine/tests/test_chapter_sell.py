@@ -440,3 +440,43 @@ def test_lock_marks_and_amount_sums_are_not_decision_inputs() -> None:
         # No price-sum comparison: no accumulation of per-item prices then
         # equality/inequality against the total in the sell flow.
         assert "sum(" not in code, rel
+
+
+def test_tidy_accepts_dropped_leading_char_and_close_uses_fraction_click() -> None:
+    calls: list[tuple[str, tuple[float, ...]]] = []
+
+    class LiveLikeDriver(FakeDriver):
+        def __init__(self) -> None:
+            super().__init__(total_script=[28900, 0], grid_empty=False, back_text=False)
+            self.category_already_chapter = True
+
+        async def find_text(self, *labels: str, rect: tuple[float, ...] | None = None) -> bool:
+            if rect == ROI_BACK_ARROW:
+                return False
+            if rect == (0.76, 0.16, 0.10, 0.12) and "辞章" in labels:
+                return self.category_already_chapter
+            return False
+
+        async def click_text(self, *labels: str, action: str = "",
+                             rect: tuple[float, ...] | None = None) -> bool:
+            if action == "chapter_sell_tidy":
+                assert "键整理" in labels
+            if action == "chapter_sell_quality_dropdown":
+                assert "独特" in labels and "奇珍" in labels
+            return await super().click_text(*labels, action=action, rect=rect)
+
+        async def click_reference(self, rect: Any, action: str = "") -> bool:
+            raise AssertionError("UiAutomation.click_reference expects Point, not ROI tuple")
+
+        async def click_reference_fraction(self, rect: tuple[float, ...], action: str = "") -> bool:
+            calls.append((action, rect))
+            return True
+
+    driver = LiveLikeDriver()
+    runner = ChapterSellRunner(
+        driver, ChapterSellSettings(enabled=True, interval="every", qualities=("unique", "rare")))
+    status = _run(runner.run_after_settle(1))
+    assert status == SELL_STATUS_SUCCESS
+    assert "category_chapter" not in runner.steps
+    assert calls == [("chapter_sell_back", ROI_BACK_ARROW)]
+    assert driver.presses == []

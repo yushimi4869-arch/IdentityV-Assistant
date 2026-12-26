@@ -1610,13 +1610,14 @@ class Prepare(_Base):
         #        它分不出"门开了没"（那正是 09-28 那个 bug 的成因）。
         #        `LobbyWait` 有更长的 `MIN_WAIT` + 连击闸，把"等倒计时"这件事交给它。
         if not self._first_click_t:
-            # 本局**还没点过**「开始推演」→ 沿用旧行为。
-            # 场景：程序启动时上一局还没结束 → 人已经在局内。此时**没有任何按钮可点**，
-            # 若连兜底都不许，就会在整个对局里干站着。
-            # ⚠️ 已知残余风险：大厅画面里 `in_match` 也可能为真（大厅就有指引线/眼睛，
-            #    09-28 实拍），所以"大厅 + OCR 丢字"时这条会误判进 Explore。
-            #    但正常大厅 OCR 读得到 `lobby`（走上面那条分支），所以窗口很窄 ——
-            #    与"启动即在局内却永久卡死"相比，这个取舍更划算。
+            # 本局**还没点过**「开始推演」→ 沿用旧行为（仅首局启动且尚未结算过时允许兜底）。
+            # ★ 2026-12-26 b67（D006 可回退）：若本会话已完成 ≥1 局结算（ctx.rounds > 0），
+            #   Prepare 必是从 Settle 大厅确认后交回的，绝不可能处于“启动时上一局未结束”。
+            #   此时若退出背包/出售页淡入导致单帧 OCR 未定论，盲信 in_match() 会把大厅当 Explore 乱走。
+            if (bool(getattr(config, "SETTLE", {}).get(
+                    "post_round_skip_unknown_in_match_enabled", False))
+                    and int(getattr(ctx, "rounds", 0) or 0) > 0):
+                return None
             if in_match(ctx.perceive()):
                 self._note(ctx, "[Prepare] OCR 未定论，但检出局内特征 → 交棒 Explore")
                 return "Explore"

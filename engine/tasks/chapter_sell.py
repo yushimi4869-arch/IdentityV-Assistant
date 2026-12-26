@@ -44,6 +44,7 @@ successful confirm into ``failed``.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -105,7 +106,7 @@ ROI_GRID: QualityRect = (0.66, 0.23, 0.31, 0.52)           # 右侧仓库物品�
 ROI_MOVE_ALL: QualityRect = (0.85, 0.85, 0.14, 0.10)       # 「全部移入」OCR x[0.870,0.967] y[0.869,0.913]
 ROI_CONFIRM_SELL: QualityRect = (0.22, 0.87, 0.20, 0.10)    # 左下「确认出售」post-move x[0.292,0.394] y[0.903,0.952]
 ROI_SELL_TOTAL: QualityRect = (0.10, 0.82, 0.50, 0.12)      # 「出售总计」post-move x[0.270,0.417] y[0.844,0.883]
-ROI_BACK_ARROW: QualityRect = (0.00, 0.02, 0.08, 0.10)      # 左上返回箭头（成功后只点一次）
+ROI_BACK_ARROW: QualityRect = (0.012, 0.019, 0.036, 0.064)   # 左上返回门图标（实测 1920x1080 中心≈(56,51)，只点一次）
 ROI_CONFIRM_MODAL: QualityRect = (0.30, 0.30, 0.40, 0.40)   # 二次确认弹窗（D006 兜底探测，默认关）
 
 
@@ -281,22 +282,35 @@ class ChapterSellRunner:
     # -- fixed flow -----------------------------------------------------------
 
     async def _open_backpack(self) -> None:
-        await self._step("open_backpack", ("背包",), ROI_BACKPACK_NAV, "chapter_sell_open_backpack")
-        await self._step("tidy", ("一键整理",), ROI_TIDY, "chapter_sell_tidy")
-        await self._step("sell_nav", ("出售",), ROI_SELL_NAV, "chapter_sell_sell_nav")
-        await self._step("category_dropdown", ("全部",), ROI_CATEGORY_DD, "chapter_sell_category_dropdown")
-        # 「辞章」只在类别下拉菜单 ROI 内命中，避开顶部仓库 tab 的同名文本。
-        await self._step("category_chapter", ("辞章",), ROI_CATEGORY_MENU, "chapter_sell_category_chapter")
+        await self._step("open_backpack", ("背包",), ROI_BACKPACK_NAV, "chapter_sell_open_backpack", attempts=3)
+        # RapidOCR drops the stylized leading "一" on the crimson ribbon button ("键整理", conf=1.00).
+        await self._step("tidy", ("一键整理", "键整理"), ROI_TIDY, "chapter_sell_tidy", attempts=4)
+        await self._step("sell_nav", ("出售",), ROI_SELL_NAV, "chapter_sell_sell_nav", attempts=4)
+        if not await self.driver.find_text("辞章", rect=ROI_CATEGORY_DD):
+            await self._step(
+                "category_dropdown", ("全部", "道具", "辞章"), ROI_CATEGORY_DD,
+                "chapter_sell_category_dropdown", attempts=3,
+            )
+            # 「辞章」只在类别下拉菜单 ROI 内命中，避开顶部仓库 tab 的同名文本。
+            await self._step(
+                "category_chapter", ("辞章",), ROI_CATEGORY_MENU,
+                "chapter_sell_category_chapter", attempts=3,
+            )
 
     async def _sell_one_quality(self, quality: str) -> dict[str, str]:
         label = QUALITY_LABELS_ZH.get(quality, quality)
         state = _QualityState()
         try:
-            # 每轮都重新打开右品质下拉并重新选，不假设上一轮选择还在。
-            await self._step(f"quality_dropdown:{label}", ("全部",), ROI_QUALITY_DD,
-                             "chapter_sell_quality_dropdown")
-            await self._step(f"quality_pick:{label}", (label,), ROI_QUALITY_MENU,
-                             "chapter_sell_quality_pick")
+            # 每轮都重新打开右品质下拉并重新选；上一品质选完后下拉文案会变为上一品质名。
+            await self._step(
+                f"quality_dropdown:{label}",
+                ("全部", "独特", "奇珍", "稀世", "虚妄", "普通"),
+                ROI_QUALITY_DD, "chapter_sell_quality_dropdown", attempts=3,
+            )
+            await self._step(
+                f"quality_pick:{label}", (label,), ROI_QUALITY_MENU,
+                "chapter_sell_quality_pick", attempts=3,
+            )
 
             # 判空必须发生在点「全部移入」之前；只用右侧网格几何/灰度，
             # 禁止用顶部「当前数量/容量 n/160」总量判断本品质是否有货。
@@ -350,7 +364,11 @@ class ChapterSellRunner:
                                                       rect=ROI_BACK_ARROW)
         if not backed:
             with contextlib.suppress(Exception):
-                backed = await self.driver.click_reference(ROI_BACK_ARROW, "chapter_sell_back")
+                frac_click = getattr(self.driver, "click_reference_fraction", None)
+                if callable(frac_click):
+                    backed = await frac_click(ROI_BACK_ARROW, "chapter_sell_back")
+                else:
+                    backed = await self.driver.click_reference(ROI_BACK_ARROW, "chapter_sell_back")
         if not backed:
             await self._log("warning", "[chapter_sell] 返回箭头未命中，ESC 兜底")
             with contextlib.suppress(Exception):
@@ -361,11 +379,21 @@ class ChapterSellRunner:
     async def _step(
         self, step: str, labels: tuple[str, ...],
         rect: QualityRect | None, action: str,
+        *, attempts: int = 1, delay_sec: float = 0.45,
     ) -> None:
         self.steps.append(step)
-        ok = await self.driver.click_text(*labels, action=action, rect=rect)
-        if not ok:
-            raise ChapterSellStepFailed(step, labels)
+        total = max(1, int(attempts))
+        for idx in range(total):
+            ok = await self.driver.click_text(*labels, action=action, rect=rect)
+            if ok:
+                return
+            if idx + 1 < total:
+                sleep_fn = getattr(self.driver, "sleep", None)
+                if callable(sleep_fn):
+                    await sleep_fn(delay_sec)
+                else:
+                    await asyncio.sleep(delay_sec)
+        raise ChapterSellStepFailed(step, labels)
 
     @staticmethod
     def _aggregate(per_quality: list[dict[str, str]]) -> str:

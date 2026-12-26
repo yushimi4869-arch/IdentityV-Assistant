@@ -251,6 +251,8 @@ class JournalConfig(_ConfigModel):
     #   Settle 回大厅即检查 rounds_today ≥ 门槛并领一次，最多尝试 2 局。
     battle_claim_midrun_enabled: StrictBool = True
     battle_claim_midrun_min_matches: Annotated[StrictInt, Field(ge=0, le=30)] = 0
+    # ★ 2026-12-26 b65（D006 可回退）：跨午夜会话局数计数修复。
+    cross_midnight_cycle_fix_enabled: StrictBool = True
     # ★ 2026-12-21：加页手记大厅「活动 → 每日签到」确定性流程（大厅右侧活动→左栏每日签到→
     #   日历今日格子→确认记录），默认开启；置 False 即回退为完全不签到（D006）。
     journal_checkin: StrictBool = True

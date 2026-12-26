@@ -546,6 +546,36 @@ class Wave2CDec17ReliabilityTests(unittest.TestCase):
         c2._after_locate_failure(100.0, "view_unknown_loop", ctx=ctx2, act=act, ready={"nav_map": True})
         self.assertEqual(called2, [])
 
+    def test_prepare_post_round_ignores_unknown_in_match_handoff(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        import config as cfg
+        import tasks.states as ts
+
+        def _make_ctx(rounds):
+            p = SimpleNamespace(
+                ui_mode={"mode": "unknown"},
+                settle={"found": False, "keys": []},
+                radar_present=True, guides=[], arrow=None, eye=None, hud_alive=False,
+            )
+            return SimpleNamespace(
+                rounds=rounds, frame=None, quota=None,
+                perceive=lambda: p, log=lambda _m: None,
+            )
+
+        new_settle = dict(cfg.SETTLE, post_round_skip_unknown_in_match_enabled=True)
+        with mock.patch.object(ts.config, "SETTLE", new_settle), \
+                mock.patch.object(ts, "in_match", return_value=True):
+            st = ts.Prepare()
+            st._entered_at = 0.0
+            self.assertIsNone(st.update(_make_ctx(rounds=1)))
+            self.assertEqual(st.update(_make_ctx(rounds=0)), "Explore")
+
+        old_settle = dict(cfg.SETTLE, post_round_skip_unknown_in_match_enabled=False)
+        with mock.patch.object(ts.config, "SETTLE", old_settle), \
+                mock.patch.object(ts, "in_match", return_value=True):
+            self.assertEqual(ts.Prepare().update(_make_ctx(rounds=1)), "Explore")
+
 
 if __name__ == "__main__":
     unittest.main()

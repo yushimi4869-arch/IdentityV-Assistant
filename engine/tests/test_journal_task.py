@@ -642,3 +642,136 @@ def test_journal_task_reconnects_after_disconnect_and_respects_cap() -> None:
     assert asyncio.run(asyncio.wait_for(cap_task.run(ctx_cap, TaskControl()), 5)) is TaskFinishReason.ENGINE_ERROR
 
 
+def test_cross_midnight_rollover_increments_cycles_and_records_every_round(tmp_path) -> None:
+    def _build_runtime(*, fix_enabled: bool, use_ctx_rounds: bool):
+        settings = JournalSettings(cross_midnight_cycle_fix_enabled=fix_enabled)
+        rt = IdvAutoJournalRuntime(SimpleNamespace(), settings)
+        rt._runtime_dir = tmp_path / f"rt_{fix_enabled}_{use_ctx_rounds}"
+        rt.quota = SimpleNamespace(
+            day="2026-12-25",
+            rounds_today=6,
+            round_active=False,
+            _active_round=None,
+        )
+        rt.journal_ctx = SimpleNamespace(
+            rounds=0,
+            _round_result={"outcome": "success", "value": 31000, "settle_keys": ["真相揭示"]},
+            log=lambda _m: None,
+        )
+        rt.state_machine = SimpleNamespace(current="Prepare")
+        rt._start_rounds = rt.quota.rounds_today
+        rt._recorded_rounds = rt.quota.rounds_today
+        rt._last_quota_day = rt.quota.day
+        rt._last_rounds_today = rt.quota.rounds_today
+        rt._last_ctx_rounds = rt.journal_ctx.rounds
+        return rt
+
+    def _run_round(rt, *, day: str, rounds_today: int, use_ctx_rounds: bool) -> None:
+        rt.quota.day = day
+        rt.quota.round_active = True
+        rt.quota._active_round = {"t": f"{day}T00:00:01"}
+        rt._track_round()
+        rt.quota.round_active = False
+        rt.quota.rounds_today = rounds_today
+        if use_ctx_rounds:
+            rt.journal_ctx.rounds += 1
+        rt._track_round()
+        rt._publish()
+
+    # Fixed path with ctx.rounds (production tasks/states.py behavior).
+    rt = _build_runtime(fix_enabled=True, use_ctx_rounds=True)
+    _run_round(rt, day="2026-12-25", rounds_today=7, use_ctx_rounds=True)
+    assert rt.snapshot()["completed_cycles"] == 1
+    _run_round(rt, day="2026-12-26", rounds_today=1, use_ctx_rounds=True)
+    assert rt.snapshot()["completed_cycles"] == 2
+    _run_round(rt, day="2026-12-26", rounds_today=2, use_ctx_rounds=True)
+    assert rt.snapshot()["completed_cycles"] == 3
+    history = (rt._runtime_dir / "journal_history.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(history) == 3
+
+    # Fixed path fallback when quota rolls over directly without ctx.rounds.
+    rt_fb = _build_runtime(fix_enabled=True, use_ctx_rounds=False)
+    _run_round(rt_fb, day="2026-12-25", rounds_today=7, use_ctx_rounds=False)
+    _run_round(rt_fb, day="2026-12-26", rounds_today=1, use_ctx_rounds=False)
+    assert rt_fb.snapshot()["completed_cycles"] == 2
+    history_fb = (rt_fb._runtime_dir / "journal_history.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(history_fb) == 2
+
+    # D006 rollback reproduces legacy behavior.
+    rt_old = _build_runtime(fix_enabled=False, use_ctx_rounds=True)
+    _run_round(rt_old, day="2026-12-25", rounds_today=7, use_ctx_rounds=True)
+    assert rt_old.snapshot()["completed_cycles"] == 1
+    _run_round(rt_old, day="2026-12-26", rounds_today=1, use_ctx_rounds=True)
+    assert rt_old.snapshot()["completed_cycles"] == 0
+    history_old = (rt_old._runtime_dir / "journal_history.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(history_old) == 1
+
+
+def test_midrun_sell_and_claim_keep_control_resumed_and_hold_fsm(monkeypatch) -> None:
+    import tasks.journal_task as journal_module
+
+    events: list[tuple[str, int, bool, bool, int]] = []
+    runtime_ref: list[RecordingRuntime] = []
+
+    class HoldCheckingSellRunner:
+        def __init__(self, driver, sell_settings) -> None:
+            self.settings = sell_settings
+            self.last_status = "skipped"
+
+        async def run_after_settle(self, cycles: int) -> str:
+            rt = runtime_ref[0]
+            ticks_before = rt.ticks
+            await asyncio.sleep(0.06)
+            events.append((
+                "sell", cycles, control.resumed.is_set(),
+                task._cycle_pause_event.is_set(), rt.ticks - ticks_before,
+            ))
+            self.last_status = "success"
+            return self.last_status
+
+    class HoldCheckingBattleRunner:
+        def __init__(self, _ctx, _control, _deadline) -> None:
+            pass
+
+        async def run_battle_stats_only(self, *, return_home: bool = True):
+            rt = runtime_ref[0]
+            ticks_before = rt.ticks
+            await asyncio.sleep(0.06)
+            events.append((
+                "claim", task.cycles, control.resumed.is_set(),
+                task._cycle_pause_event.is_set(), rt.ticks - ticks_before,
+            ))
+            return SimpleNamespace(status="done", message="ok")
+
+    monkeypatch.setattr(journal_module, "ChapterSellRunner", HoldCheckingSellRunner)
+    monkeypatch.setattr(journal_module, "LoginRoutineRunner", HoldCheckingBattleRunner)
+
+    ctx = FakeContext(journal={
+        "loop": 3,
+        "chapter_sell_enabled": True,
+        "chapter_sell_interval": "every",
+        "battle_claim_midrun_enabled": True,
+        "battle_claim_midrun_min_matches": 2,
+    })
+    control = TaskControl()
+    runtime = RecordingRuntime(ctx, JournalSettings.from_config(ctx.config),
+                               tick_delay=0.01, cycles_per_tick=1)
+    runtime_ref.append(runtime)
+    task = make_task(runtime)
+    res = asyncio.run(asyncio.wait_for(task.run(ctx, control), 5))
+    assert res is TaskFinishReason.COMPLETED
+    assert events == [
+        ("sell", 1, True, True, 0),
+        ("sell", 2, True, True, 0),
+        ("claim", 2, True, True, 0),
+    ]
+
+    # Verify D006 opt-out battle_claim_midrun_enabled=False is wired.
+    disabled_cfg = parse_config({"journal": {"battle_claim_midrun_enabled": False,
+                                             "battle_claim_midrun_min_matches": 2}})
+    disabled_settings = JournalSettings.from_config(disabled_cfg)
+    assert disabled_settings.battle_claim_midrun_enabled is False
+    assert disabled_settings.battle_claim_midrun_min_matches == 2
+
+
+
