@@ -134,6 +134,8 @@ pub struct ChildSessionHostState {
     pub session_id: Option<u32>,
     pub hidden: bool,
     pub muted: bool,
+    #[serde(default)]
+    pub input_locked: bool,
     pub auto_launch_game: bool,
     pub auto_start_journal: bool,
     pub started_at: Option<String>,
@@ -149,6 +151,7 @@ impl Default for ChildSessionHostState {
             session_id: None,
             hidden: false,
             muted: true,
+            input_locked: false,
             auto_launch_game: false,
             auto_start_journal: false,
             started_at: None,

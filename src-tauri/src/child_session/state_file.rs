@@ -89,6 +89,7 @@ mod tests {
             session_id: Some(4),
             hidden: false,
             muted: true,
+            input_locked: false,
             auto_launch_game: true,
             auto_start_journal: false,
             started_at: Some("2026-12-17T00:00:00Z".into()),

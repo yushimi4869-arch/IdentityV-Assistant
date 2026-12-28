@@ -454,7 +454,8 @@ impl RdpClientControl {
             let _ = put_prop(&adv2, "SmartSizing", VARIANT::from(true));
             let _ = put_prop(&adv2, "DisplayConnectionBar", VARIANT::from(false));
             let _ = put_prop(&adv2, "PinConnectionBar", VARIANT::from(false));
-            let _ = put_prop(&adv2, "GrabFocusOnConnect", VARIANT::from(true));
+            // 避免后台连接/重连时主动抢夺主桌面焦点并吸附鼠标；解锁态由宿主 WM_ACTIVATE 主动交还焦点。
+            let _ = put_prop(&adv2, "GrabFocusOnConnect", VARIANT::from(false));
             let _ = put_prop(&adv2, "RedirectClipboard", VARIANT::from(false));
             let _ = put_prop(&adv2, "RedirectPrinters", VARIANT::from(false));
             let _ = put_prop(&adv2, "RedirectDrives", VARIANT::from(false));
@@ -503,6 +504,22 @@ impl RdpClientControl {
         }
         self.relative_mouse_enabled = enabled;
         true
+    }
+
+    /// Best-effort update of RDP KeyboardHookMode (0=local, 1=remote).
+    /// Some mstscax builds ignore updates after connect; callers pair this with
+    /// EnableWindow(container, false) for hard input blocking.
+    pub fn set_keyboard_hook_mode(&mut self, mode: i32) -> bool {
+        let mut ok = false;
+        if let Ok(adv2) = get_prop_dispatch(&self.dispatch, "AdvancedSettings2") {
+            ok |= put_prop(&adv2, "KeyboardHookMode", VARIANT::from(mode)).is_ok();
+        }
+        for name in ["SecuredSettings", "SecuredSettings2"] {
+            if let Ok(secured) = get_prop_dispatch(&self.dispatch, name) {
+                ok |= put_prop(&secured, "KeyboardHookMode", VARIANT::from(mode)).is_ok();
+            }
+        }
+        ok
     }
 
     /// Restore the original relative-mouse setting captured at connect.

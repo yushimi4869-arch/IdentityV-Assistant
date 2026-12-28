@@ -111,11 +111,12 @@ class UiAutomation:
 
     @staticmethod
     def _point(result: OcrResult, image: Any, window: Any) -> Point:
+        """Convert an OCR bbox centre to client-relative coordinates (matching click_reference)."""
         height, width = image.shape[:2]
         client = window.client_rect
         return Point(
-            round(client.left + (result.bbox.left + result.bbox.width / 2) * client.width / max(width, 1)),
-            round(client.top + (result.bbox.top + result.bbox.height / 2) * client.height / max(height, 1)),
+            round((result.bbox.left + result.bbox.width / 2) * client.width / max(width, 1)),
+            round((result.bbox.top + result.bbox.height / 2) * client.height / max(height, 1)),
         )
 
     async def click_match(self, match: UiTextMatch, frame: UiFrame, action: str) -> bool:

@@ -310,3 +310,13 @@ def test_reraises_cancellation(tmp_path: Path, exc_cls: type[BaseException]) -> 
     )
     with pytest.raises(exc_cls):
         asyncio.run(runner.ensure_preset())
+
+
+def test_ui_automation_point_is_client_relative_for_offset_window() -> None:
+    from types import SimpleNamespace
+    from tasks.ui_automation import UiAutomation
+
+    window = SimpleNamespace(client_rect=Rect(11, 45, 1920, 1080))
+    image = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    item = OcrResult("噩梦", 0.96, Rect(1795, 851, 73, 44))
+    assert UiAutomation._point(item, image, window) == Point(1832, 873)

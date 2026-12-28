@@ -31,8 +31,8 @@ use windows::{
             Gdi::{
                 BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
                 CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC,
-                GetTextExtentPoint32W, InvalidateRect, ReleaseDC, SelectObject, SetBkMode,
-                SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+                GetTextExtentPoint32W, InvalidateRect, ReleaseDC, ScreenToClient, SelectObject,
+                SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
                 DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
                 DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_BOLD, FW_NORMAL, HBRUSH, HDC, HFONT,
                 HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
@@ -40,10 +40,11 @@ use windows::{
             GdiPlus::{
                 FillModeWinding, GdipAddPathLine2, GdipClosePathFigure, GdipCreateFromHDC,
                 GdipCreatePath, GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush,
-                GdipDeleteGraphics, GdipDeletePath, GdipDeletePen, GdipDrawPath, GdipFillEllipse,
-                GdipFillPath, GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput,
-                GdiplusStartupOutput, GpBrush, GpGraphics, GpPath, GpPen, GpSolidFill, PointF,
-                SmoothingModeAntiAlias, UnitPixel,
+                GdipDeleteGraphics, GdipDeletePath, GdipDeletePen, GdipDrawLine, GdipDrawPath,
+                GdipDrawRectangle, GdipFillEllipse, GdipFillPath, GdipSetSmoothingMode,
+                GdiplusStartup, GdiplusStartupInput, GdiplusStartupOutput, GpBrush, GpGraphics,
+                GpPath, GpPen, GpSolidFill, PointF, SmoothingModeAntiAlias, SmoothingModeNone,
+                UnitPixel,
             },
         },
         System::{
@@ -58,28 +59,34 @@ use windows::{
                 WM_MOUSELEAVE,
             },
             HiDpi::{
-                GetDpiForWindow, SetProcessDpiAwarenessContext,
+                GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
             },
-            Input::KeyboardAndMouse::{SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
+            Input::KeyboardAndMouse::{
+                EnableWindow, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+            },
             Shell::{
-                DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW,
-                NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+                DefSubclassProc, SetWindowSubclass, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE,
+                NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
             },
             WindowsAndMessaging::{
-                AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-                DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos,
-                GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-                GetWindowTextW, LoadCursorW, LoadIconW, LoadImageW, MoveWindow, PostMessageW,
-                PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer,
-                SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu,
-                TranslateMessage, BS_OWNERDRAW, CW_USEDEFAULT, GWLP_USERDATA, GW_CHILD, HICON,
+                AppendMenuW, ClipCursor, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+                DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
+                GetCursorPos, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
+                GetWindowTextLengthW, GetWindowTextW, IsIconic, IsZoomed, LoadCursorW, LoadIconW,
+                LoadImageW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
+                SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+                ShowWindow, TrackPopupMenu, TranslateMessage, BS_OWNERDRAW, CW_USEDEFAULT,
+                GWLP_USERDATA, GW_CHILD, HICON, HTCAPTION, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
                 IDCANCEL, IDC_ARROW, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, MF_SEPARATOR,
-                MF_STRING, MSG, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
-                TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_TOPALIGN, WINDOW_STYLE, WM_ACTIVATE, WM_APP,
-                WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
-                WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-                WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+                MF_STRING, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SM_CXFRAME, SM_CXPADDEDBORDER,
+                SM_CYFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+                SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
+                TPM_LEFTALIGN, TPM_TOPALIGN, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE,
+                WM_COMMAND, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO,
+                WM_LBUTTONDBLCLK, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
+                WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+                WS_OVERLAPPEDWINDOW, WS_VISIBLE,
             },
         },
     },
@@ -94,6 +101,7 @@ pub const WM_APP_CMD_TOGGLE_MUTE: u32 = WM_APP + 3;
 pub const WM_APP_CMD_LAUNCH_IVA: u32 = WM_APP + 4;
 pub const WM_APP_CMD_LOGOFF: u32 = WM_APP + 5;
 pub const WM_APP_CMD_RELATIVE_MOUSE: u32 = WM_APP + 6;
+pub const WM_APP_CMD_TOGGLE_INPUT_LOCK: u32 = WM_APP + 7;
 const WM_APP_TRAY: u32 = WM_APP + 20;
 const WM_APP_FOCUS_REMOTE: u32 = WM_APP + 30;
 
@@ -103,6 +111,10 @@ const ID_BTN_FIT_16_9: usize = 2003;
 const ID_BTN_HIDE: usize = 2004;
 const ID_BTN_LOGOFF: usize = 2005;
 const ID_BTN_MENU: usize = 2006;
+const ID_BTN_INPUT_LOCK: usize = 2007;
+const ID_BTN_MIN: usize = 2008;
+const ID_BTN_MAX: usize = 2009;
+const ID_BTN_CLOSE: usize = 2010;
 const ID_MENU_LAUNCH_GAME: usize = 2201;
 const ID_MENU_SMALL: usize = 2202;
 const ID_MENU_DEFAULT_SIZE: usize = 2203;
@@ -110,6 +122,7 @@ const ID_TRAY_SHOW: usize = 2101;
 const ID_TRAY_MUTE: usize = 2102;
 const ID_TRAY_LAUNCH_IVA: usize = 2103;
 const ID_TRAY_LOGOFF: usize = 2104;
+const ID_TRAY_INPUT_LOCK: usize = 2105;
 const ID_DLG_HIDE: i32 = 1001;
 const ID_DLG_LOGOFF: i32 = 1002;
 const TIMER_SYNC_ID: usize = 1;
@@ -185,34 +198,77 @@ const COL_MUTED: Rgb = Rgb(0x5F, 0x64, 0x56); // --muted
 const COL_MUTED_STRONG: Rgb = Rgb(0x4A, 0x4F, 0x42); // --muted-strong
 const COL_TEXT: Rgb = Rgb(0x2E, 0x31, 0x29); // --text
 const COL_DANGER: Rgb = Rgb(0x8B, 0x3C, 0x2E); // --danger
-const COL_DANGER_SOFT: Rgb = Rgb(0xE3, 0xD1, 0xB9); // danger 10% over --surface-subtle
+const COL_CLOSE_HOVER: Rgb = Rgb(0xB8, 0x4A, 0x39);
 const COL_SAFE: Rgb = Rgb(0x3F, 0x5E, 0x3C); // --safe
 const COL_WARNING: Rgb = Rgb(0x7A, 0x59, 0x22); // --warning
+const COL_WARNING_SOFT: Rgb = Rgb(0xF1, 0xE3, 0xC6);
+const COL_WARNING_HOVER: Rgb = Rgb(0xE9, 0xD6, 0xAF);
+const COL_CAPTION_HOVER: Rgb = Rgb(0xDF, 0xD2, 0xB6);
+const COL_CAPTION_PRESSED: Rgb = Rgb(0xD2, 0xC2, 0xA2);
 
-/// 按钮角色：决定底色/描边/字色，对应设计稿里的次操作、主操作、危险操作。
+/// 按钮角色：决定底色/描边/字色，对应设计稿里的次操作、主操作、警告态、标题栏按钮。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BtnKind {
     Secondary,
     Primary,
-    Ghost,
+    WarningActive,
+    Caption,
+    CaptionClose,
 }
 
-fn button_kind(id: usize) -> BtnKind {
+fn button_kind(id: usize, input_locked: bool) -> BtnKind {
     match id {
         ID_BTN_LAUNCH_IVA => BtnKind::Primary,
-        ID_BTN_LOGOFF => BtnKind::Ghost,
+        ID_BTN_INPUT_LOCK if input_locked => BtnKind::WarningActive,
+        ID_BTN_MIN | ID_BTN_MAX => BtnKind::Caption,
+        ID_BTN_CLOSE => BtnKind::CaptionClose,
         _ => BtnKind::Secondary,
     }
 }
 
-/// 工具栏按钮的横向内边距（对应 CSS `padding: 0 14px`，主操作 18px，文字按钮 10px）。
+/// 工具栏按钮的横向内边距（对应 CSS `padding: 0 12~16px`）。
 fn button_pad_h(kind: BtnKind, dpi: i32) -> i32 {
     let base = match kind {
-        BtnKind::Primary => 18,
-        BtnKind::Ghost => 10,
-        BtnKind::Secondary => 14,
+        BtnKind::Primary => 16,
+        BtnKind::Caption | BtnKind::CaptionClose => 0,
+        BtnKind::Secondary | BtnKind::WarningActive => 12,
     };
-    ((base * dpi) / 96).max(2)
+    if base == 0 {
+        0
+    } else {
+        ((base * dpi) / 96).max(2)
+    }
+}
+
+/// 合并标题栏后的单栏命中测试（仅处理客户区坐标，侧边/底部边框由系统 DefWindowProcW 处理）。
+pub(crate) fn compute_nc_hit_test(
+    x: i32,
+    y: i32,
+    w: i32,
+    _h: i32,
+    bar_h: i32,
+    maximized: bool,
+    resize_border: i32,
+    corner: i32,
+) -> u32 {
+    if !maximized && y >= 0 && y < resize_border {
+        if x < corner {
+            return HTTOPLEFT;
+        }
+        if x >= w - corner {
+            return HTTOPRIGHT;
+        }
+        return HTTOP;
+    }
+    if y >= 0 && y < bar_h {
+        return HTCAPTION;
+    }
+    HTCLIENT
+}
+
+/// 禁止键鼠输入开启时，拒绝向宿主 RDP 控件开启 RelativeMouseMode，防止主桌面鼠标被吸附。
+pub(crate) fn should_forward_relative_mouse(enabled: bool, input_locked: bool) -> bool {
+    enabled && !input_locked
 }
 
 /// 连续曲率圆角：超椭圆 n = 4（等价 CSS `corner-shape: squircle`），
@@ -346,18 +402,40 @@ fn button_palette(kind: BtnKind, hover: bool, pressed: bool) -> ToolbarPalette {
             },
             ink: COL_ACCENT_INK,
         },
-        BtnKind::Ghost => ToolbarPalette {
+        BtnKind::WarningActive => ToolbarPalette {
             fill: if hover || pressed {
-                COL_DANGER_SOFT
+                COL_WARNING_HOVER
+            } else {
+                COL_WARNING_SOFT
+            },
+            border: COL_WARNING,
+            ink: COL_WARNING,
+        },
+        BtnKind::Caption => ToolbarPalette {
+            fill: if pressed {
+                COL_CAPTION_PRESSED
+            } else if hover {
+                COL_CAPTION_HOVER
             } else {
                 COL_BAND
             },
-            border: if hover || pressed {
-                COL_DANGER_SOFT
+            border: COL_BAND,
+            ink: COL_TEXT,
+        },
+        BtnKind::CaptionClose => ToolbarPalette {
+            fill: if pressed {
+                COL_DANGER
+            } else if hover {
+                COL_CLOSE_HOVER
             } else {
                 COL_BAND
             },
-            ink: COL_DANGER,
+            border: COL_BAND,
+            ink: if hover || pressed {
+                COL_ACCENT_INK
+            } else {
+                COL_TEXT
+            },
         },
     }
 }
@@ -397,11 +475,13 @@ struct HostApp {
     hwnd: HWND,
     hinstance: HINSTANCE,
     container_hwnd: HWND,
-    btn_mute: HWND,
     btn_launch: HWND,
+    btn_input_lock: HWND,
+    btn_mute: HWND,
     btn_menu: HWND,
-    btn_hide: HWND,
-    btn_logoff: HWND,
+    btn_min: HWND,
+    btn_max: HWND,
+    btn_close: HWND,
     font_btn: HFONT,
     font_btn_bold: HFONT,
     font_status: HFONT,
@@ -539,11 +619,13 @@ impl HostApp {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), Some(&band), false);
             for b in [
-                self.btn_mute,
                 self.btn_launch,
+                self.btn_input_lock,
+                self.btn_mute,
                 self.btn_menu,
-                self.btn_hide,
-                self.btn_logoff,
+                self.btn_min,
+                self.btn_max,
+                self.btn_close,
             ] {
                 if !b.0.is_null() {
                     let _ = InvalidateRect(Some(b), None, false);
@@ -562,8 +644,50 @@ impl HostApp {
         unsafe {
             let _ = SetWindowTextW(self.btn_mute, PCWSTR(w.as_ptr()));
         }
-        // 文字长度变化会影响按钮宽度与整条工具栏的排布。
         self.layout();
+    }
+
+    fn update_input_lock_label(&mut self) {
+        let label = if self.state.input_locked {
+            "已禁键鼠"
+        } else {
+            "禁键鼠"
+        };
+        let w = wide(label);
+        unsafe {
+            let _ = SetWindowTextW(self.btn_input_lock, PCWSTR(w.as_ptr()));
+        }
+        self.layout();
+    }
+
+    /// 启用/解除主桌面到分身 RDP 的键鼠输入转发（不影响分身内引擎自身 SendInput）。
+    fn apply_input_lock_state(&mut self) {
+        let locked = self.state.input_locked;
+        if !self.container_hwnd.0.is_null() {
+            unsafe {
+                let _ = EnableWindow(self.container_hwnd, !locked);
+            }
+        }
+        if locked {
+            if let Some(rdp) = self.rdp.as_mut() {
+                let _ = rdp.set_relative_mouse_mode(false);
+                let _ = rdp.set_keyboard_hook_mode(0);
+            }
+            unsafe {
+                let _ = ClipCursor(None);
+                let _ = SetFocus(Some(self.hwnd));
+            }
+        } else if let Some(rdp) = self.rdp.as_mut() {
+            let _ = rdp.set_keyboard_hook_mode(1);
+        }
+        self.update_input_lock_label();
+    }
+
+    fn toggle_input_lock(&mut self) {
+        self.state.input_locked = !self.state.input_locked;
+        host_log(&format!("input_locked toggled -> {}", self.state.input_locked));
+        self.apply_input_lock_state();
+        self.persist();
     }
 
     /// 工具栏整条带：米白底 + 1px 底线 + 分隔线 + 状态点/状态文本。
@@ -649,10 +773,15 @@ impl HostApp {
             unsafe { GdipDeleteGraphics(g) };
         }
 
-        // 状态文本：单行、超长省略，不挤压右侧按钮组。
+        // 状态文本：单行、超长省略；锁定键鼠时附加明显提示，不挤压右侧按钮组。
         let status_w = (self.status_right - self.status_left).max(0);
-        if status_w > 0 && !self.status.is_empty() && !self.font_status.0.is_null() {
-            let mut text: Vec<u16> = self.status.encode_utf16().collect();
+        if status_w > 0 && (!self.status.is_empty() || self.state.input_locked) && !self.font_status.0.is_null() {
+            let display = if self.state.input_locked {
+                format!("{} · 已禁键鼠", self.status)
+            } else {
+                self.status.clone()
+            };
+            let mut text: Vec<u16> = display.encode_utf16().collect();
             let mut trc = RECT {
                 left: self.status_left,
                 top: 0,
@@ -690,24 +819,33 @@ impl HostApp {
         self.ensure_fonts(dpi);
 
         let bar_h = self.toolbar_height();
-        let pad = ((16 * dpi) / 96).max(6);
+        let pad_left = ((16 * dpi) / 96).max(6);
         let gap = ((8 * dpi) / 96).max(2);
-        let btn_h = ((30 * dpi) / 96).max(18);
+        let btn_h = ((28 * dpi) / 96).max(18);
         let btn_y = (bar_h - btn_h) / 2;
-        let divider_gap = ((12 * dpi) / 96).max(4);
+        let divider_gap = ((10 * dpi) / 96).max(4);
         let hair = ((1 * dpi) / 96).max(1);
+        let cap_w = ((40 * dpi) / 96).max(28);
+        let cap_h = (bar_h - hair).max(16);
 
-        // 先量文字，再右对齐排布；按钮顺序（左→右）：
-        // 已静音 / 拉起 IVA / 窗口管理 ▾ / 隐藏后台 │ 注销分身
-        let entries: [(HWND, BtnKind, HFONT); 5] = [
-            (self.btn_mute, BtnKind::Secondary, self.font_btn),
+        // 单栏合并标题工具栏（左→右）：
+        // ● 状态文本  [拉起 IVA] [禁键鼠] [已静音] [更多 ▾] │  ─  □  ×
+        let entries: [(HWND, BtnKind, HFONT); 4] = [
             (self.btn_launch, BtnKind::Primary, self.font_btn_bold),
+            (
+                self.btn_input_lock,
+                if self.state.input_locked {
+                    BtnKind::WarningActive
+                } else {
+                    BtnKind::Secondary
+                },
+                self.font_btn,
+            ),
+            (self.btn_mute, BtnKind::Secondary, self.font_btn),
             (self.btn_menu, BtnKind::Secondary, self.font_btn),
-            (self.btn_hide, BtnKind::Secondary, self.font_btn),
-            (self.btn_logoff, BtnKind::Ghost, self.font_btn),
         ];
         let hdc = unsafe { GetDC(None) };
-        let mut widths = [0i32; 5];
+        let mut widths = [0i32; 4];
         for (i, (hwnd, kind, font)) in entries.iter().enumerate() {
             let text = window_text(*hwnd);
             let text_w = unsafe { measure_text(hdc, *font, &text) };
@@ -715,43 +853,29 @@ impl HostApp {
         }
         unsafe { ReleaseDC(None, hdc) };
 
-        let mut right = w - pad;
-        // 最右：注销分身（危险操作，文字按钮）
-        right -= widths[4];
-        unsafe {
-            let _ = MoveWindow(self.btn_logoff, right, btn_y, widths[4], btn_h, false);
+        let mut right = w;
+        // 最右：合并后的系统窗口按钮（×、□/❐、─）
+        for b in [self.btn_close, self.btn_max, self.btn_min] {
+            right -= cap_w;
+            unsafe {
+                let _ = MoveWindow(b, right, 0, cap_w, cap_h, false);
+            }
         }
-        // 分隔线：左右各留 12px
+        // 分隔线
         right -= divider_gap;
         self.divider_x = right;
         right -= hair;
         right -= divider_gap;
-        // 隐藏后台
-        right -= widths[3];
-        unsafe {
-            let _ = MoveWindow(self.btn_hide, right, btn_y, widths[3], btn_h, false);
+        // 常用操作组（从右到左：更多 ▾ / 已静音 / 禁键鼠 / 拉起 IVA）
+        for idx in (0..4).rev() {
+            right -= widths[idx];
+            unsafe {
+                let _ = MoveWindow(entries[idx].0, right, btn_y, widths[idx], btn_h, false);
+            }
+            right -= gap;
         }
-        right -= gap;
-        // 窗口管理
-        right -= widths[2];
-        unsafe {
-            let _ = MoveWindow(self.btn_menu, right, btn_y, widths[2], btn_h, false);
-        }
-        right -= gap;
-        // 拉起 IVA（唯一主操作）
-        right -= widths[1];
-        unsafe {
-            let _ = MoveWindow(self.btn_launch, right, btn_y, widths[1], btn_h, false);
-        }
-        right -= gap;
-        // 已静音
-        right -= widths[0];
-        unsafe {
-            let _ = MoveWindow(self.btn_mute, right, btn_y, widths[0], btn_h, false);
-        }
-        right -= gap;
 
-        self.status_left = pad + self.scale(7).max(3) + gap;
+        self.status_left = pad_left + self.scale(7).max(3) + gap;
         self.status_right = (right - gap).max(self.status_left);
 
         unsafe {
@@ -764,7 +888,7 @@ impl HostApp {
     /// the RDP surface so the next keystroke/shortcut is sent to the child
     /// session instead of dying in the host toolbar.
     fn focus_remote(&self) {
-        if self.rdp.is_none() {
+        if self.rdp.is_none() || self.state.input_locked {
             return;
         }
         let mut target = self.container_hwnd;
@@ -780,6 +904,35 @@ impl HostApp {
         }
     }
 
+    fn resize_for_client(&self, client_w: i32, client_h: i32) {
+        let mut wr = RECT::default();
+        let mut cr = RECT::default();
+        let (dw, dh) = if unsafe { GetWindowRect(self.hwnd, &mut wr) }.is_ok()
+            && unsafe { GetClientRect(self.hwnd, &mut cr) }.is_ok()
+        {
+            (
+                (wr.right - wr.left) - (cr.right - cr.left),
+                (wr.bottom - wr.top) - (cr.bottom - cr.top),
+            )
+        } else {
+            (0, 0)
+        };
+        unsafe {
+            if IsZoomed(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            }
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                0,
+                0,
+                client_w + dw,
+                client_h + dh,
+                SWP_NOMOVE | SWP_NOZORDER,
+            );
+        }
+    }
+
     fn fit_16_9(&self) {
         let mut rc = RECT::default();
         if unsafe { GetClientRect(self.hwnd, &mut rc) }.is_err() {
@@ -787,19 +940,7 @@ impl HostApp {
         }
         let bar_h = self.toolbar_height();
         let cur_w = (rc.right - rc.left).clamp(640, 1920);
-        let target_h = (cur_w * 9) / 16 + bar_h + 40;
-        let target_w = cur_w + 16;
-        unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                None,
-                0,
-                0,
-                target_w,
-                target_h,
-                SWP_NOMOVE | SWP_NOZORDER,
-            );
-        }
+        self.resize_for_client(cur_w, (cur_w * 9) / 16 + bar_h);
     }
 
     fn show_window(&mut self) {
@@ -829,28 +970,27 @@ impl HostApp {
     }
 
     fn fit_small(&mut self) {
-        // 16:9 的小预览窗：客户区约 960×540（工具栏另占 48px）。
-        unsafe {
-            let _ = SetWindowPos(self.hwnd, None, 0, 0, 976, 588, SWP_NOMOVE | SWP_NOZORDER);
-        }
+        self.resize_for_client(960, 540 + self.toolbar_height());
     }
 
     fn reset_size(&mut self) {
-        unsafe {
-            let _ = SetWindowPos(self.hwnd, None, 0, 0, 1280, 780, SWP_NOMOVE | SWP_NOZORDER);
-        }
+        self.resize_for_client(1280, 720 + self.toolbar_height());
     }
 
+    /// 分类折叠的「更多 ▾」菜单：低频启动/后台控制、窗口尺寸与危险会话操作。
     fn show_window_menu(&mut self) {
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
             return;
         };
-        let game = wide("拉起第五人格本体（IDV-LOGIN 版）");
-        let small = wide("以小窗运行（960×540）");
-        let fit = wide("16:9 自适应");
-        let restore = wide("恢复默认大小");
+        let game = wide("启动 · 拉起第五人格本体（IDV-LOGIN 版）");
+        let hide = wide("后台 · 隐藏到后台（继续挂机）");
+        let fit = wide("尺寸 · 16:9 自适应");
+        let small = wide("尺寸 · 小窗预览（960×540）");
+        let restore = wide("尺寸 · 恢复默认大小（1280×720）");
+        let logoff = wide("会话 · 彻底注销分身");
         unsafe {
             let _ = AppendMenuW(menu, MF_STRING, ID_MENU_LAUNCH_GAME, PCWSTR(game.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, ID_BTN_HIDE, PCWSTR(hide.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, ID_BTN_FIT_16_9, PCWSTR(fit.as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING, ID_MENU_SMALL, PCWSTR(small.as_ptr()));
@@ -860,6 +1000,8 @@ impl HostApp {
                 ID_MENU_DEFAULT_SIZE,
                 PCWSTR(restore.as_ptr()),
             );
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, ID_BTN_LOGOFF, PCWSTR(logoff.as_ptr()));
         }
         let mut rc = RECT::default();
         if unsafe { GetWindowRect(self.btn_menu, &mut rc) }.is_err() {
@@ -909,6 +1051,11 @@ impl HostApp {
             )
         }
         .unwrap_or_default();
+        if !self.container_hwnd.0.is_null() {
+            unsafe {
+                let _ = EnableWindow(self.container_hwnd, !self.state.input_locked);
+            }
+        }
         self.layout();
     }
 
@@ -1128,10 +1275,16 @@ fn show_tray_menu(app: &HostApp) {
     } else {
         "静音分身声音"
     });
+    let s_lock = wide(if app.state.input_locked {
+        "解锁键鼠输入"
+    } else {
+        "禁止键鼠输入"
+    });
     let s_iva = wide("在分身内拉起 IVA");
     let s_logoff = wide("彻底注销并关闭分身");
     unsafe {
         let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, PCWSTR(s_show.as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_INPUT_LOCK, PCWSTR(s_lock.as_ptr()));
         let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_MUTE, PCWSTR(s_mute.as_ptr()));
         let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_LAUNCH_IVA, PCWSTR(s_iva.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -1181,7 +1334,7 @@ fn remove_tray_icon(hwnd: HWND) {
     }
 }
 
-/// 自绘按钮：超椭圆底 + 1px 描边 + 居中文字，全部无投影。
+/// 自绘按钮：工具栏按钮用超椭圆底 + 1px 描边；标题栏三按钮用直角满高 + GDI+ 矢量图标。
 unsafe fn draw_owner_button(
     dis: &DRAWITEMSTRUCT,
     kind: BtnKind,
@@ -1189,6 +1342,7 @@ unsafe fn draw_owner_button(
     pressed: bool,
     font: HFONT,
     dpi: i32,
+    maximized: bool,
 ) {
     let rc = dis.rcItem;
     let w = rc.right - rc.left;
@@ -1203,49 +1357,87 @@ unsafe fn draw_owner_button(
     let bmp = unsafe { CreateCompatibleBitmap(dis.hDC, w, h) };
     let old = unsafe { SelectObject(mem, HGDIOBJ(bmp.0)) };
 
-    // 先铺工具栏底色，让 ghost 按钮看起来完全“无框”。
     let full = RECT {
         left: 0,
         top: 0,
         right: w,
         bottom: h,
     };
-    unsafe { fill_rect(mem, &full, COL_BAND) };
-
     let pal = button_palette(kind, hover, pressed);
-    let mut g: *mut GpGraphics = std::ptr::null_mut();
-    if unsafe { GdipCreateFromHDC(mem, &mut g) }.0 == 0 && !g.is_null() {
-        unsafe { GdipSetSmoothingMode(g, SmoothingModeAntiAlias) };
-        let radius = ((8 * dpi) / 96) as f32;
-        unsafe {
-            // 0.5px 内缩：让 1px 描边压在整像素上，边缘不发虚。
-            paint_squircle(
-                g,
-                (0.5, 0.5, w as f32 - 0.5, h as f32 - 0.5),
-                radius,
-                pal.fill,
-                pal.border,
-                1.0,
-            );
-            GdipDeleteGraphics(g);
+    let is_caption = matches!(kind, BtnKind::Caption | BtnKind::CaptionClose);
+    if is_caption {
+        unsafe { fill_rect(mem, &full, pal.fill) };
+        let mut g: *mut GpGraphics = std::ptr::null_mut();
+        if unsafe { GdipCreateFromHDC(mem, &mut g) }.0 == 0 && !g.is_null() {
+            let mut pen: *mut GpPen = std::ptr::null_mut();
+            let stroke = ((1 * dpi) / 96).max(1) as f32;
+            if unsafe { GdipCreatePen1(pal.ink.argb(), stroke, UnitPixel, &mut pen) }.0 == 0
+                && !pen.is_null()
+            {
+                let cx = w as f32 * 0.5;
+                let cy = h as f32 * 0.5;
+                let half = ((5 * dpi) / 96).max(4) as f32;
+                match dis.CtlID as usize {
+                    ID_BTN_MIN => unsafe {
+                        GdipSetSmoothingMode(g, SmoothingModeNone);
+                        GdipDrawLine(g, pen, (cx - half).round(), cy.round(), (cx + half).round(), cy.round());
+                    },
+                    ID_BTN_MAX => unsafe {
+                        GdipSetSmoothingMode(g, SmoothingModeNone);
+                        if maximized {
+                            let off = ((2 * dpi) / 96).max(2) as f32;
+                            let size = half * 1.6;
+                            GdipDrawRectangle(g, pen, (cx - half + off).round(), (cy - half).round(), size.round(), size.round());
+                            GdipDrawRectangle(g, pen, (cx - half).round(), (cy - half + off).round(), size.round(), size.round());
+                        } else {
+                            GdipDrawRectangle(g, pen, (cx - half).round(), (cy - half).round(), (half * 2.0).round(), (half * 2.0).round());
+                        }
+                    },
+                    ID_BTN_CLOSE => unsafe {
+                        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+                        GdipDrawLine(g, pen, cx - half, cy - half, cx + half, cy + half);
+                        GdipDrawLine(g, pen, cx + half, cy - half, cx - half, cy + half);
+                    },
+                    _ => {}
+                }
+                unsafe { GdipDeletePen(pen) };
+            }
+            unsafe { GdipDeleteGraphics(g) };
         }
-    }
-
-    let mut text = window_text(dis.hwndItem);
-    if !text.is_empty() && !font.0.is_null() {
-        let mut trc = RECT {
-            left: 0,
-            top: 0,
-            right: w,
-            bottom: h,
-        };
-        let fmt = DRAW_TEXT_FORMAT(DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
-        unsafe {
-            SetBkMode(mem, TRANSPARENT);
-            SetTextColor(mem, COLORREF(pal.ink.cref()));
-            let old_font = SelectObject(mem, HGDIOBJ(font.0));
-            DrawTextW(mem, &mut text, &mut trc, fmt);
-            let _ = SelectObject(mem, old_font);
+    } else {
+        unsafe { fill_rect(mem, &full, COL_BAND) };
+        let mut g: *mut GpGraphics = std::ptr::null_mut();
+        if unsafe { GdipCreateFromHDC(mem, &mut g) }.0 == 0 && !g.is_null() {
+            unsafe { GdipSetSmoothingMode(g, SmoothingModeAntiAlias) };
+            let radius = ((8 * dpi) / 96) as f32;
+            unsafe {
+                paint_squircle(
+                    g,
+                    (0.5, 0.5, w as f32 - 0.5, h as f32 - 0.5),
+                    radius,
+                    pal.fill,
+                    pal.border,
+                    1.0,
+                );
+                GdipDeleteGraphics(g);
+            }
+        }
+        let mut text = window_text(dis.hwndItem);
+        if !text.is_empty() && !font.0.is_null() {
+            let mut trc = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            let fmt = DRAW_TEXT_FORMAT(DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+            unsafe {
+                SetBkMode(mem, TRANSPARENT);
+                SetTextColor(mem, COLORREF(pal.ink.cref()));
+                let old_font = SelectObject(mem, HGDIOBJ(font.0));
+                DrawTextW(mem, &mut text, &mut trc, fmt);
+                let _ = SelectObject(mem, old_font);
+            }
         }
     }
 
@@ -1304,6 +1496,63 @@ unsafe extern "system" fn host_wnd_proc(
     if !ptr.is_null() {
         let app = &mut *ptr;
         match msg {
+            WM_NCCALCSIZE => {
+                if wparam.0 != 0 {
+                    let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                    let dpi = GetDpiForWindow(hwnd).max(96);
+                    let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    let fx = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + pad;
+                    let fy = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + pad;
+                    if IsZoomed(hwnd).as_bool() {
+                        params.rgrc[0].left += fx;
+                        params.rgrc[0].right -= fx;
+                        params.rgrc[0].top += fy;
+                        params.rgrc[0].bottom -= fy;
+                    } else {
+                        params.rgrc[0].left += fx;
+                        params.rgrc[0].right -= fx;
+                        params.rgrc[0].bottom -= fy;
+                    }
+                    return LRESULT(0);
+                }
+            }
+            WM_NCACTIVATE => {
+                if !IsIconic(hwnd).as_bool() {
+                    return LRESULT(1);
+                }
+            }
+            WM_GETMINMAXINFO => {
+                let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                mmi.ptMinTrackSize.x = app.scale(640);
+                mmi.ptMinTrackSize.y = app.scale(400);
+                return LRESULT(0);
+            }
+            WM_NCHITTEST => {
+                let hit = DefWindowProcW(hwnd, msg, wparam, lparam);
+                if hit.0 == HTCLIENT as isize {
+                    let mut pt = POINT {
+                        x: (lparam.0 & 0xFFFF) as i16 as i32,
+                        y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                    };
+                    if ScreenToClient(hwnd, &mut pt).as_bool() {
+                        let mut cr = RECT::default();
+                        if GetClientRect(hwnd, &mut cr).is_ok() {
+                            let res = compute_nc_hit_test(
+                                pt.x,
+                                pt.y,
+                                cr.right,
+                                cr.bottom,
+                                app.toolbar_height(),
+                                IsZoomed(hwnd).as_bool(),
+                                app.scale(5).max(4),
+                                app.scale(12).max(8),
+                            );
+                            return LRESULT(res as isize);
+                        }
+                    }
+                }
+                return hit;
+            }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
@@ -1318,7 +1567,7 @@ unsafe extern "system" fn host_wnd_proc(
             WM_DRAWITEM => {
                 let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
                 if dis.CtlType == ODT_BUTTON {
-                    let kind = button_kind(dis.CtlID as usize);
+                    let kind = button_kind(dis.CtlID as usize, app.state.input_locked);
                     let hover = GetWindowLongPtrW(dis.hwndItem, GWLP_USERDATA) != 0;
                     let pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
                     let font = if kind == BtnKind::Primary {
@@ -1327,7 +1576,8 @@ unsafe extern "system" fn host_wnd_proc(
                         app.font_btn
                     };
                     let dpi = GetDpiForWindow(app.hwnd).max(96) as i32;
-                    draw_owner_button(dis, kind, hover, pressed, font, dpi);
+                    let maximized = IsZoomed(app.hwnd).as_bool();
+                    draw_owner_button(dis, kind, hover, pressed, font, dpi, maximized);
                 }
                 return LRESULT(1);
             }
@@ -1370,7 +1620,10 @@ unsafe extern "system" fn host_wnd_proc(
                 ) {
                     Ok(rdp) => {
                         app.rdp = Some(rdp);
-                        app.focus_remote();
+                        app.apply_input_lock_state();
+                        if !app.state.input_locked {
+                            app.focus_remote();
+                        }
                         host_log("RDP auto-reconnect initiated");
                     }
                     Err(err) => {
@@ -1412,11 +1665,20 @@ unsafe extern "system" fn host_wnd_proc(
                 return LRESULT(0);
             }
             WM_ACTIVATE => {
-                // 激活完成后把键盘焦点交还给 RDP 控件，否则全局/窗口快捷键会
-                // 落在宿主框架窗口上，子会话一帧都收不到。
-                if (wparam.0 & 0xFFFF) != 0 && app.rdp.is_some() {
+                let active = (wparam.0 & 0xFFFF) != 0;
+                if active {
+                    if app.rdp.is_some() && !app.state.input_locked {
+                        unsafe {
+                            let _ = PostMessageW(Some(hwnd), WM_APP_FOCUS_REMOTE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                } else {
+                    // 切出窗口时立即松开相对鼠标和光标裁剪，避免后台吸附主桌面鼠标。
+                    if let Some(rdp) = app.rdp.as_mut() {
+                        let _ = rdp.set_relative_mouse_mode(false);
+                    }
                     unsafe {
-                        let _ = PostMessageW(Some(hwnd), WM_APP_FOCUS_REMOTE, WPARAM(0), LPARAM(0));
+                        let _ = ClipCursor(None);
                     }
                 }
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -1427,20 +1689,79 @@ unsafe extern "system" fn host_wnd_proc(
             }
             WM_COMMAND => {
                 let id = wparam.0 & 0xFFFF;
-                match id {
-                    ID_BTN_MUTE | ID_TRAY_MUTE => app.toggle_mute(),
-                    ID_BTN_LAUNCH_IVA | ID_TRAY_LAUNCH_IVA => app.launch_iva_inside(false),
-                    ID_BTN_MENU => app.show_window_menu(),
-                    ID_MENU_LAUNCH_GAME => app.launch_game_inside(),
-                    ID_BTN_FIT_16_9 => app.fit_16_9(),
-                    ID_MENU_SMALL => app.fit_small(),
-                    ID_MENU_DEFAULT_SIZE => app.reset_size(),
-                    ID_BTN_HIDE => app.hide_to_background(),
-                    ID_TRAY_SHOW => app.show_window(),
-                    ID_BTN_LOGOFF | ID_TRAY_LOGOFF => app.logoff_and_exit(),
-                    _ => {}
+                let refocus = match id {
+                    ID_BTN_MUTE | ID_TRAY_MUTE => {
+                        app.toggle_mute();
+                        true
+                    }
+                    ID_BTN_INPUT_LOCK | ID_TRAY_INPUT_LOCK => {
+                        app.toggle_input_lock();
+                        false
+                    }
+                    ID_BTN_LAUNCH_IVA | ID_TRAY_LAUNCH_IVA => {
+                        app.launch_iva_inside(false);
+                        true
+                    }
+                    ID_BTN_MENU => {
+                        app.show_window_menu();
+                        false
+                    }
+                    ID_MENU_LAUNCH_GAME => {
+                        app.launch_game_inside();
+                        true
+                    }
+                    ID_BTN_FIT_16_9 => {
+                        app.fit_16_9();
+                        true
+                    }
+                    ID_MENU_SMALL => {
+                        app.fit_small();
+                        true
+                    }
+                    ID_MENU_DEFAULT_SIZE => {
+                        app.reset_size();
+                        true
+                    }
+                    ID_BTN_HIDE => {
+                        app.hide_to_background();
+                        false
+                    }
+                    ID_TRAY_SHOW => {
+                        app.show_window();
+                        !app.state.input_locked
+                    }
+                    ID_BTN_MIN => {
+                        unsafe {
+                            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                        }
+                        false
+                    }
+                    ID_BTN_MAX => {
+                        unsafe {
+                            let cmd = if IsZoomed(hwnd).as_bool() {
+                                SW_RESTORE
+                            } else {
+                                SW_MAXIMIZE
+                            };
+                            let _ = ShowWindow(hwnd, cmd);
+                        }
+                        false
+                    }
+                    ID_BTN_CLOSE => {
+                        unsafe {
+                            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                        false
+                    }
+                    ID_BTN_LOGOFF | ID_TRAY_LOGOFF => {
+                        app.logoff_and_exit();
+                        false
+                    }
+                    _ => false,
+                };
+                if refocus {
+                    app.focus_remote();
                 }
-                app.focus_remote();
                 return LRESULT(0);
             }
             WM_APP_TRAY => {
@@ -1473,10 +1794,19 @@ unsafe extern "system" fn host_wnd_proc(
                 return LRESULT(0);
             }
             WM_APP_CMD_RELATIVE_MOUSE => {
-                let enabled = wparam.0 != 0;
+                let enabled = should_forward_relative_mouse(wparam.0 != 0, app.state.input_locked);
                 if let Some(rdp) = app.rdp.as_mut() {
                     let _ = rdp.set_relative_mouse_mode(enabled);
                 }
+                if !enabled {
+                    unsafe {
+                        let _ = ClipCursor(None);
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_APP_CMD_TOGGLE_INPUT_LOCK => {
+                app.toggle_input_lock();
                 return LRESULT(0);
             }
             WM_APP_RDP_CONNECTING => {
@@ -1731,6 +2061,8 @@ pub fn run_host_window(opts: HostCliOptions) -> i32 {
     let plain = WS_CHILD.0 | WS_VISIBLE.0 | WS_CLIPCHILDREN.0;
     let owner_draw = plain | BS_OWNERDRAW as u32;
 
+    let btn_launch = mk_child("BUTTON", "拉起 IVA", ID_BTN_LAUNCH_IVA, owner_draw);
+    let btn_input_lock = mk_child("BUTTON", "禁键鼠", ID_BTN_INPUT_LOCK, owner_draw);
     let btn_mute = mk_child(
         "BUTTON",
         if opts.start_muted {
@@ -1741,12 +2073,20 @@ pub fn run_host_window(opts: HostCliOptions) -> i32 {
         ID_BTN_MUTE,
         owner_draw,
     );
-    let btn_launch = mk_child("BUTTON", "拉起 IVA", ID_BTN_LAUNCH_IVA, owner_draw);
-    let btn_menu = mk_child("BUTTON", "窗口管理 ▾", ID_BTN_MENU, owner_draw);
-    let btn_hide = mk_child("BUTTON", "隐藏后台", ID_BTN_HIDE, owner_draw);
-    let btn_logoff = mk_child("BUTTON", "注销分身", ID_BTN_LOGOFF, owner_draw);
+    let btn_menu = mk_child("BUTTON", "更多 ▾", ID_BTN_MENU, owner_draw);
+    let btn_min = mk_child("BUTTON", "", ID_BTN_MIN, owner_draw);
+    let btn_max = mk_child("BUTTON", "", ID_BTN_MAX, owner_draw);
+    let btn_close = mk_child("BUTTON", "", ID_BTN_CLOSE, owner_draw);
     // OWNERDRAW 不自带 hover，逐个挂子类化过程跟踪鼠标进出。
-    for b in [btn_mute, btn_launch, btn_menu, btn_hide, btn_logoff] {
+    for b in [
+        btn_launch,
+        btn_input_lock,
+        btn_mute,
+        btn_menu,
+        btn_min,
+        btn_max,
+        btn_close,
+    ] {
         unsafe {
             let _ = SetWindowSubclass(b, Some(button_subclass_proc), 1, 0);
         }
@@ -1761,6 +2101,7 @@ pub fn run_host_window(opts: HostCliOptions) -> i32 {
         session_id: env::active_child_session_id(),
         hidden: false,
         muted: opts.start_muted,
+        input_locked: false,
         auto_launch_game: opts.auto_launch_game,
         auto_start_journal: opts.auto_start_journal,
         started_at: Some(chrono::Utc::now().to_rfc3339()),
@@ -1779,11 +2120,13 @@ pub fn run_host_window(opts: HostCliOptions) -> i32 {
         hwnd,
         hinstance,
         container_hwnd,
-        btn_mute,
         btn_launch,
+        btn_input_lock,
+        btn_mute,
         btn_menu,
-        btn_hide,
-        btn_logoff,
+        btn_min,
+        btn_max,
+        btn_close,
         font_btn: HFONT::default(),
         font_btn_bold: HFONT::default(),
         font_status: HFONT::default(),
@@ -1825,6 +2168,17 @@ pub fn run_host_window(opts: HostCliOptions) -> i32 {
     let app_ptr = Box::into_raw(app);
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
+        // 触发 WM_NCCALCSIZE 立即移除系统默认标题栏，合并为单栏顶栏。
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        (*app_ptr).layout();
         let _ = SetTimer(Some(hwnd), TIMER_SYNC_ID, 1000, None);
     }
 
@@ -1907,6 +2261,19 @@ mod tests {
         assert!(GAMEVIEWER_TARGETS
             .iter()
             .any(|name| name.eq_ignore_ascii_case("GameViewerServer.exe")));
+    }
+
+    #[test]
+    fn merged_titlebar_hit_test_and_input_lock_guard() {
+        assert_eq!(compute_nc_hit_test(4, 2, 1280, 768, 48, false, 5, 12), HTTOPLEFT);
+        assert_eq!(compute_nc_hit_test(1275, 2, 1280, 768, 48, false, 5, 12), HTTOPRIGHT);
+        assert_eq!(compute_nc_hit_test(600, 2, 1280, 768, 48, false, 5, 12), HTTOP);
+        assert_eq!(compute_nc_hit_test(600, 24, 1280, 768, 48, false, 5, 12), HTCAPTION);
+        assert_eq!(compute_nc_hit_test(600, 2, 1280, 768, 48, true, 5, 12), HTCAPTION);
+        assert_eq!(compute_nc_hit_test(600, 48, 1280, 768, 48, false, 5, 12), HTCLIENT);
+        assert_eq!(should_forward_relative_mouse(true, false), true);
+        assert_eq!(should_forward_relative_mouse(true, true), false);
+        assert_eq!(should_forward_relative_mouse(false, false), false);
     }
 }
 
