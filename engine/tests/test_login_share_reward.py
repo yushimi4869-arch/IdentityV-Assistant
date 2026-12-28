@@ -161,12 +161,20 @@ class _FakeUi:
         self.logs.append((level, message))
 
 
-def _runner(ui: _FakeUi, *, verify: bool = True, mail_retry_max: int = 2) -> SimpleNamespace:
+def _runner(
+    ui: _FakeUi,
+    *,
+    verify: bool = True,
+    mail_retry_max: int = 2,
+    weekly_share_enabled: bool = True,
+    use_makeup_card: bool = False,
+) -> SimpleNamespace:
     runner = SimpleNamespace(
         ui=ui,
         config=SimpleNamespace(
             step_timeout_sec=20,
-            share_use_makeup_card=False,
+            share_use_makeup_card=use_makeup_card,
+            share_weekly_share_enabled=weekly_share_enabled,
             share_reward_status_verify_enabled=verify,
             share_reward_mail_retry_max=mail_retry_max,
         ),
@@ -599,4 +607,94 @@ def test_legacy_rollback_when_verify_flag_disabled() -> None:
     )
     assert result.status == "skipped_already"
     assert result.message == "登录分享奖励已领完"
+
+
+def _sample_login_share_items(*, include_claim: bool = True, include_makeup: bool = True, cards: int = 2) -> tuple[OcrResult, ...]:
+    items = [
+        _result("第四十六赛季", 160, 23, conf=0.993, w=338, h=53),
+        _result("本周登录", 262, 244, conf=0.994, w=267, h=94),
+        _result("第1天", 307, 374, conf=0.977, w=94, h=52),
+        _result("第2天", 553, 349, conf=0.992, w=92, h=52),
+        _result(f"?拥有补签卡{cards}", 689, 784, conf=0.955, w=270, h=62),
+        _result("本周首次分享", 1463, 631, conf=0.999, w=244, h=52),
+        _result("点击分享", 1420, 854, conf=0.987, w=228, h=111),
+        _result("登录分享", 57, 869, conf=0.998, w=142, h=40),
+    ]
+    if include_claim:
+        items.append(_result("点击领取", 322, 557, conf=0.996, w=137, h=53))
+    else:
+        items.append(_result("已领取", 322, 557, conf=0.996, w=137, h=53))
+    if include_makeup:
+        items.append(_result("点击补签", 568, 530, conf=0.996, w=136, h=54))
+    return tuple(items)
+
+
+def test_weekly_checkin_only_claims_day_tile_and_skips_share_card() -> None:
+    ui = _FakeUi(
+        [
+            _frame("编辑大厅", "危机", "互动"),
+            _frame("第四十六赛季", "剧情奖励", "对战统计", "登录分享"),
+            _card_frame(*_sample_login_share_items()),
+            _card_frame(*_sample_login_share_items(include_claim=False)),
+        ]
+    )
+    runner = _runner(ui, weekly_share_enabled=False, use_makeup_card=False)
+    result = asyncio.run(LoginRoutineRunner._run_share_reward(runner, "share_reward"))
+    assert result.status == "done"
+    assert "已领取 1 天" in result.message
+    names = _action_names(ui)
+    assert "claim_login_share" in names
+    assert "claim_login_makeup" not in names
+    assert "open_share_panel" not in names
+    assert "confirm_share" not in names
+
+
+def test_weekly_checkin_only_uses_makeup_card_when_enabled() -> None:
+    makeup_prompt = _card_frame(
+        _result("是否消耗一张补签卡进行补签？", 661, 438, conf=0.989, w=579, h=42),
+        _result("取消", 683, 595, conf=0.996, w=94, h=51),
+        _result("确定", 1142, 593, conf=0.999, w=98, h=54),
+    )
+    ui = _FakeUi(
+        [
+            _frame("编辑大厅", "危机", "互动"),
+            _frame("第四十六赛季", "剧情奖励", "对战统计", "登录分享"),
+            _card_frame(*_sample_login_share_items(include_claim=True, include_makeup=True, cards=2)),
+            _card_frame(*_sample_login_share_items(include_claim=False, include_makeup=True, cards=2)),
+            makeup_prompt,
+            _card_frame(*_sample_login_share_items(include_claim=False, include_makeup=False, cards=1)),
+        ]
+    )
+    runner = _runner(ui, weekly_share_enabled=False, use_makeup_card=True)
+    result = asyncio.run(LoginRoutineRunner._run_share_reward(runner, "share_reward"))
+    assert result.status == "done"
+    assert "已领取 1 天" in result.message
+    assert "已补签 1 天" in result.message
+    names = _action_names(ui)
+    assert "claim_login_share" in names
+    assert "claim_login_makeup" in names
+    assert "use_makeup_card" in names
+    assert "open_share_panel" not in names
+
+
+def test_weekly_checkin_only_skips_makeup_when_zero_cards_and_already_claimed() -> None:
+    ui = _FakeUi(
+        [
+            _frame("编辑大厅", "危机", "互动"),
+            _frame("第四十六赛季", "剧情奖励", "对战统计", "登录分享"),
+            _card_frame(*_sample_login_share_items(include_claim=False, include_makeup=True, cards=0)),
+        ]
+    )
+    runner = _runner(ui, weekly_share_enabled=False, use_makeup_card=True)
+    result = asyncio.run(LoginRoutineRunner._run_share_reward(runner, "share_reward"))
+    assert result.status == "skipped_already"
+    names = _action_names(ui)
+    assert "claim_login_makeup" not in names
+    assert "open_share_panel" not in names
+
+
+def test_weekly_share_default_is_disabled_in_schema() -> None:
+    from config.schema import LoginRoutineConfig
+
+    assert LoginRoutineConfig().share_weekly_share_enabled is False
 

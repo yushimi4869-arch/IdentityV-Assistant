@@ -347,6 +347,8 @@ class LoginRoutineRunner:
     SHARE_MAIL_TOOLBAR_EXCLUDES = ("删除已读", "一键已读")
     # 仅保留给 share_reward_status_verify_enabled=False 的 D006 旧逻辑回退使用。
     SHARE_MAIL_CLAIMED_LABELS = ("已领取", "已读", "一键已读")
+    # 左侧「本周登录」签到区（1920×1080：覆盖第1~7天、额外奖励与补签卡数量，排除右侧分享卡与左侧页签栏）。
+    SHARE_WEEKLY_LOGIN_ROI = (0.12, 0.14, 0.56, 0.72)
 
     @staticmethod
     def _frame_image_shape(frame: Any) -> tuple[int, ...] | None:
@@ -598,17 +600,45 @@ class LoginRoutineRunner:
             break
         return frame
 
+    @classmethod
+    def _weekly_login_text(cls, frame: Any) -> Any:
+        return build_snapshot(
+            cls._items_in_rect(
+                frame.text,
+                cls.SHARE_WEEKLY_LOGIN_ROI,
+                cls._frame_image_shape(frame),
+            )
+        )
+
+    @classmethod
+    def _makeup_card_count(cls, frame: Any) -> int | None:
+        import re
+
+        panel = cls._weekly_login_text(frame)
+        for item in getattr(panel, "items", ()) or ():
+            match = re.search(r"拥有补签卡\s*(\d+)", str(getattr(item, "text", "")))
+            if match:
+                return int(match.group(1))
+        return None
+
     async def _claim_share_day_tiles(self) -> tuple[int, bool]:
-        """Claim the season-page day tiles; report (claimed_days, declined)."""
+        """Claim the season-page day tiles inside 本周登录; report (claimed_days, declined)."""
         claimed = 0
         declined = False
         while claimed < 6:
             frame = await self.ui.read()
-            if frame is None or not frame.text.has("点击领取"):
+            if frame is None:
                 break
-            if not await self.ui.click_text("点击领取", action="claim_login_share"):
+            login_text = LoginRoutineRunner._weekly_login_text(frame)
+            if not login_text.has("点击领取"):
                 break
-            claimed += 1
+            clicked = await self.ui.click_text(
+                "点击领取",
+                action="claim_login_share",
+                rect=LoginRoutineRunner.SHARE_WEEKLY_LOGIN_ROI,
+            )
+            if not clicked:
+                break
             await self.ui.sleep(0.9)
             frame = await self.ui.read()
             if frame is not None and self._is_makeup_prompt(frame.text):
@@ -617,12 +647,52 @@ class LoginRoutineRunner:
                 if not used:
                     declined = True
                     break
+                claimed += 1
+                await self._confirm_reward()
                 continue
+            claimed += 1
             await self._confirm_reward()
         return claimed, declined
 
+    async def _claim_share_makeup_tiles(self) -> tuple[int, bool]:
+        """Use makeup cards on 点击补签 tiles when share_use_makeup_card is enabled."""
+        if not bool(getattr(self.config, "share_use_makeup_card", False)):
+            return 0, False
+        makeup_claimed = 0
+        while makeup_claimed < 6:
+            frame = await self.ui.read()
+            if frame is None:
+                break
+            login_text = LoginRoutineRunner._weekly_login_text(frame)
+            if not login_text.has("点击补签"):
+                break
+            cards_left = LoginRoutineRunner._makeup_card_count(frame)
+            if cards_left is not None and cards_left <= 0:
+                await LoginRoutineRunner._share_log(self, "info", "本周登录：补签卡数量为 0，停止补签")
+                break
+            clicked = await self.ui.click_text(
+                "点击补签",
+                action="claim_login_makeup",
+                rect=LoginRoutineRunner.SHARE_WEEKLY_LOGIN_ROI,
+            )
+            if not clicked:
+                break
+            await self.ui.sleep(0.9)
+            prompt = await self.ui.read()
+            if prompt is None or not self._is_makeup_prompt(prompt.text):
+                await LoginRoutineRunner._share_log(self, "warning", "本周登录：未弹出补签确认框，停止补签")
+                break
+            used = await self._resolve_makeup_prompt()
+            await self.ui.sleep(0.6)
+            if not used:
+                return makeup_claimed, True
+            makeup_claimed += 1
+            await self._confirm_reward()
+        return makeup_claimed, False
+
     async def _run_share_reward(self, name: str) -> RoutineResult:
         verify_status = bool(getattr(self.config, "share_reward_status_verify_enabled", True))
+        weekly_share_enabled = bool(getattr(self.config, "share_weekly_share_enabled", False))
         mail_retry_max = max(1, int(getattr(self.config, "share_reward_mail_retry_max", 2) or 2))
         log = lambda lvl, msg: LoginRoutineRunner._share_log(self, lvl, msg)
 
@@ -637,7 +707,7 @@ class LoginRoutineRunner:
             return RoutineResult(name, "failed", "登录分享页加载失败")
         frame = await self._dismiss_blocking_overlay(frame)
         share_content = (
-            "本周登录", "本周首次分享", "点击分享", "点击领取", "前往领取", "已领取", "已读", "一键已读"
+            "本周登录", "本周首次分享", "点击分享", "点击领取", "点击补签", "前往领取", "已领取", "已读", "一键已读"
         )
         if frame is None or not frame.text.has(*share_content):
             frame = await self.ui.wait_for(*share_content, timeout=8)
@@ -645,9 +715,35 @@ class LoginRoutineRunner:
                 return RoutineResult(name, "unavailable", "登录分享页未加载")
 
         claimed, declined = (0, False)
-        if frame.text.has("点击领取"):
+        makeup_claimed = 0
+        if LoginRoutineRunner._weekly_login_text(frame).has("点击领取"):
             claimed, declined = await self._claim_share_day_tiles()
             frame = await self.ui.read() or frame
+        if not declined and LoginRoutineRunner._weekly_login_text(frame).has("点击补签"):
+            if bool(getattr(self.config, "share_use_makeup_card", False)):
+                makeup_claimed, makeup_declined = await LoginRoutineRunner._claim_share_makeup_tiles(self)
+                declined = declined or makeup_declined
+                frame = await self.ui.read() or frame
+            else:
+                await log("info", "本周登录：检测到缺签日可补签，未启用使用补签卡，跳过补签")
+        if not weekly_share_enabled:
+            await log("info", "分享奖励：仅执行本周登录签到（本周首次分享未启用，已跳过）")
+            total = claimed + makeup_claimed
+            if total > 0:
+                parts: list[str] = []
+                if claimed:
+                    parts.append(f"已领取 {claimed} 天")
+                if makeup_claimed:
+                    parts.append(f"已补签 {makeup_claimed} 天")
+                if declined:
+                    parts.append("剩余缺签日未用补签卡")
+                return RoutineResult(name, "done", "；".join(parts))
+            if declined:
+                return RoutineResult(name, "skipped", "需要补签卡，未启用")
+            login_text = LoginRoutineRunner._weekly_login_text(frame)
+            if login_text.has("已领取", "本周登录", "拥有补签卡", "点击补签"):
+                return RoutineResult(name, "skipped_already", "本周登录奖励已领完或暂无可领")
+            return RoutineResult(name, "unavailable", "本周登录面板未识别到可领状态")
         card_shape = LoginRoutineRunner._frame_image_shape(frame)
         card_text = (
             build_snapshot(
@@ -787,12 +883,14 @@ class LoginRoutineRunner:
                             LoginRoutineRunner._save_share_diag("panel_after", panel)
                         return RoutineResult(name, "failed", "分享奖励领取后状态未复核到已领取")
 
-        if claimed or share_claimed_now:
-            if share_claimed_now and not claimed and not declined:
+        if claimed or makeup_claimed or share_claimed_now:
+            if share_claimed_now and not claimed and not makeup_claimed and not declined:
                 return RoutineResult(name, "done", "分享奖励邮件已复核到账")
             parts: list[str] = []
             if claimed:
                 parts.append(f"已领取 {claimed} 天")
+            if makeup_claimed:
+                parts.append(f"已补签 {makeup_claimed} 天")
             if declined:
                 parts.append("缺签日未用补签卡")
             if share_claimed_now:

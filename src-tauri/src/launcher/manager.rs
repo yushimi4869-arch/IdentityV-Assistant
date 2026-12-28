@@ -513,7 +513,7 @@ impl Launcher {
                     .ok()
                     .as_deref(),
             );
-            let (width, height, borderless, _position) =
+            let (width, height, borderless, position) =
                 effective_window_geometry(force_borderless_in_child, resolution, &options);
             launch_direct(
                 Path::new(&game),
@@ -521,6 +521,7 @@ impl Launcher {
                 width,
                 height,
                 borderless,
+                &position,
             )
         }
         .await;

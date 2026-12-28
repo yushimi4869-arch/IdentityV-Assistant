@@ -189,6 +189,7 @@ def _routine_runner(ui):
         config=SimpleNamespace(
             step_timeout_sec=20,
             share_use_makeup_card=False,
+            share_weekly_share_enabled=True,
             share_reward_status_verify_enabled=True,
             share_reward_mail_retry_max=2,
         ),
