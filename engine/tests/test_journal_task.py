@@ -774,4 +774,62 @@ def test_midrun_sell_and_claim_keep_control_resumed_and_hold_fsm(monkeypatch) ->
     assert disabled_settings.battle_claim_midrun_min_matches == 2
 
 
+def test_weekly_cap_stops_pre_round_and_mid_round_cleanly() -> None:
+    from tasks.journal_weekly_cap import WeeklyCapResult
+
+    # Pre-round-1 cap already reached -> COMPLETED with 0 FSM ticks.
+    ctx1 = FakeContext(journal={"loop": 5, "weekly_cap_stop_enabled": True})
+    rt1 = RecordingRuntime(ctx1, JournalSettings.from_config(ctx1.config), finishes_after=5)
+    t1 = JournalTask(
+        runtime_factory=lambda c, s: rt1,
+        daily_runner_factory=lambda _c, _ctrl, _dl: _NoopDailyRunner(),
+        weekly_cap_checker_factory=lambda _c, _ctrl, _dl: SimpleNamespace(
+            check=AsyncMock(return_value=WeeklyCapResult("reached", 42000, 42000, "full"))
+        ),
+    )
+    assert asyncio.run(asyncio.wait_for(t1.run(ctx1, TaskControl()), 3)) is TaskFinishReason.COMPLETED
+    assert rt1.ticks == 0
+
+    # Mid-round cap reached after R1 -> holds FSM cleanly and exits COMPLETED.
+    checks = [WeeklyCapResult("ok", 1438, 42000), WeeklyCapResult("reached", 42000, 42000)]
+
+    class SeqChecker:
+        async def check(self):
+            return checks.pop(0)
+
+    ctx2 = FakeContext(journal={"loop": 5, "weekly_cap_stop_enabled": True})
+    ctrl2 = TaskControl()
+    rt2 = RecordingRuntime(ctx2, JournalSettings.from_config(ctx2.config),
+                           tick_delay=0.01, cycles_per_tick=1)
+    t2 = JournalTask(
+        runtime_factory=lambda c, s: rt2,
+        daily_runner_factory=lambda _c, _ctrl, _dl: _NoopDailyRunner(),
+        weekly_cap_checker_factory=lambda _c, _ctrl, _dl: SeqChecker(),
+    )
+    assert asyncio.run(asyncio.wait_for(t2.run(ctx2, ctrl2), 4)) is TaskFinishReason.COMPLETED
+    assert ctrl2.resumed.is_set() is True
+    assert t2.cycles == 1
+
+
+def test_lobby_preset_failure_aborts_before_starting_wrong_map() -> None:
+    from tasks.journal_preset import PresetCheckResult
+
+    ctx = FakeContext(journal={"loop": 3, "lobby_preset_check_enabled": True})
+    rt = RecordingRuntime(ctx, JournalSettings.from_config(ctx.config), finishes_after=5)
+    task = JournalTask(
+        runtime_factory=lambda c, s: rt,
+        daily_runner_factory=lambda _c, _ctrl, _dl: _NoopDailyRunner(),
+        preset_runner_factory=lambda _c, _ctrl, _s, _dl: SimpleNamespace(
+            ensure_preset=AsyncMock(
+                return_value=PresetCheckResult("failed", "observed=磷光症/普通/庇佑者")
+            )
+        ),
+    )
+    res = asyncio.run(asyncio.wait_for(task.run(ctx, TaskControl()), 3))
+    assert res is TaskFinishReason.ENGINE_ERROR
+    assert rt.ticks == 0
+    assert "磷光症" in (task.last_error_message or "")
+
+
+
 

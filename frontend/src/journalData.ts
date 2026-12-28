@@ -42,6 +42,8 @@ export interface JournalRunSettings {
   disconnect_max_reconnects?: number;
   journal_checkin?: boolean;
   journal_rewards?: boolean;
+  weekly_cap_stop_enabled?: boolean;
+  lobby_preset_check_enabled?: boolean;
 }
 export const defaultJournalRunSettings: JournalRunSettings = {
   sec: 0,
@@ -65,6 +67,8 @@ export const defaultJournalRunSettings: JournalRunSettings = {
   disconnect_max_reconnects: 3,
   journal_checkin: true,
   journal_rewards: false,
+  weekly_cap_stop_enabled: false,
+  lobby_preset_check_enabled: true,
 };
 export interface JournalMap { index: number; category: string; name: string; floors: Record<string, string>; display: Record<string, string> }
 export interface JournalPack { id: string; name: string; version: string; season_id: string; season_name: string; difficulty: string; maps: JournalMap[] }

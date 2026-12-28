@@ -40,7 +40,6 @@ fn valid_game(path: &Path) -> bool {
             .is_some_and(|name| name.eq_ignore_ascii_case("dwrg.exe"))
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GameWindowOptions {
     pub(crate) borderless_layout: bool,
@@ -48,17 +47,25 @@ pub(crate) struct GameWindowOptions {
     pub(crate) position: String,
 }
 
-#[allow(dead_code)]
+pub(crate) fn should_force_child_borderless(in_child_session: bool, env_value: Option<&str>) -> bool {
+    in_child_session && env_value != Some("0")
+}
+
 pub(crate) fn effective_window_geometry(
-    in_child_session: bool,
+    force_borderless_in_child: bool,
     resolution: &str,
     options: &GameWindowOptions,
 ) -> (i32, i32, bool, String) {
-    if in_child_session {
+    if force_borderless_in_child {
         return (1920, 1080, true, "top_left".to_string());
     }
     let (width, height) = parse_resolution(resolution).unwrap_or((1920, 1080));
-    (width, height, options.borderless_layout, options.position.clone())
+    (
+        width,
+        height,
+        options.borderless_layout,
+        options.position.clone(),
+    )
 }
 
 pub(crate) fn parse_resolution(value: &str) -> Option<(i32, i32)> {
@@ -163,24 +170,35 @@ fn settle_game_window(pid: u32, width: i32, height: i32) {
 }
 
 #[cfg(windows)]
-fn launch_direct(path: &Path, proxy_port: u16, resolution: &str) -> Result<(), String> {
+fn launch_direct(
+    path: &Path,
+    proxy_port: u16,
+    width: i32,
+    height: i32,
+    borderless: bool,
+) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     if !valid_game(path) || proxy_port == 0 {
         return Err("游戏程序或登录代理端口无效".into());
     }
-    let (width, height) = parse_resolution(resolution).unwrap_or((1920, 1080));
     let proxy = format!("http://127.0.0.1:{proxy_port}");
+    let width_arg = width.to_string();
+    let height_arg = height.to_string();
+    let mut args = vec![
+        "--start_from_launcher=1",
+        "--is_multi_start",
+        "-screen-width",
+        width_arg.as_str(),
+        "-screen-height",
+        height_arg.as_str(),
+        "-screen-fullscreen",
+        "0",
+    ];
+    if borderless {
+        args.push("-popupwindow");
+    }
     let child = std::process::Command::new(path)
-        .args(["--start_from_launcher=1", "--is_multi_start"])
-        .args([
-            "-screen-width",
-            &width.to_string(),
-            "-screen-height",
-            &height.to_string(),
-            "-screen-fullscreen",
-            "0",
-            "-popupwindow",
-        ])
+        .args(&args)
         .current_dir(path.parent().ok_or("游戏目录无效")?)
         .env("HTTP_PROXY", &proxy)
         .env("HTTPS_PROXY", &proxy)
@@ -192,8 +210,10 @@ fn launch_direct(path: &Path, proxy_port: u16, resolution: &str) -> Result<(), S
         .creation_flags(0x00000008 | 0x00000200)
         .spawn()
         .map_err(|error| format!("启动第五人格失败：{error}"))?;
-    let pid = child.id();
-    std::thread::spawn(move || settle_game_window(pid, width, height));
+    if borderless {
+        let pid = child.id();
+        std::thread::spawn(move || settle_game_window(pid, width, height));
+    }
     Ok(())
 }
 
@@ -232,8 +252,11 @@ mod tests {
     use super::*;
 
     #[cfg(windows)]
-    #[test]
-    fn direct_launch_uses_only_the_game_with_standalone_arguments_and_child_proxy() {
+    fn capture_launch_evidence(
+        width: i32,
+        height: i32,
+        borderless: bool,
+    ) -> (tempfile::TempDir, Vec<String>) {
         let directory = tempfile::tempdir().unwrap();
         let game = directory.path().join("dwrg.exe");
         let compile = std::process::Command::new("rustc")
@@ -248,19 +271,31 @@ mod tests {
             String::from_utf8_lossy(&compile.stderr)
         );
         let before = std::env::var_os("HTTP_PROXY");
-        launch_direct(&game, 54321, "1920x1080").unwrap();
+        launch_direct(&game, 54321, width, height, borderless).unwrap();
         let evidence = directory.path().join("launch-evidence.txt");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !evidence.is_file() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        assert!(
+            std::env::var_os("HTTP_PROXY") == before,
+            "parent proxy environment changed"
+        );
         let output = std::fs::read_to_string(evidence).unwrap();
-        let lines: Vec<_> = output.lines().collect();
+        let lines = output.lines().map(str::to_owned).collect();
+        (directory, lines)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_launch_uses_only_the_game_with_standalone_arguments_and_child_proxy() {
+        let (directory, lines) = capture_launch_evidence(1920, 1080, true);
+        let game = directory.path().join("dwrg.exe");
         assert_eq!(lines[0], game.to_string_lossy());
         assert_eq!(lines[1], directory.path().to_string_lossy());
         assert_eq!(
-            &lines[2..],
-            &[
+            lines[2..].iter().map(String::as_str).collect::<Vec<_>>(),
+            vec![
                 "http://127.0.0.1:54321",
                 "http://127.0.0.1:54321",
                 "--start_from_launcher=1",
@@ -274,9 +309,29 @@ mod tests {
                 "-popupwindow"
             ]
         );
-        assert!(
-            std::env::var_os("HTTP_PROXY") == before,
-            "parent proxy environment changed"
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_launch_omits_popupwindow_when_borderless_is_false() {
+        let (directory, lines) = capture_launch_evidence(1600, 900, false);
+        let game = directory.path().join("dwrg.exe");
+        assert_eq!(lines[0], game.to_string_lossy());
+        assert_eq!(lines[1], directory.path().to_string_lossy());
+        assert_eq!(
+            lines[2..].iter().map(String::as_str).collect::<Vec<_>>(),
+            vec![
+                "http://127.0.0.1:54321",
+                "http://127.0.0.1:54321",
+                "--start_from_launcher=1",
+                "--is_multi_start",
+                "-screen-width",
+                "1600",
+                "-screen-height",
+                "900",
+                "-screen-fullscreen",
+                "0",
+            ]
         );
     }
 
@@ -287,9 +342,25 @@ mod tests {
             always_on_top: false,
             position: "top_right".into(),
         };
+        assert!(should_force_child_borderless(true, None));
+        assert!(should_force_child_borderless(true, Some("1")));
+        assert!(!should_force_child_borderless(true, Some("0")));
+        assert!(!should_force_child_borderless(false, None));
         assert_eq!(
-            effective_window_geometry(true, "1600x900", &options),
+            effective_window_geometry(
+                should_force_child_borderless(true, None),
+                "1600x900",
+                &options
+            ),
             (1920, 1080, true, "top_left".to_string())
+        );
+        assert_eq!(
+            effective_window_geometry(
+                should_force_child_borderless(true, Some("0")),
+                "1600x900",
+                &options
+            ),
+            (1600, 900, false, "top_right".to_string())
         );
         assert_eq!(
             effective_window_geometry(false, "1600x900", &options),

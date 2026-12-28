@@ -58,6 +58,8 @@ def test_default_config_pins_journal_defaults() -> None:
         "disconnect_max_reconnects": 3,
         "journal_checkin": True,
         "journal_rewards": False,
+        "lobby_preset_check_enabled": True,
+        "weekly_cap_stop_enabled": False,
     }
     assert JournalSettings.from_config(parse_config(data)) == JournalSettings()
 

@@ -81,7 +81,8 @@ class FakeRoutineUi:
             self.frames.pop(0)
         return True
 
-    async def click_text(self, *labels, action):
+    async def click_text(self, *labels, action, exact=False, exclude=(), rect=None):
+        _ = (exact, exclude, rect)
         self.actions.append((action, labels))
         if len(self.frames) > 1:
             self.frames.pop(0)
@@ -245,12 +246,49 @@ def test_battle_stats_reports_already_claimed_without_clicking() -> None:
 
 
 def test_login_share_fulfils_share_task_after_claiming() -> None:
+    from tasks.ui_automation import UiFrame
+
     lobby = frame("编辑大厅", "危机", "互动")
     season = frame("第四十六赛季", "剧情奖励", "对战统计", "登录分享")
-    first = frame("本周登录", "登录分享", "点击领取", "前往领取")
-    second = frame("本周登录", "登录分享", "已领取", "前往领取")
-    panel = frame("本周首次分享", "取消", "分享")
-    after = frame("本周登录", "已领取", "已领取")
+    def _ocr(label: str, x: int, y: int) -> OcrResult:
+        return OcrResult(label, 0.95, Rect(x, y, 120, 32))
+
+    first = UiFrame(
+        window=None,
+        image=np.zeros((1080, 1920, 3), dtype=np.uint8),
+        text=build_snapshot((
+            _ocr("本周登录", 300, 260),
+            _ocr("登录分享", 100, 880),
+            _ocr("点击领取", 400, 560),
+            OcrResult("前往领取", 0.95, Rect(1440, 880, 180, 48)),
+        )),
+    )
+    second = UiFrame(
+        window=None,
+        image=np.zeros((1080, 1920, 3), dtype=np.uint8),
+        text=build_snapshot((
+            _ocr("本周登录", 300, 260),
+            _ocr("登录分享", 100, 880),
+            _ocr("已领取", 400, 560),
+            OcrResult("前往领取", 0.95, Rect(1440, 880, 180, 48)),
+        )),
+    )
+    panel = UiFrame(
+        window=None,
+        image=np.zeros((1080, 1920, 3), dtype=np.uint8),
+        text=build_snapshot((
+            OcrResult("取消", 0.95, Rect(720, 620, 100, 40)),
+            OcrResult("分享", 0.95, Rect(1060, 620, 100, 40)),
+        )),
+    )
+    after = UiFrame(
+        window=None,
+        image=np.zeros((1080, 1920, 3), dtype=np.uint8),
+        text=build_snapshot((
+            _ocr("本周登录", 300, 260),
+            OcrResult("已领取", 0.95, Rect(1440, 880, 180, 48)),
+        )),
+    )
     ui = FakeRoutineUi([lobby, season, first, second, panel, after])
     runner = _routine_runner(ui)
 

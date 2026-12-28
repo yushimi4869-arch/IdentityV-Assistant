@@ -79,6 +79,8 @@ from core.resources import resource_root
 from input.windows_sendinput import ForegroundLostError, WindowsSendInput
 from tasks.base import AutomationTask, TaskControl
 from tasks.journal_daily import JournalDailyRoutine
+from tasks.journal_preset import JournalPresetRunner
+from tasks.journal_weekly_cap import JournalWeeklyCapChecker
 from tasks.login_lobby_task import LoginLobbyTask
 from tasks.login_routine import LoginRoutineRunner
 from tasks.mode_entry import ensure_mode_entry
@@ -110,6 +112,8 @@ _DEFAULT_JOURNAL = {
     "disconnect_max_reconnects": 3,
     "journal_checkin": True,
     "journal_rewards": False,
+    "lobby_preset_check_enabled": True,
+    "weekly_cap_stop_enabled": False,
 }
 
 _DISCONNECT_HINTS = ("失去连接", "断开连接", "返回登录", "网络连接")
@@ -233,6 +237,10 @@ class JournalSettings:
     # 2026-12-26 b65（D006 可回退）：跨午夜会话局数计数修复；False 回退旧的
     # rounds_today - _start_rounds 算法。
     cross_midnight_cycle_fix_enabled: bool = True
+    # 2026-12-28 b68（D006 可回退）：开局前及每局轮间检测/切换地图、难度、职业。
+    lobby_preset_check_enabled: bool = True
+    # 2026-12-28 b68（D006 可回退）：达到推理之径本周积分上限后自动停止。
+    weekly_cap_stop_enabled: bool = False
 
     @classmethod
     def from_config(cls, config: EngineConfig) -> "JournalSettings":
@@ -279,6 +287,10 @@ class JournalSettings:
                 raw.get("battle_claim_midrun_min_matches"), 0, 0, 30),
             cross_midnight_cycle_fix_enabled=bool(
                 raw.get("cross_midnight_cycle_fix_enabled", True)),
+            lobby_preset_check_enabled=bool(
+                raw.get("lobby_preset_check_enabled", True)),
+            weekly_cap_stop_enabled=bool(
+                raw.get("weekly_cap_stop_enabled", False)),
         )
 
 
@@ -1224,7 +1236,9 @@ class JournalTask(AutomationTask):
                  *, clock: Callable[[], float] | None = None,
                  sleep: Callable[[float], Any] | None = None,
                  reconnect_handler: Callable[[AutomationContext, TaskControl, tuple[float, float] | None], Any] | None = None,
-                 daily_runner_factory: Callable[[AutomationContext, TaskControl, float], Any] | None = None) -> None:
+                 daily_runner_factory: Callable[[AutomationContext, TaskControl, float], Any] | None = None,
+                 preset_runner_factory: Callable[[AutomationContext, TaskControl, JournalSettings, float], Any] | None = None,
+                 weekly_cap_checker_factory: Callable[[AutomationContext, TaskControl, float], Any] | None = None) -> None:
         self._runtime_factory = runtime_factory or IdvAutoJournalRuntime
         self._clock = clock or time.monotonic
         self._sleep = sleep or time.sleep
@@ -1232,6 +1246,8 @@ class JournalTask(AutomationTask):
         self._daily_runner_factory = daily_runner_factory or (
             lambda c, ctrl, dl: JournalDailyRoutine(c, ctrl, dl)
         )
+        self._preset_runner_factory = preset_runner_factory
+        self._weekly_cap_checker_factory = weekly_cap_checker_factory
         self.runtime = None
         self.stage = "prepare"
         self.cycles = 0
@@ -1242,6 +1258,10 @@ class JournalTask(AutomationTask):
         self._last_claim_cycles = 0
         self._sell_runner: ChapterSellRunner | None = None
         self._last_sell_cycles = 0
+        self._last_preset_cycles = 0
+        self._last_weekly_cap_cycles = 0
+        self._last_weekly_cap_info: tuple[int | None, int | None] = (None, None)
+        self._last_preset_error: str | None = None
         # 2026-12-26 b65: dedicated FSM hold events between Settle->Prepare so
         # chapter_sell / battle_claim_midrun never clear control.resumed (which
         # deadlocks UiAutomation.check) and never race Prepare's repair clicks.
@@ -1250,6 +1270,109 @@ class JournalTask(AutomationTask):
         self._cycle_resume_event = threading.Event()
         self._cycle_resume_event.set()
         self._cycle_done_for = 0
+
+    def _can_run_weekly_cap(self, ctx: AutomationContext, settings: JournalSettings) -> bool:
+        if not bool(getattr(settings, "weekly_cap_stop_enabled", False)):
+            return False
+        return self._weekly_cap_checker_factory is not None or (
+            getattr(ctx, "window", None) is not None and getattr(ctx, "capture", None) is not None
+        )
+
+    def _can_run_preset_check(self, ctx: AutomationContext, settings: JournalSettings) -> bool:
+        if not bool(getattr(settings, "lobby_preset_check_enabled", True)):
+            return False
+        return self._preset_runner_factory is not None or (
+            getattr(ctx, "window", None) is not None and getattr(ctx, "capture", None) is not None
+        )
+
+    async def _maybe_check_weekly_cap(
+        self,
+        ctx: AutomationContext,
+        control: TaskControl,
+        settings: JournalSettings,
+    ) -> bool:
+        """Return True only when Logic Path weekly cap is confirmed reached."""
+        if not self._can_run_weekly_cap(ctx, settings):
+            return False
+        deadline = self._clock() + 45.0
+        try:
+            if self._weekly_cap_checker_factory is not None:
+                checker = self._weekly_cap_checker_factory(ctx, control, deadline)
+            else:
+                ui = UiAutomation(
+                    ctx, control, deadline, "journal_weekly_cap",
+                    ocr=RapidOcrEngine(shared=True, use_dml=False),
+                )
+                checker = JournalWeeklyCapChecker(ui)
+            result = await checker.check()
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            await self._log(ctx, "warning", f"本周上限检查失败，继续运行：{error}")
+            return False
+        status = str(getattr(result, "status", "failed") or "failed")
+        cur = getattr(result, "current", None)
+        lim = getattr(result, "limit", None)
+        detail = str(getattr(result, "detail", "") or "")
+        if cur is not None and lim is not None:
+            self._last_weekly_cap_info = (int(cur), int(lim))
+        if status == "reached":
+            await self._log(
+                ctx, "info",
+                f"已达本周积分上限（{cur}/{lim}），任务自动停止",
+            )
+            return True
+        if status == "ok":
+            await self._log(ctx, "info", f"本周积分进度：{cur}/{lim}（未达上限，继续运行）")
+        elif status != "disabled":
+            await self._log(ctx, "warning", f"本周上限检查未完成（{status}）：{detail}，继续运行")
+        return False
+
+    async def _maybe_check_lobby_preset(
+        self,
+        ctx: AutomationContext,
+        control: TaskControl,
+        settings: JournalSettings,
+    ) -> bool:
+        """Return True if safe to proceed; False if preset check/switch failed."""
+        if not self._can_run_preset_check(ctx, settings):
+            return True
+        deadline = self._clock() + 45.0
+        try:
+            if self._preset_runner_factory is not None:
+                runner = self._preset_runner_factory(ctx, control, settings, deadline)
+            else:
+                ui = UiAutomation(
+                    ctx, control, deadline, "journal_preset",
+                    ocr=RapidOcrEngine(shared=True, use_dml=False),
+                )
+                runner = JournalPresetRunner(
+                    ui,
+                    target_map=settings.map,
+                    target_difficulty=settings.map_difficulty,
+                    target_role=settings.role,
+                    enabled=settings.lobby_preset_check_enabled,
+                )
+            result = await runner.ensure_preset()
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self._last_preset_error = f"开局前地图/难度/职业检测异常：{error}"
+            await self._log(ctx, "error", self._last_preset_error)
+            return False
+        status = str(getattr(result, "status", "failed") or "failed")
+        detail = str(getattr(result, "detail", "") or "")
+        if status == "switched":
+            await self._log(ctx, "info", f"开局前已自动切换设定：{detail}")
+            return True
+        if status in ("ok", "disabled"):
+            return True
+        if status == "not_in_lobby":
+            await self._log(ctx, "warning", f"开局前设定检查跳过（不在加页手记大厅）：{detail}")
+            return True
+        self._last_preset_error = f"开局前地图/难度/职业校验/切换失败：{detail}"
+        await self._log(ctx, "error", self._last_preset_error)
+        return False
 
     async def _maybe_run_journal_daily(
         self,
@@ -1311,6 +1434,10 @@ class JournalTask(AutomationTask):
         self.cycles = 0
         self._last_sell_cycles = 0
         self._last_claim_cycles = 0
+        self._last_preset_cycles = 0
+        self._last_weekly_cap_cycles = 0
+        self._last_weekly_cap_info = (None, None)
+        self._last_preset_error = None
         self._claim_attempts = 0
         self._cycle_done_for = 0
         self._cycle_pause_event.clear()
@@ -1325,6 +1452,11 @@ class JournalTask(AutomationTask):
         if entry.status == "unknown":
             await self._log(ctx, "warning", f"加页手记入口预检未确定：{entry.detail}，按现有界面继续")
         await self._maybe_run_journal_daily(ctx, control, settings)
+        if await self._maybe_check_weekly_cap(ctx, control, settings):
+            self.stage = "finished"
+            final_message = "journal 结束：completed"
+            await self._log(ctx, "info", final_message)
+            return TaskFinishReason.COMPLETED
 
         started = self._clock()
         self.last_error_message: str | None = None
@@ -1334,6 +1466,12 @@ class JournalTask(AutomationTask):
         last_runtime: Any = None
         with ProtocolStdoutGuard():
             while True:
+                if not await self._maybe_check_lobby_preset(ctx, control, settings):
+                    reason = await self._fail(
+                        ctx, ErrorCode.ENGINE_CRASHED,
+                        RuntimeError(self._last_preset_error or "开局前地图/难度/职业校验失败"),
+                    )
+                    break
                 session_settings = settings
                 if settings.loop > 0:
                     session_settings = replace(settings, loop=max(1, settings.loop - self._base_cycles))
@@ -1424,6 +1562,12 @@ class JournalTask(AutomationTask):
                         )
                     elif finish == "stopped":
                         reason = TaskFinishReason.USER_STOPPED
+                    elif finish == "preset_mismatch":
+                        reason = await self._fail(
+                            ctx, ErrorCode.ENGINE_CRASHED,
+                            RuntimeError(self._last_preset_error or "开局前地图/难度/职业校验失败"),
+                            runtime=runtime,
+                        )
                     else:
                         reason = self._reason_for(finish)
                     break
@@ -1459,7 +1603,18 @@ class JournalTask(AutomationTask):
                     if override > 0:
                         min_matches = override
                     need_claim = bool(claim_ok and min_matches > 0 and cycles_now >= min_matches)
-                if should_sell or need_claim:
+                not_at_loop_end = not (settings.loop > 0 and cycles_now >= settings.loop)
+                need_weekly_cap = bool(
+                    not_at_loop_end
+                    and self._can_run_weekly_cap(ctx, settings)
+                    and cycles_now > self._last_weekly_cap_cycles
+                )
+                need_preset = bool(
+                    not_at_loop_end
+                    and self._can_run_preset_check(ctx, settings)
+                    and cycles_now > self._last_preset_cycles
+                )
+                if should_sell or need_claim or need_weekly_cap or need_preset:
                     hold_deadline = self._clock() + 2.0
                     while (not self._cycle_pause_event.is_set()
                            and not control.cancelled.is_set()
@@ -1476,10 +1631,22 @@ class JournalTask(AutomationTask):
                         if need_claim and not control.cancelled.is_set():
                             self._last_claim_cycles = cycles_now
                             self.cycles = max(self.cycles, cycles_now)
-                            keep_in_journal = settings.loop <= 0 or cycles_now < settings.loop
+                            keep_in_journal = not_at_loop_end
                             await self._claim_battle_rewards_midrun(
                                 ctx, control, cycles_now, keep_in_journal=keep_in_journal,
                             )
+                        cap_reached = False
+                        if need_weekly_cap and not control.cancelled.is_set():
+                            self._last_weekly_cap_cycles = cycles_now
+                            self.cycles = max(self.cycles, cycles_now)
+                            cap_reached = await self._maybe_check_weekly_cap(ctx, control, settings)
+                            if cap_reached and hasattr(runtime, "mark_finished"):
+                                runtime.mark_finished("weekly_cap")
+                        if need_preset and not cap_reached and not control.cancelled.is_set():
+                            self._last_preset_cycles = cycles_now
+                            if not await self._maybe_check_lobby_preset(ctx, control, settings):
+                                if hasattr(runtime, "mark_finished"):
+                                    runtime.mark_finished("preset_mismatch")
                     finally:
                         with self._cycle_lock:
                             if cycles_now > self._cycle_done_for:
@@ -1563,6 +1730,13 @@ class JournalTask(AutomationTask):
             if override > 0:
                 min_matches = override
             if claim_ok and min_matches > 0 and cycles_total >= min_matches:
+                return True
+        if ctx is not None:
+            if (self._can_run_weekly_cap(ctx, settings)
+                    and cycles_total > self._last_weekly_cap_cycles):
+                return True
+            if (self._can_run_preset_check(ctx, settings)
+                    and cycles_total > self._last_preset_cycles):
                 return True
         return False
 
@@ -1783,6 +1957,7 @@ class JournalTask(AutomationTask):
         return {
             "rounds": TaskFinishReason.COMPLETED,
             "budget": TaskFinishReason.COMPLETED,
+            "weekly_cap": TaskFinishReason.COMPLETED,
             "stopped": TaskFinishReason.USER_STOPPED,
             "window_lost": TaskFinishReason.WINDOW_LOST,
             "capture_failed": TaskFinishReason.ENGINE_ERROR,

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -12,6 +12,7 @@ from app.context import AutomationContext
 from core.models import Point
 from tasks.base import TaskControl
 from tasks.ui_automation import TaskCancelled, UiAutomation, UiFrame
+from vision.ui_text import UiTextMatch, build_snapshot
 
 
 HOME_LABELS = ("编辑大厅", "危机", "互动")
@@ -335,82 +336,244 @@ class LoginRoutineRunner:
             await self._confirm_reward()
         return clicks
 
-    # 分享奖励条目状态标签（2026-12-11/16 实拍帧对齐）。
+    # 分享奖励条目状态标签（2026-12-11/16/25 实拍帧对齐）。
+    SHARE_CARD_ROI = (0.68, 0.54, 0.30, 0.44)
     SHARE_CARD_CLAIMABLE_LABELS = ("前往领取", "点击分享")
+    SHARE_CARD_CLAIMED_LABELS = ("已领取",)
+    SHARE_CARD_ANCHORS = ("本周首次分享", "点击分享", "前往领取")
+    SHARE_DIALOG_EXCLUDES = ("本周首次分享", "分享可领取线索奖励", "点击分享", "登录分享")
     SHARE_MAIL_CLAIMABLE_LABELS = ("一键领取", "点击领取", "领取附件")
+    SHARE_MAIL_ROW_CLAIMED_LABELS = ("已领取", "已读")
+    SHARE_MAIL_TOOLBAR_EXCLUDES = ("删除已读", "一键已读")
+    # 仅保留给 share_reward_status_verify_enabled=False 的 D006 旧逻辑回退使用。
     SHARE_MAIL_CLAIMED_LABELS = ("已领取", "已读", "一键已读")
 
+    @staticmethod
+    def _frame_image_shape(frame: Any) -> tuple[int, ...] | None:
+        image = getattr(frame, "image", None)
+        if image is not None and hasattr(image, "shape"):
+            return tuple(int(v) for v in image.shape)
+        return None
+
     @classmethod
-    def _share_card_state(cls, text) -> str:
+    def _items_in_rect(
+        cls,
+        text: Any,
+        rect: tuple[float, float, float, float],
+        image_shape: tuple[int, ...] | None = None,
+    ) -> tuple[Any, ...]:
+        if image_shape is not None and len(image_shape) >= 2:
+            img_h, img_w = int(image_shape[0]), int(image_shape[1])
+        else:
+            img_h, img_w = 1080, 1920
+        return tuple(
+            item
+            for item in (getattr(text, "items", ()) or ())
+            if UiAutomation._bbox_in_fraction(item.bbox, img_w, img_h, rect)
+        )
+
+    @classmethod
+    def _share_card_state(
+        cls,
+        text: Any,
+        *,
+        image_shape: tuple[int, ...] | None = None,
+        verify_status: bool = True,
+    ) -> str:
         """Classify the 登录分享 card as claimable / claimed / unknown."""
-        if text.has(*cls.SHARE_CARD_CLAIMABLE_LABELS):
+        if not verify_status:
+            if text.has(*cls.SHARE_CARD_CLAIMABLE_LABELS):
+                return "claimable"
+            if text.has(*cls.SHARE_MAIL_CLAIMED_LABELS):
+                return "claimed"
+            return "unknown"
+        card_text = build_snapshot(cls._items_in_rect(text, cls.SHARE_CARD_ROI, image_shape))
+        if card_text.has(*cls.SHARE_CARD_CLAIMABLE_LABELS):
             return "claimable"
-        if text.has(*cls.SHARE_MAIL_CLAIMED_LABELS):
+        if card_text.has(*cls.SHARE_CARD_CLAIMED_LABELS):
             return "claimed"
         return "unknown"
 
     @classmethod
-    def _share_mail_row_claimed(cls, text) -> bool:
-        """Return True when the mail list's 分享奖励 row itself is stamped 已读/已领取."""
+    def _topmost_share_mail_row(cls, text: Any) -> Any | None:
+        """Return the topmost 分享奖励 mail row OCR item on the left list."""
         items = getattr(text, "items", ()) or ()
         share_rows = [
-            item for item in items
+            item
+            for item in items
             if item.confidence >= 0.55
             and "分享奖励" in item.text
             and item.bbox.left < 900
         ]
         if not share_rows:
+            return None
+        return min(share_rows, key=lambda item: item.bbox.top)
+
+    @classmethod
+    def _share_mail_row_claimed(cls, text: Any) -> bool:
+        """Return True when the topmost 分享奖励 row itself is stamped 已读/已领取."""
+        row = cls._topmost_share_mail_row(text)
+        if row is None:
             return False
-        for row in share_rows:
-            for item in items:
-                if item.confidence < 0.55:
-                    continue
-                if not any(label in item.text for label in cls.SHARE_MAIL_CLAIMED_LABELS):
-                    continue
-                if item.bbox.left > row.bbox.left and abs(item.bbox.top - row.bbox.top) <= 60:
-                    return True
+        items = getattr(text, "items", ()) or ()
+        for item in items:
+            if item.confidence < 0.55:
+                continue
+            if any(excl in item.text for excl in cls.SHARE_MAIL_TOOLBAR_EXCLUDES):
+                continue
+            if not any(label in item.text for label in cls.SHARE_MAIL_ROW_CLAIMED_LABELS):
+                continue
+            if item.bbox.left > row.bbox.left and abs(item.bbox.top - row.bbox.top) <= 60:
+                return True
         return False
 
     @classmethod
-    def _share_mail_state(cls, text) -> str:
+    def _share_mail_state(cls, text: Any, *, verify_status: bool = True) -> str:
         """Classify the share-reward mail entry as claimable / claimed / unknown."""
-        # The mail toolbar's 一键领取 stays visible even after 分享奖励 is read/claimed.
-        if cls._share_mail_row_claimed(text):
-            return "claimed"
+        if not verify_status:
+            if cls._share_mail_row_claimed(text):
+                return "claimed"
+            if text.has(*cls.SHARE_MAIL_CLAIMABLE_LABELS):
+                return "claimable"
+            if text.has(*cls.SHARE_MAIL_CLAIMED_LABELS):
+                return "claimed"
+            return "unknown"
+        if cls._topmost_share_mail_row(text) is not None:
+            return "claimed" if cls._share_mail_row_claimed(text) else "claimable"
         if text.has(*cls.SHARE_MAIL_CLAIMABLE_LABELS):
             return "claimable"
-        if text.has(*cls.SHARE_MAIL_CLAIMED_LABELS):
+        if text.find("已领取", exclude=cls.SHARE_MAIL_TOOLBAR_EXCLUDES) is not None:
             return "claimed"
         return "unknown"
 
-    @staticmethod
-    def _basis_labels(text) -> str:
-        matched = [
-            label
-            for label in (
-                "前往领取", "点击分享", "本周首次分享", "已领取", "已读", "一键领取",
-                "点击领取", "领取附件", "取消", "分享",
+    @classmethod
+    def _is_share_mail_panel(cls, text: Any) -> bool:
+        return (
+            text.has("选择一封邮件")
+            or text.has(*cls.SHARE_MAIL_TOOLBAR_EXCLUDES)
+            or (text.has("邮件") and text.has(*cls.SHARE_MAIL_CLAIMABLE_LABELS))
+            or cls._topmost_share_mail_row(text) is not None
+        )
+
+    @classmethod
+    def _is_share_panel_ready(
+        cls,
+        text: Any,
+        *,
+        image_shape: tuple[int, ...] | None = None,
+    ) -> bool:
+        if cls._is_share_mail_panel(text):
+            return True
+        if text.has("取消") and text.has("分享"):
+            return True
+        if text.find("分享", exact=True, exclude=cls.SHARE_DIALOG_EXCLUDES) is not None:
+            return True
+        card_text = build_snapshot(cls._items_in_rect(text, cls.SHARE_CARD_ROI, image_shape))
+        if not card_text.has(*cls.SHARE_CARD_ANCHORS) and text.has(
+            *cls.SHARE_MAIL_CLAIMABLE_LABELS,
+            *cls.SHARE_MAIL_ROW_CLAIMED_LABELS,
+            "取消",
+            "分享",
+        ):
+            return True
+        return False
+
+    @classmethod
+    def _basis_labels(cls, text: Any) -> str:
+        matched: list[str] = []
+        for label in (
+            "前往领取", "点击分享", "本周首次分享", "分享奖励", "选择一封邮件",
+            "已领取", "已读", "删除已读", "一键已读", "一键领取",
+            "点击领取", "领取附件", "取消", "分享",
+        ):
+            found = (
+                text.find(label, exclude=cls.SHARE_MAIL_TOOLBAR_EXCLUDES) is not None
+                if label in cls.SHARE_MAIL_ROW_CLAIMED_LABELS
+                else text.has(label)
             )
-            if text.has(label)
-        ]
+            if found:
+                matched.append(label)
         return ", ".join(matched) if matched else "无"
 
     @staticmethod
     def _save_share_diag(tag: str, frame: Any) -> None:
         image = getattr(frame, "image", None)
-        if image is None or not hasattr(image, "shape"):
+        has_image = image is not None and hasattr(image, "shape")
+        text_obj = getattr(frame, "text", None)
+        items = getattr(text_obj, "items", ()) or ()
+        if not has_image and text_obj is None:
             return
         try:
-            import cv2
-
-            out_dir = Path(os.environ.get("LOCALAPPDATA", ".")) / "IdentityV-Assistant" / "logs" / "share_diag"
+            out_dir = (
+                Path(os.environ.get("LOCALAPPDATA", "."))
+                / "IdentityV-Assistant"
+                / "logs"
+                / "share_diag"
+            )
             out_dir.mkdir(parents=True, exist_ok=True)
-            out_path = out_dir / f"{tag}.png"
-            ok, buf = cv2.imencode(".png", image)
-            if ok:
-                out_path.write_bytes(buf.tobytes())
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        except Exception:
+            return
+        if has_image:
+            try:
+                import cv2
+
+                ok, buf = cv2.imencode(".png", image)
+                if ok:
+                    (out_dir / f"{tag}_{ts}.png").write_bytes(buf.tobytes())
+            except Exception:
+                pass
+        try:
+            serialized = []
+            for item in items:
+                bbox = getattr(item, "bbox", None)
+                serialized.append(
+                    {
+                        "text": str(getattr(item, "text", "")),
+                        "confidence": float(getattr(item, "confidence", 0.0)),
+                        "bbox": (
+                            {
+                                "left": int(bbox.left),
+                                "top": int(bbox.top),
+                                "width": int(bbox.width),
+                                "height": int(bbox.height),
+                            }
+                            if bbox is not None
+                            else None
+                        ),
+                    }
+                )
+            payload = {
+                "tag": tag,
+                "timestamp": ts,
+                "image_shape": [int(v) for v in image.shape[:3]] if has_image else None,
+                "items": serialized,
+            }
+            (out_dir / f"{tag}_{ts}.json").write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
         except Exception:
             pass
+
+    async def _wait_for_share_panel(
+        self,
+        timeout: float = 8.0,
+        interval: float = 0.35,
+    ) -> UiFrame | None:
+        ui_deadline = getattr(self.ui, "deadline", None)
+        end = monotonic() + max(0.1, timeout)
+        if isinstance(ui_deadline, (int, float)):
+            end = min(end, float(ui_deadline))
+        while monotonic() < end:
+            frame = await self.ui.read()
+            if frame is not None and LoginRoutineRunner._is_share_panel_ready(
+                frame.text,
+                image_shape=LoginRoutineRunner._frame_image_shape(frame),
+            ):
+                return frame
+            await self.ui.sleep(interval)
+        return None
 
     async def _share_log(self, level: str, message: str) -> None:
         log_fn = getattr(self.ui, "log", None)
@@ -485,8 +648,20 @@ class LoginRoutineRunner:
         if frame.text.has("点击领取"):
             claimed, declined = await self._claim_share_day_tiles()
             frame = await self.ui.read() or frame
-        card_state = self._share_card_state(frame.text)
-        await log("info", f"分享奖励：卡片状态判定={card_state}；判定依据={self._basis_labels(frame.text)}")
+        card_shape = LoginRoutineRunner._frame_image_shape(frame)
+        card_text = (
+            build_snapshot(
+                LoginRoutineRunner._items_in_rect(
+                    frame.text, LoginRoutineRunner.SHARE_CARD_ROI, card_shape
+                )
+            )
+            if verify_status
+            else frame.text
+        )
+        card_state = LoginRoutineRunner._share_card_state(
+            frame.text, image_shape=card_shape, verify_status=verify_status
+        )
+        await log("info", f"分享奖励：卡片状态判定={card_state}；判定依据={self._basis_labels(card_text)}")
         if card_state == "unknown":
             LoginRoutineRunner._save_share_diag("card_unknown", frame)
         if verify_status:
@@ -497,52 +672,101 @@ class LoginRoutineRunner:
                 await log("warning", "分享奖励：无法识别卡片可领取/已领取状态，按未领取处理并跳过（不误报成功）")
                 return RoutineResult(name, "failed", "分享奖励卡片状态识别失败")
 
-        shared = False
+        share_claimed_now = False
+        share_already_claimed = False
         card_label = (
             next(
-                (k for k in LoginRoutineRunner.SHARE_CARD_CLAIMABLE_LABELS if frame.text.has(k)),
+                (k for k in LoginRoutineRunner.SHARE_CARD_CLAIMABLE_LABELS if card_text.has(k)),
                 None,
             )
             if card_state == "claimable"
             else None
         )
         if card_label is not None:
-            opened = await self.ui.click_text(card_label, action="open_share_panel")
+            if verify_status:
+                opened = await self.ui.click_text(
+                    card_label,
+                    action="open_share_panel",
+                    rect=LoginRoutineRunner.SHARE_CARD_ROI,
+                )
+            else:
+                opened = await self.ui.click_text(card_label, action="open_share_panel")
             if not opened:
                 opened = await self.ui.click_reference(SEASON_SHARE_GO, "open_share_panel_point")
             if not opened:
                 return RoutineResult(name, "failed", "前往领取入口点击失败")
             await self.ui.sleep(1.0)
-            panel = await self.ui.wait_for(
-                *LoginRoutineRunner.SHARE_MAIL_CLAIMABLE_LABELS,
-                *LoginRoutineRunner.SHARE_MAIL_CLAIMED_LABELS,
-                "取消", "分享", timeout=8,
-            )
+            panel = await LoginRoutineRunner._wait_for_share_panel(self, timeout=8)
             if panel is None:
                 return RoutineResult(name, "failed", "分享奖励面板未加载")
-            if panel.text.has("取消") and panel.text.has("分享"):
-                if await self.ui.click_text("分享", action="confirm_share"):
-                    await self.ui.sleep(0.8)
-                    after = await self.ui.read()
-                    if after is not None and after.text.has("取消") and after.text.has("分享"):
-                        return RoutineResult(name, "failed", "分享弹窗未关闭")
-                    shared = True
-                    await log("info", "分享奖励：分享弹窗已关闭，复核分享动作完成")
+            has_cancel = panel.text.has("取消")
+            is_mail_panel = LoginRoutineRunner._is_share_mail_panel(panel.text)
+            if has_cancel and panel.text.has("分享"):
+                clicked = await self.ui.click_text(
+                    "分享",
+                    action="confirm_share",
+                    exact=True,
+                    exclude=LoginRoutineRunner.SHARE_DIALOG_EXCLUDES,
+                )
+                if not clicked:
+                    clicked = await self.ui.click_text(
+                        "分享",
+                        action="confirm_share",
+                        exclude=LoginRoutineRunner.SHARE_DIALOG_EXCLUDES,
+                    )
+                if not clicked:
+                    return RoutineResult(name, "failed", "分享按钮点击失败")
+                await self.ui.sleep(0.8)
+                after = await self.ui.read()
+                if after is not None and after.text.has("取消") and after.text.has("分享"):
+                    return RoutineResult(name, "failed", "分享弹窗未关闭")
+                share_claimed_now = True
+                await log("info", "分享奖励：分享弹窗已关闭，复核分享动作完成")
+            elif not is_mail_panel and not has_cancel and panel.text.has("分享"):
+                LoginRoutineRunner._save_share_diag("panel_unknown", panel)
+                await log("warning", "分享奖励：分享弹窗缺少取消按钮，无法确认状态（已保存诊断截图与OCR）")
+                return RoutineResult(name, "failed", "分享弹窗缺少取消按钮，状态未确认")
             else:
-                mail_state = self._share_mail_state(panel.text)
+                mail_state = LoginRoutineRunner._share_mail_state(
+                    panel.text, verify_status=verify_status
+                )
                 await log("info", f"分享奖励：面板状态判定={mail_state}；判定依据={self._basis_labels(panel.text)}")
                 if mail_state == "unknown":
                     LoginRoutineRunner._save_share_diag("panel_unknown", panel)
                 if mail_state == "claimed":
-                    shared = True
-                    await log("info", "分享奖励：邮件条目已是已领取，跳过且不重复点击")
+                    share_already_claimed = True
+                    await log("info", "分享奖励：邮件条目此前已领取，跳过且不重复点击")
                 elif mail_state == "unknown":
                     await log("warning", "分享奖励：邮件条目状态无法识别，跳过（不误报成功）")
                     return RoutineResult(name, "failed", "分享奖励邮件条目状态识别失败")
                 else:
+                    row_selected = False
                     for idx in range(1, mail_retry_max + 2):
-                        lbl = next((k for k in LoginRoutineRunner.SHARE_MAIL_CLAIMABLE_LABELS if panel.text.has(k)), "一键领取")
-                        if not await self.ui.click_text(lbl, action="claim_share_mail"):
+                        top_row = LoginRoutineRunner._topmost_share_mail_row(panel.text)
+                        pane_lbl = next(
+                            (k for k in ("点击领取", "领取附件") if panel.text.has(k)),
+                            None,
+                        )
+                        if pane_lbl is not None:
+                            clicked = await self.ui.click_text(pane_lbl, action="claim_share_mail")
+                        elif top_row is not None and not row_selected:
+                            clicked = await self.ui.click_match(
+                                UiTextMatch(top_row, "分享奖励"),
+                                panel,
+                                "open_share_mail_row",
+                            )
+                            row_selected = clicked
+                        elif panel.text.has("一键领取"):
+                            clicked = await self.ui.click_text("一键领取", action="claim_share_mail")
+                        elif top_row is not None:
+                            clicked = await self.ui.click_match(
+                                UiTextMatch(top_row, "分享奖励"),
+                                panel,
+                                "open_share_mail_row",
+                            )
+                        else:
+                            clicked = False
+                        if not clicked:
                             break
                         await self.ui.sleep(1.0)
                         for _ in range(3):
@@ -551,22 +775,35 @@ class LoginRoutineRunner:
                         panel = await self.ui.read()
                         if panel is None:
                             break
-                        mail_state = self._share_mail_state(panel.text)
+                        mail_state = LoginRoutineRunner._share_mail_state(
+                            panel.text, verify_status=verify_status
+                        )
                         await log("info", f"分享奖励：第 {idx} 次领取后复核状态={mail_state}；判定依据={self._basis_labels(panel.text)}")
                         if mail_state == "claimed":
-                            shared = True
+                            share_claimed_now = True
                             break
-                    if not shared:
+                    if not share_claimed_now:
                         if panel is not None:
                             LoginRoutineRunner._save_share_diag("panel_after", panel)
                         return RoutineResult(name, "failed", "分享奖励领取后状态未复核到已领取")
 
-        if claimed or shared:
-            if declined:
-                return RoutineResult(name, "done", f"已领取 {claimed} 天；缺签日未用补签卡")
-            if shared and not claimed:
+        if claimed or share_claimed_now:
+            if share_claimed_now and not claimed and not declined:
                 return RoutineResult(name, "done", "分享奖励邮件已复核到账")
-            return RoutineResult(name, "done", f"已领取 {claimed} 天" + ("；分享奖励邮件已领取" if shared else ""))
+            parts: list[str] = []
+            if claimed:
+                parts.append(f"已领取 {claimed} 天")
+            if declined:
+                parts.append("缺签日未用补签卡")
+            if share_claimed_now:
+                parts.append("分享奖励邮件已领取")
+            elif share_already_claimed:
+                parts.append("分享奖励此前已领取")
+            return RoutineResult(name, "done", "；".join(parts))
+        if share_already_claimed:
+            if declined:
+                return RoutineResult(name, "skipped", "需要补签卡，未启用；分享奖励此前已领取")
+            return RoutineResult(name, "skipped_already", "登录分享奖励此前已领取")
         if declined:
             return RoutineResult(name, "skipped", "需要补签卡，未启用")
         return RoutineResult(name, "skipped_already", "登录分享奖励已领完")

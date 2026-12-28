@@ -320,7 +320,7 @@ const translations = {
       windowResolution: "游戏分辨率",
       windowPosition: "窗口位置",
       borderlessLayout: "无边框布局",
-      borderlessLayoutHint: "默认保留游戏原窗口样式，仅调整客户区尺寸与位置；开启后任务运行期间剥边框并置顶。",
+      borderlessLayoutHint: "默认保留游戏原窗口样式，仅调整客户区尺寸与位置；开启后任务运行期间剥边框并置顶。普通桌面独立启动游戏遵循此开关；桌面分身内为稳定固定无边框 1920×1080。",
       alwaysOnTop: "游戏窗口置顶",
       alwaysOnTopHint: "任务运行期间把游戏窗口保持在其他窗口之上；关闭后不再强制置顶，仍会调整客户区尺寸与位置。",
       focusGameOnStart: "启动任务前聚焦游戏窗口",
@@ -399,6 +399,8 @@ const translations = {
       journalSellHint: "每局结算后按间隔出售背包中的辞章；识别或筛选失败会跳过本次出售，不影响下一局。其余品质待进游戏确认后补充。",
       journalDisconnectGuard: "服务器断线弹窗自动重连",
       journalCheckin: "加页手记每日签到（活动 → 每日签到）",
+      journalWeeklyCapStop: "完成周上限",
+      journalWeeklyCapStopHint: "达到推理之径本周积分上限（如 42000/42000）后自动停止",
       journalRewards: "加页手记奖励/里程碑领取（OCR 实验开关）",
       overlayTitle: "实时日志依附",
       overlayHint: "把游戏实时运行日志贴在游戏窗口旁；默认侧边栏，也可切换为左下角遮罩。",
@@ -695,7 +697,7 @@ const translations = {
       windowPosition: "Window position",
       borderlessLayout: "Borderless layout",
       borderlessLayoutHint:
-        "Keep the game's original window style by default and only adjust the client size and position. When enabled, the frame is removed and the window stays on top while a task runs.",
+        "Keep the game's original window style by default and only adjust the client size and position. When enabled, the frame is removed and the window stays on top while a task runs. Standalone launches on the normal desktop honor this toggle; child sessions enforce borderless 1920×1080 for stability.",
       alwaysOnTop: "Keep game window on top",
       alwaysOnTopHint:
         "Keep the game window above other windows while a task runs. When off, the window is no longer forced on top; its client size and position are still adjusted.",
@@ -778,6 +780,8 @@ const translations = {
       journalSellHint: "Sells chapters from the backpack after a settled round on the chosen interval. A recognition or filter failure skips this sell and never blocks the next round. Other qualities are added after in-game confirmation.",
       journalDisconnectGuard: "Auto-reconnect on server disconnect modal",
       journalCheckin: "Journal daily check-in (Activity → Daily check-in)",
+      journalWeeklyCapStop: "Stop at weekly cap",
+      journalWeeklyCapStopHint: "Auto-stop when Logic Path weekly limit (e.g. 42000/42000) is reached",
       journalRewards: "Journal milestone/reward claim (OCR experimental)",
       overlayTitle: "Live log overlay",
       overlayHint: "Attach live run logs to the game window. The sidebar is the default; a bottom-left corner mask is also available.",
@@ -1047,6 +1051,8 @@ function journalEngineConfig(journal?: JournalRunConfig): Record<string, unknown
       : defaultJournalRunSettings.disconnect_max_reconnects,
     journal_checkin: journal?.journal_checkin ?? defaultJournalRunSettings.journal_checkin,
     journal_rewards: journal?.journal_rewards ?? defaultJournalRunSettings.journal_rewards,
+    weekly_cap_stop_enabled: journal?.weekly_cap_stop_enabled ?? defaultJournalRunSettings.weekly_cap_stop_enabled,
+    lobby_preset_check_enabled: journal?.lobby_preset_check_enabled ?? defaultJournalRunSettings.lobby_preset_check_enabled,
     difficulty: "S0",
   };
 }
@@ -1105,6 +1111,12 @@ function hydrateJournal(loaded: Settings): { run: JournalRunSettings; view: Jour
       journal_rewards: typeof legacy.journal_rewards === "boolean"
         ? legacy.journal_rewards
         : defaultJournalRunSettings.journal_rewards,
+      weekly_cap_stop_enabled: typeof legacy.weekly_cap_stop_enabled === "boolean"
+        ? legacy.weekly_cap_stop_enabled
+        : defaultJournalRunSettings.weekly_cap_stop_enabled,
+      lobby_preset_check_enabled: typeof legacy.lobby_preset_check_enabled === "boolean"
+        ? legacy.lobby_preset_check_enabled
+        : defaultJournalRunSettings.lobby_preset_check_enabled,
     },
     view,
   };
@@ -2629,6 +2641,14 @@ function Tasks({
                 <label>{labels.journalLoop}
                   <NumberInput language={language} min="0" step="1" value={settings.journal?.loop ?? defaultJournalRunSettings.loop} onValue={(loop) => updateJournal({ loop: Math.max(0, Math.floor(loop)) })} />
                 </label>
+                <div className="task-toggle" title={labels.journalWeeklyCapStopHint}>
+                  <span>{labels.journalWeeklyCapStop}</span>
+                  <label className="switch">
+                    <input type="checkbox" aria-label={labels.journalWeeklyCapStop} checked={settings.journal?.weekly_cap_stop_enabled ?? false} onChange={(event) => updateJournal({ weekly_cap_stop_enabled: event.target.checked })} />
+                    <span />
+                  </label>
+                </div>
+                <p>{labels.journalWeeklyCapStopHint}</p>
                 <div className="task-key-capture">
                   <div className="task-key-capture-text"><span>{labels.journalRunKey}</span><small>{capturingRunKey ? labels.journalRunKeyListening : labels.journalRunKeyHint}</small></div>
                   <div className="task-key-capture-controls">
@@ -3301,12 +3321,12 @@ export function SettingsPage({
             </SettingRow>
           </CollapsibleSettingGroup>
           <CollapsibleSettingGroup id="window" icon="window" title={zh ? "游戏窗口" : "Game window"} count={6} open={isGroupOpen("window")} onToggle={() => toggleGroup("window")} summary={`${settings.game_window.resolution.replace("x", " × ")} · ${t.windowPositions[settings.game_window.position]} · ${settings.game_window.borderless_layout ? (zh ? "无边框" : "borderless") : (zh ? "窗口化" : "windowed")}`}>
-            <SettingRow icon="resolution" title={t.windowResolution} description={zh ? "开启引擎时应用；单独启动游戏不应用" : "Apply when the engine is enabled, not when launching the game alone."} language={language}>
+            <SettingRow icon="resolution" title={t.windowResolution} description={zh ? "开启引擎时应用；普通桌面单独启动遵循当前窗口样式，桌面分身固定无边框 1920×1080" : "Apply when the engine is enabled. Standalone launches on the normal desktop honor borderless_layout; child sessions enforce borderless 1920×1080 for stability."} language={language}>
               <SettingSelect value={settings.game_window.resolution} onValueChange={(value) => updateWindow({ resolution: value as Settings["game_window"]["resolution"] })}>
                 {["2560x1440", "1920x1080", "1600x900", "1280x720"].map((value) => <option key={value} value={value}>{value.replace("x", " × ")}</option>)}
               </SettingSelect>
             </SettingRow>
-            <SettingRow icon="position" title={t.windowPosition} description={zh ? "开启引擎时应用；单独启动游戏不改变位置" : "Apply when the engine is enabled; game launch alone preserves placement."} language={language}>
+            <SettingRow icon="position" title={t.windowPosition} description={zh ? "开启引擎时应用；普通桌面单独启动不改变位置，桌面分身固定无边框 1920×1080" : "Apply when the engine is enabled; normal desktop launch preserves placement, while child sessions enforce borderless 1920×1080."} language={language}>
               <SettingSelect value={settings.game_window.position} onValueChange={(value) => updateWindow({ position: value as Settings["game_window"]["position"] })}>
                 {Object.entries(t.windowPositions).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
               </SettingSelect>

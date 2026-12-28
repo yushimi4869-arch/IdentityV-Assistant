@@ -318,9 +318,11 @@ class WindowStyleController:
                         c.SWP_NOACTIVATE | c.SWP_SHOWWINDOW,
                     ):
                         return False
-                elif always_on_top:
+                elif always_on_top or bool(gui.GetWindowLong(hwnd, c.GWL_EXSTYLE) & c.WS_EX_TOPMOST):
                     if not self._set_window_pos(
-                        hwnd, c.HWND_TOPMOST, 0, 0, 0, 0,
+                        hwnd,
+                        c.HWND_TOPMOST if always_on_top else c.HWND_NOTOPMOST,
+                        0, 0, 0, 0,
                         c.SWP_NOMOVE | c.SWP_NOSIZE | c.SWP_NOACTIVATE,
                     ):
                         return False
@@ -351,6 +353,7 @@ class WindowStyleController:
                         client_width, client_height, hex(style), hex(exstyle),
                     )
                 return False
+            orig_left, orig_top = left, top
             max_left = max(work_left, work_right - outer_width)
             max_top = max(work_top, work_bottom - outer_height)
             if position == "center":
@@ -365,7 +368,7 @@ class WindowStyleController:
             topmost = bool(gui.GetWindowLong(hwnd, c.GWL_EXSTYLE) & c.WS_EX_TOPMOST)
             already_placed = (
                 (client_width, client_height) == (width, height)
-                and (right - left, bottom - top) == (outer_width, outer_height)
+                and (right - orig_left, bottom - orig_top) == (outer_width, outer_height)
                 and topmost == bool(always_on_top)
             )
             if position != "unrestricted" and already_placed:

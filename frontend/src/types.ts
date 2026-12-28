@@ -223,6 +223,8 @@ export interface JournalRunConfig {
   disconnect_max_reconnects?: number;
   journal_checkin?: boolean;
   journal_rewards?: boolean;
+  weekly_cap_stop_enabled?: boolean;
+  lobby_preset_check_enabled?: boolean;
 }
 
 /** task_progress payload for the journal task. Metric keys are reserved by the UI

@@ -596,7 +596,7 @@ export default function GameLauncher({ language, appSettings, onAppSettingsChang
             </div>
           </div>
           <div className="launcher-row">
-            <div className="launcher-row-copy"><span className="launcher-row-title">{zh ? "无边框布局" : "Borderless layout"}</span><span className="launcher-row-hint">{zh ? "隐藏标题栏并铺满画面" : "Hide the frame and fill the screen"}</span></div>
+            <div className="launcher-row-copy"><span className="launcher-row-title">{zh ? "无边框布局" : "Borderless layout"}</span><span className="launcher-row-hint">{zh ? "普通桌面独立启动遵循此开关；桌面分身固定无边框 1920×1080" : "Honored on normal desktop standalone launch; child sessions enforce borderless 1920×1080"}</span></div>
             <div className="launcher-row-control">
               <label className="launcher-switch"><input type="checkbox" role="switch" checked={gameWindow.borderless_layout} disabled={busy} onChange={(event) => onGameWindowChange({ ...gameWindow, borderless_layout: event.target.checked })} /></label>
             </div>

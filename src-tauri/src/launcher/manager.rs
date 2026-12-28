@@ -1,8 +1,9 @@
 use super::{
     component::ProxySession,
     component_updates::{self, CheckedUpdate, ComponentUpdateInfo},
-    install, launch_direct, locate_game,
+    effective_window_geometry, install, launch_direct, locate_game,
     runtime::{self, SchemeSnapshot},
+    should_force_child_borderless, GameWindowOptions,
 };
 use serde::Serialize;
 use std::{
@@ -489,15 +490,38 @@ impl Launcher {
                 component.session.switch_account(&selected_uuid).await?;
             }
             self.report("starting", Some("代理已通过检查，正在启动第五人格…".into()));
-            let resolution = crate::config::load()
-                .ok()
-                .and_then(|value| {
-                    value["game_window"]["resolution"]
-                        .as_str()
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| "1920x1080".to_string());
-            launch_direct(Path::new(&game), component.session.port, &resolution)
+            let config = crate::config::load().ok();
+            let game_window = config.as_ref().map(|value| &value["game_window"]);
+            let resolution = game_window
+                .and_then(|value| value["resolution"].as_str())
+                .unwrap_or("1920x1080");
+            let options = GameWindowOptions {
+                borderless_layout: game_window
+                    .and_then(|value| value["borderless_layout"].as_bool())
+                    .unwrap_or(false),
+                always_on_top: game_window
+                    .and_then(|value| value["always_on_top"].as_bool())
+                    .unwrap_or(false),
+                position: game_window
+                    .and_then(|value| value["position"].as_str())
+                    .unwrap_or("top_left")
+                    .to_string(),
+            };
+            let force_borderless_in_child = should_force_child_borderless(
+                crate::child_session::runtime_info().in_child_session,
+                std::env::var("IVA_CHILD_SESSION_FORCE_BORDERLESS")
+                    .ok()
+                    .as_deref(),
+            );
+            let (width, height, borderless, _position) =
+                effective_window_geometry(force_borderless_in_child, resolution, &options);
+            launch_direct(
+                Path::new(&game),
+                component.session.port,
+                width,
+                height,
+                borderless,
+            )
         }
         .await;
         if result.is_err() && started {
