@@ -252,9 +252,12 @@ class JournalSettings:
         stage = str(raw.get("stage", _DEFAULT_JOURNAL["stage"]))
         if stage not in _STAGES:
             stage = _DEFAULT_JOURNAL["stage"]
+        weekly_cap_stop_enabled = bool(raw.get("weekly_cap_stop_enabled", False))
+        raw_loop = _loop(raw.get("loop"), _DEFAULT_JOURNAL["loop"])
+        effective_loop = 0 if weekly_cap_stop_enabled else raw_loop
         return cls(
             sec=_budget(raw.get("sec", _DEFAULT_JOURNAL["sec"])),
-            loop=_loop(raw.get("loop"), _DEFAULT_JOURNAL["loop"]),
+            loop=effective_loop,
             difficulty=_difficulty(raw.get("difficulty", _DEFAULT_JOURNAL["difficulty"])),
             map=normalize_journal_map(raw.get("map", _DEFAULT_JOURNAL["map"])),
             map_difficulty=normalize_map_difficulty(
@@ -289,8 +292,7 @@ class JournalSettings:
                 raw.get("cross_midnight_cycle_fix_enabled", True)),
             lobby_preset_check_enabled=bool(
                 raw.get("lobby_preset_check_enabled", True)),
-            weekly_cap_stop_enabled=bool(
-                raw.get("weekly_cap_stop_enabled", False)),
+            weekly_cap_stop_enabled=weekly_cap_stop_enabled,
         )
 
 
@@ -1447,6 +1449,18 @@ class JournalTask(AutomationTask):
         self._cycle_pause_event.clear()
         self._cycle_resume_event.set()
         self._sell_runner = self._build_sell_runner(ctx, control)
+        raw_journal = getattr(ctx.config, "journal", None)
+        if callable(getattr(raw_journal, "model_dump", None)):
+            raw_journal = raw_journal.model_dump()
+        configured_loop = _loop(
+            raw_journal.get("loop") if isinstance(raw_journal, dict) else 0,
+            _DEFAULT_JOURNAL["loop"],
+        )
+        if settings.weekly_cap_stop_enabled and configured_loop > 0:
+            await self._log(
+                ctx, "info",
+                f"已开启「完成周上限」，忽略连续完成轮数设置（{configured_loop}），将持续运行直至达到周上限",
+            )
         await self._log(ctx, "info",
                         f"journal 启动：地图 {settings.map}，难度 {settings.map_difficulty}，"
                         f"职业 {settings.role}，奔跑键 {settings.run_key}，"

@@ -400,7 +400,7 @@ const translations = {
       journalDisconnectGuard: "服务器断线弹窗自动重连",
       journalCheckin: "加页手记每日签到（活动 → 每日签到）",
       journalWeeklyCapStop: "完成周上限",
-      journalWeeklyCapStopHint: "达到推理之径本周积分上限（如 42000/42000）后自动停止",
+      journalWeeklyCapStopHint: "达到推理之径本周积分上限（如 42000/42000）后自动停止；开启时忽略「连续完成轮数」",
       journalRewards: "加页手记奖励/里程碑领取（OCR 实验开关）",
       overlayTitle: "实时日志依附",
       overlayHint: "把游戏实时运行日志贴在游戏窗口旁；默认侧边栏，也可切换为左下角遮罩。",
@@ -781,7 +781,7 @@ const translations = {
       journalDisconnectGuard: "Auto-reconnect on server disconnect modal",
       journalCheckin: "Journal daily check-in (Activity → Daily check-in)",
       journalWeeklyCapStop: "Stop at weekly cap",
-      journalWeeklyCapStopHint: "Auto-stop when Logic Path weekly limit (e.g. 42000/42000) is reached",
+      journalWeeklyCapStopHint: "Auto-stop when Logic Path weekly limit (e.g. 42000/42000) is reached; ignores the round limit while enabled",
       journalRewards: "Journal milestone/reward claim (OCR experimental)",
       overlayTitle: "Live log overlay",
       overlayHint: "Attach live run logs to the game window. The sidebar is the default; a bottom-left corner mask is also available.",
@@ -2639,7 +2639,7 @@ function Tasks({
                   </select>
                 </label>
                 <label>{labels.journalLoop}
-                  <NumberInput language={language} min="0" step="1" value={settings.journal?.loop ?? defaultJournalRunSettings.loop} onValue={(loop) => updateJournal({ loop: Math.max(0, Math.floor(loop)) })} />
+                  <NumberInput language={language} min="0" step="1" disabled={Boolean(settings.journal?.weekly_cap_stop_enabled)} value={settings.journal?.loop ?? defaultJournalRunSettings.loop} onValue={(loop) => updateJournal({ loop: Math.max(0, Math.floor(loop)) })} />
                 </label>
                 <div className="task-toggle" title={labels.journalWeeklyCapStopHint}>
                   <span>{labels.journalWeeklyCapStop}</span>

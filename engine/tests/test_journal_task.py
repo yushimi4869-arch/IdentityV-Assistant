@@ -827,6 +827,39 @@ def test_weekly_cap_stops_pre_round_and_mid_round_cleanly() -> None:
     assert t2.cycles == 1
 
 
+def test_weekly_cap_overrides_positive_loop_limit() -> None:
+    from tasks.journal_weekly_cap import WeeklyCapResult
+
+    ctx = FakeContext(journal={"loop": 2, "weekly_cap_stop_enabled": True})
+    settings = JournalSettings.from_config(ctx.config)
+    assert settings.loop == 0
+    assert settings.weekly_cap_stop_enabled is True
+
+    off_ctx = FakeContext(journal={"loop": 2, "weekly_cap_stop_enabled": False})
+    assert JournalSettings.from_config(off_ctx.config).loop == 2
+
+    checks = [
+        WeeklyCapResult("ok", 5926, 42000),
+        WeeklyCapResult("ok", 6190, 42000),
+        WeeklyCapResult("ok", 6454, 42000),
+        WeeklyCapResult("reached", 42000, 42000),
+    ]
+
+    class SeqChecker:
+        async def check(self):
+            return checks.pop(0)
+
+    rt = RecordingRuntime(ctx, settings, tick_delay=0.01, cycles_per_tick=1)
+    task = JournalTask(
+        runtime_factory=lambda c, s: rt,
+        daily_runner_factory=lambda _c, _ctrl, _dl: _NoopDailyRunner(),
+        weekly_cap_checker_factory=lambda _c, _ctrl, _dl: SeqChecker(),
+    )
+    assert asyncio.run(asyncio.wait_for(task.run(ctx, TaskControl()), 4)) is TaskFinishReason.COMPLETED
+    assert task.cycles == 3
+    assert any("忽略连续完成轮数设置（2）" in str(entry.get("message", "")) for entry in ctx.of("log"))
+
+
 def test_lobby_preset_failure_aborts_before_starting_wrong_map() -> None:
     from tasks.journal_preset import PresetCheckResult
 
