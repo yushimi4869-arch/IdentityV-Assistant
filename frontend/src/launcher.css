@@ -69,6 +69,7 @@
 .launcher-tab.is-active{color:var(--title);font-weight:700}
 .launcher-tab.is-active:after{content:"";position:absolute;right:0;bottom:-1px;left:0;height:2px;background:var(--accent)}
 .launcher-more-wrap{position:relative}
+.launcher-account-badge{max-width:190px;padding:3px 8px;overflow:hidden;color:var(--title);font-size:11px;text-overflow:ellipsis;white-space:nowrap;background:var(--surface-raised);border:1px solid var(--border)}
 .launcher-dropdown-menu{position:absolute;top:calc(100% + 4px);right:0;z-index:20;min-width:156px;padding:4px;background:var(--surface);border:1px solid var(--border-strong);box-shadow:var(--shadow-card)}
 .launcher-dropdown-menu button{display:block;width:100%;min-height:30px;padding:0 10px;color:var(--text);background:transparent;border:0;border-radius:0;box-shadow:none;font-size:12px;text-align:left;white-space:nowrap}
 .launcher-dropdown-menu button:hover:not(:disabled){background:var(--surface-raised);box-shadow:none;transform:none}

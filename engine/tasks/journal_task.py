@@ -52,7 +52,7 @@ import time
 import traceback
 import types
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -114,6 +114,7 @@ _DEFAULT_JOURNAL = {
     "journal_rewards": False,
     "lobby_preset_check_enabled": True,
     "weekly_cap_stop_enabled": False,
+    "cross_midnight_daily_refresh_enabled": True,
 }
 
 _DISCONNECT_HINTS = ("失去连接", "断开连接", "返回登录", "网络连接")
@@ -237,6 +238,8 @@ class JournalSettings:
     # 2026-12-26 b65（D006 可回退）：跨午夜会话局数计数修复；False 回退旧的
     # rounds_today - _start_rounds 算法。
     cross_midnight_cycle_fix_enabled: bool = True
+    # 2026-12-29 b74（D006 可回退）：跨零点重置 3 局领奖计数并重检加页手记每日签到/每日任务。
+    cross_midnight_daily_refresh_enabled: bool = True
     # 2026-12-28 b68（D006 可回退）：开局前及每局轮间检测/切换地图、难度、职业。
     lobby_preset_check_enabled: bool = True
     # 2026-12-28 b68（D006 可回退）：达到推理之径本周积分上限后自动停止。
@@ -290,6 +293,8 @@ class JournalSettings:
                 raw.get("battle_claim_midrun_min_matches"), 0, 0, 30),
             cross_midnight_cycle_fix_enabled=bool(
                 raw.get("cross_midnight_cycle_fix_enabled", True)),
+            cross_midnight_daily_refresh_enabled=bool(
+                raw.get("cross_midnight_daily_refresh_enabled", True)),
             lobby_preset_check_enabled=bool(
                 raw.get("lobby_preset_check_enabled", True)),
             weekly_cap_stop_enabled=weekly_cap_stop_enabled,
@@ -1259,7 +1264,10 @@ class JournalTask(AutomationTask):
         self._claim_attempts = 0
         self._last_claim_cycles = 0
         self._last_recorded_match_cycles = 0
+        self._cycles_since_rollover_offset = 0
         self._shared_matches_base = 0
+        self._active_date = date.today().isoformat()
+        self._pending_daily_refresh = False
         self._sell_runner: ChapterSellRunner | None = None
         self._last_sell_cycles = 0
         self._last_preset_cycles = 0
@@ -1439,7 +1447,10 @@ class JournalTask(AutomationTask):
         self._last_sell_cycles = 0
         self._last_claim_cycles = 0
         self._last_recorded_match_cycles = 0
+        self._cycles_since_rollover_offset = 0
         self._shared_matches_base = self._load_shared_matches_base(ctx)
+        self._active_date = date.today().isoformat()
+        self._pending_daily_refresh = False
         self._last_preset_cycles = 0
         self._last_weekly_cap_cycles = 0
         self._last_weekly_cap_info = (None, None)
@@ -1611,6 +1622,21 @@ class JournalTask(AutomationTask):
                     )
                     if not should_sell:
                         await self._sell_runner.run_after_settle(cycles_now)
+                today_str = date.today().isoformat()
+                if (
+                    bool(getattr(settings, "cross_midnight_daily_refresh_enabled", True))
+                    and today_str != self._active_date
+                ):
+                    await self._log(
+                        ctx, "info",
+                        f"检测到跨零点（{self._active_date} → {today_str}），已重置今日对局奖励计数并将在轮间重新检查加页手记签到/每日任务",
+                    )
+                    self._active_date = today_str
+                    self._claim_attempts = 0
+                    self._last_claim_cycles = max(0, cycles_now - 1)
+                    self._cycles_since_rollover_offset = max(0, cycles_now - 1)
+                    self._shared_matches_base = 0
+                    self._pending_daily_refresh = True
                 shared_matches = self._sync_shared_matches(ctx, cycles_now)
                 # ★ 2026-12-19 b41（D006 可回退）：轮间领取对局奖励。
                 need_claim = False
@@ -1633,7 +1659,11 @@ class JournalTask(AutomationTask):
                     and self._can_run_preset_check(ctx, settings)
                     and cycles_now > self._last_preset_cycles
                 )
-                if should_sell or need_claim or need_weekly_cap or need_preset:
+                need_daily_refresh = bool(
+                    self._pending_daily_refresh
+                    and (settings.journal_checkin or settings.journal_rewards)
+                )
+                if should_sell or need_claim or need_daily_refresh or need_weekly_cap or need_preset:
                     hold_deadline = self._clock() + 2.0
                     while (not self._cycle_pause_event.is_set()
                            and not control.cancelled.is_set()
@@ -1647,6 +1677,9 @@ class JournalTask(AutomationTask):
                                     and not control.cancelled.is_set()):
                                 # Let the backpack/sell -> lobby fade-in finish before Prepare grabs a frame.
                                 await asyncio.sleep(1.0)
+                        if need_daily_refresh and not control.cancelled.is_set():
+                            self._pending_daily_refresh = False
+                            await self._maybe_run_journal_daily(ctx, control, settings)
                         if need_claim and not control.cancelled.is_set():
                             self._last_claim_cycles = cycles_now
                             self.cycles = max(self.cycles, cycles_now)
@@ -1724,18 +1757,26 @@ class JournalTask(AutomationTask):
             return 0
 
     def _sync_shared_matches(self, ctx: AutomationContext, cycles_now: int) -> int:
+        today_session = max(0, cycles_now - self._cycles_since_rollover_offset)
         delta = cycles_now - self._last_recorded_match_cycles
-        if delta <= 0:
-            return max(cycles_now, self._shared_matches_base + cycles_now)
-        self._last_recorded_match_cycles = cycles_now
         automation = getattr(getattr(ctx, "config", None), "automation", None)
+        if delta <= 0:
+            if getattr(automation, "login_routine", None) is None:
+                return today_session
+            try:
+                account = _account_key_from_ctx(ctx)
+                return max(today_session, LoginRoutineState.load().matches_today(account))
+            except Exception:
+                return max(today_session, self._shared_matches_base + today_session)
+        self._last_recorded_match_cycles = cycles_now
         if getattr(automation, "login_routine", None) is None:
-            return cycles_now
+            return today_session
         try:
             account = _account_key_from_ctx(ctx)
-            return max(cycles_now, LoginRoutineState.load().record_match_completed(account, delta=delta))
+            persisted = LoginRoutineState.load().record_match_completed(account, delta=delta)
+            return max(today_session, persisted)
         except Exception:
-            return max(cycles_now, self._shared_matches_base + cycles_now)
+            return max(today_session, self._shared_matches_base + today_session)
 
     def _claim_gate(self, ctx: AutomationContext) -> tuple[bool, int]:
         """返回 (是否启用对局奖励领取, 最低局数)。
@@ -1775,6 +1816,11 @@ class JournalTask(AutomationTask):
             if claim_ok and min_matches > 0 and max(cycles_total, self._shared_matches_base + cycles_total) >= min_matches:
                 return True
         if ctx is not None:
+            if (
+                bool(getattr(settings, "cross_midnight_daily_refresh_enabled", True))
+                and date.today().isoformat() != self._active_date
+            ):
+                return True
             if (self._can_run_weekly_cap(ctx, settings)
                     and cycles_total > self._last_weekly_cap_cycles):
                 return True

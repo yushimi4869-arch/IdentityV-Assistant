@@ -278,6 +278,8 @@ class JournalConfig(_ConfigModel):
     battle_claim_midrun_min_matches: Annotated[StrictInt, Field(ge=0, le=30)] = 0
     # ★ 2026-12-26 b65（D006 可回退）：跨午夜会话局数计数修复。
     cross_midnight_cycle_fix_enabled: StrictBool = True
+    # ★ 2026-12-29 b74（D006 可回退）：跨零点自动重置 3 局对局领奖与重检加页手记签到/每日任务。
+    cross_midnight_daily_refresh_enabled: StrictBool = True
     # ★ 2026-12-28 b68（D006 可回退）：开局前与每局轮间检测并切换地图/难度/职业。
     lobby_preset_check_enabled: StrictBool = True
     # ★ 2026-12-28 b68（D006 可回退）：达到推理之径本周积分上限（如 42000/42000）后自动停止。

@@ -860,6 +860,88 @@ def test_weekly_cap_overrides_positive_loop_limit() -> None:
     assert any("忽略连续完成轮数设置（2）" in str(entry.get("message", "")) for entry in ctx.of("log"))
 
 
+def test_cross_midnight_resets_claim_and_reruns_daily(monkeypatch, tmp_path) -> None:
+    import json
+    from datetime import date as real_date
+    import tasks.journal_task as journal_module
+    import tasks.login_routine as lr_module
+
+    state_path = tmp_path / "state.json"
+    clock = {"day": real_date(2026, 12, 29)}
+
+    class FakeDate(real_date):
+        @classmethod
+        def today(cls):
+            return clock["day"]
+
+    def _load_state(cls):
+        data = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+        return lr_module.LoginRoutineState(state_path, data)
+
+    monkeypatch.setattr(journal_module, "date", FakeDate)
+    monkeypatch.setattr(lr_module, "date", FakeDate)
+    monkeypatch.setattr(lr_module.LoginRoutineState, "load", classmethod(_load_state))
+
+    daily_calls: list[str] = []
+    claim_calls: list[int] = []
+
+    class FakeDaily:
+        async def run(self):
+            daily_calls.append(clock["day"].isoformat())
+            return []
+
+    class FakeBattle:
+        def __init__(self, _ctx, _control, _deadline) -> None:
+            pass
+
+        async def run_battle_stats_only(self, *, return_home: bool = True):
+            claim_calls.append(task.cycles)
+            st = _load_state(lr_module.LoginRoutineState)
+            st.put("acc-m", "battle_stats", "done")
+            return SimpleNamespace(status="done", message="ok")
+
+    monkeypatch.setattr(journal_module, "LoginRoutineRunner", FakeBattle)
+
+    ctx = FakeContext(journal={
+        "loop": 0,
+        "journal_checkin": True,
+        "journal_rewards": True,
+        "battle_claim_midrun_enabled": True,
+        "cross_midnight_daily_refresh_enabled": True,
+    })
+    ctx.config = parse_config({
+        "journal": ctx.config.journal.model_dump(),
+        "automation": {"login_account_uuid": "acc-m"},
+    })
+    # Pre-seed Day 1 with 3 matches and battle_stats done
+    st0 = _load_state(lr_module.LoginRoutineState)
+    st0.record_match_completed("acc-m", delta=3)
+    st0.put("acc-m", "battle_stats", "done")
+
+    class MidnightRuntime(RecordingRuntime):
+        def tick(self):
+            super().tick()
+            # Roll to Day 2 right after cycle 1 completes; keep going through cycle 4.
+            if self.ticks == 1:
+                clock["day"] = real_date(2026, 12, 30)
+            if self.ticks >= 4:
+                self.mark_finished("done")
+
+    rt = MidnightRuntime(ctx, JournalSettings.from_config(ctx.config), tick_delay=0.02, cycles_per_tick=1)
+    task = JournalTask(
+        runtime_factory=lambda c, s: rt,
+        daily_runner_factory=lambda _c, _ctrl, _dl: FakeDaily(),
+    )
+    assert asyncio.run(asyncio.wait_for(task.run(ctx, TaskControl()), 5)) is TaskFinishReason.COMPLETED
+    # Initial Day 1 daily check + post-midnight Day 2 daily re-check
+    assert daily_calls == ["2026-12-29", "2026-12-30"]
+    # Day 2 has 3 matches (cycles 2, 3, 4); claim should NOT fire on Day 2 match 1,
+    # and MUST fire once Day 2 reaches 3 matches.
+    assert len(claim_calls) == 1
+    assert claim_calls[0] >= 3
+
+
+
 def test_lobby_preset_failure_aborts_before_starting_wrong_map() -> None:
     from tasks.journal_preset import PresetCheckResult
 

@@ -194,18 +194,6 @@ export default function GameLauncher({ language, appSettings, onAppSettingsChang
   const [accountSaving, setAccountSaving] = useState(false);
   const [accountNotice, setAccountNotice] = useState("");
   const [launcherTab, setLauncherTab] = useState<"launch" | "accounts">("launch");
-  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
-  const accountMenuRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!accountMenuOpen) return;
-    const onPointerDown = (event: globalThis.MouseEvent) => {
-      if (!accountMenuRef.current?.contains(event.target as Node)) setAccountMenuOpen(false);
-    };
-    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setAccountMenuOpen(false); };
-    window.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKey);
-    return () => { window.removeEventListener("pointerdown", onPointerDown); window.removeEventListener("keydown", onKey); };
-  }, [accountMenuOpen]);
   const [hero, setHero] = useState<string>(readStoredHero);
   const [heroError, setHeroError] = useState("");
   const [heroMenu, setHeroMenu] = useState<{ x: number; y: number } | null>(null);
@@ -612,7 +600,10 @@ export default function GameLauncher({ language, appSettings, onAppSettingsChang
     setHeroError("");
     try { localStorage.removeItem(heroKey); } catch { /* storage unavailable */ }
   };
-  const accountName = accounts?.accounts.find((item) => item.uuid === automationSettings.login_account_uuid)?.name;
+  const selectedAccount = accounts?.accounts.find((item) => item.uuid === automationSettings.login_account_uuid);
+  const accountName = selectedAccount
+    ? `${selectedAccount.name}${selectedAccount.channel ? ` · ${selectedAccount.channel}` : ""}`
+    : automationSettings.login_account_name;
   const gameFileName = gamePath ? gamePath.split(/[\\/]/).pop() : "";
   const componentName = status?.component_path ? status.component_path.split(/[\\/]/).pop() : "";
   const lastLaunchLabel = lastLaunch
@@ -727,25 +718,13 @@ export default function GameLauncher({ language, appSettings, onAppSettingsChang
         <div className="launcher-col">
           <div className="launcher-col-head"><span>{zh ? "账号配置" : "Account setup"}</span><span className="launcher-count">3</span></div>
           <div className="launcher-row is-first">
-            <div className="launcher-row-copy"><span className="launcher-row-title">{zh ? "账号档案" : "Account profile"}</span><span className="launcher-row-hint">{accountNotice || accountsError || accountName || (zh ? "跟随 IDV-LOGIN 默认账号" : "Use IDV-LOGIN default")}</span></div>
+            <div className="launcher-row-copy">
+              <span className="launcher-row-title">{zh ? "当前账号" : "Current account"}</span>
+              <span className="launcher-row-hint">{accountNotice || accountsError || (zh ? "渠道服启动前切换；官服仅在「登录进大厅」时尝试下拉切换" : "Channel accounts switch before launch; official accounts use dropdown in Login task")}</span>
+            </div>
             <div className="launcher-row-control">
-              <select aria-label={zh ? "启动账号" : "Launch account"} value={automationSettings.login_account_uuid ?? ""} disabled={accountsBusy || accountSaving || busy || !accounts}
-                onChange={(event) => void chooseAccount(event.target.value)}>
-                <option value="">{zh ? "默认账号" : "Default account"}</option>
-                {(accounts?.accounts ?? []).map((account) => <option key={account.uuid} value={account.uuid}>{account.name}{account.channel ? ` · ${account.channel}` : ""}</option>)}
-              </select>
-              <div className="launcher-more-wrap" ref={accountMenuRef}>
-                <button type="button" aria-haspopup="menu" aria-expanded={accountMenuOpen} disabled={busy}
-                  onClick={() => setAccountMenuOpen((open) => !open)}>{zh ? "更多 ▾" : "More ▾"}</button>
-                {accountMenuOpen && (
-                  <div className="launcher-dropdown-menu" role="menu">
-                    <button type="button" role="menuitem" onClick={() => { setAccountMenuOpen(false); setLauncherTab("accounts"); }}>{zh ? "统一账号管理…" : "Manage accounts…"}</button>
-                    <button type="button" role="menuitem" disabled={accountsBusy || accountSaving} onClick={() => { setAccountMenuOpen(false); void syncAccounts(); }}>{zh ? "同步原生账号库" : "Sync native store"}</button>
-                    <button type="button" role="menuitem" disabled={accountsBusy || accountSaving} onClick={() => { setAccountMenuOpen(false); void refreshAccounts(); }}>{zh ? "刷新账号列表" : "Refresh accounts"}</button>
-                    <button type="button" role="menuitem" disabled={accountSaving || !automationSettings.login_account_uuid} onClick={() => { setAccountMenuOpen(false); void clearDefaultAccount(); }}>{zh ? "恢复跟随默认账号" : "Use default account"}</button>
-                  </div>
-                )}
-              </div>
+              <span className="launcher-account-badge" title={accountName || (zh ? "跟随 IDV-LOGIN 默认账号" : "Use IDV-LOGIN default")}>{accountName || (zh ? "默认账号" : "Default account")}</span>
+              <button type="button" disabled={busy} onClick={() => setLauncherTab("accounts")}>{zh ? "管理账号 →" : "Manage →"}</button>
             </div>
           </div>
           <div className="launcher-row">
