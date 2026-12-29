@@ -1040,6 +1040,13 @@ GLOBAL_ROUTE = dict(
     raid_countdown_poll_sec=15.0,
     raid_countdown_threshold_evac_sec=330.0,
     raid_countdown_hard_evac_sec=300.0,
+    # ★ 2026-12-29 b75（夜莺 Y 键应急保底提交 · D006 可回退）：
+    #   撤离剩余 ≤60s 仍未回准备房提交时，按 Y 打开「提交辞章」选中第 1 格
+    #   （固定按价值降序）并确认，保底带出最高价值紫词章；使用后左侧 Y 图标消失。
+    nightingale_emergency_enabled=True,
+    nightingale_emergency_remain_sec=60.0,
+    nightingale_emergency_icon_threshold=0.78,
+    nightingale_emergency_max_tries=1,
     # ★ 2026-12-04 174549 第2局漏紫箱（配额补猎 · D006 可回退）：锚点队列耗尽且紫箱配额
     #   未满时，按紫箱巡检锚点补猎 ≤N 房 Q 扫（复用 map_chest_* 到点→Q 与配额确认），
     #   不在检测器上猜「半遮图标」阈值。False = 逐字节回退旧 loot_done 直撤。

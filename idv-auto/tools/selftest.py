@@ -7726,7 +7726,7 @@ def test_entry_suites():
               # 2026-11-25：道具槽 1~4 真实语义（武器/嗅盒/夜视）与 Q 扫描误锁回归。
               "test_q_scan", "test_global_route_fsm", "test_item_slots",
               "test_statue", "test_obstacle_vision",
-              "test_reliability_99")
+              "test_reliability_99", "test_nightingale")
     total = 0
     for name in suites:
         path = os.path.join(PROJECT_ROOT, "tools", name + ".py")

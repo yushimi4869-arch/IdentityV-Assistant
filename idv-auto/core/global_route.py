@@ -545,6 +545,16 @@ class GlobalRouteController:
             c.get("raid_countdown_threshold_evac_sec", 210.0) or 0.0)
         self.raid_countdown_hard_evac_sec = float(
             c.get("raid_countdown_hard_evac_sec", 165.0) or 0.0)
+        self.nightingale_emergency_enabled = bool(
+            c.get("nightingale_emergency_enabled", True))
+        self.nightingale_emergency_remain_sec = float(
+            c.get("nightingale_emergency_remain_sec", 60.0) or 0.0)
+        self.nightingale_emergency_icon_threshold = float(
+            c.get("nightingale_emergency_icon_threshold", 0.78) or 0.78)
+        self.nightingale_emergency_max_tries = max(
+            1, int(c.get("nightingale_emergency_max_tries", 1) or 1))
+        self._nightingale_done = False
+        self._nightingale_tries = 0
         # 倒计时锚点（真实剩余秒 → 本地时钟绝对 deadline）与轮询节流时间；reset 清零。
         self._raid_deadline_at = None
         self._countdown_polled_at = 0.0
@@ -1801,6 +1811,8 @@ class GlobalRouteController:
         # ★ 2026-12-03 批次1B：新局清零倒计时锚点/轮询节流（reader 实例保留复用）。
         self._raid_deadline_at = None
         self._countdown_polled_at = 0.0
+        self._nightingale_done = False
+        self._nightingale_tries = 0
         # ★ 2026-12-03 154123：新局清零开图血量轮询节流/回血冷却（reader 实例保留复用）。
         self._map_hp_polled_at = 0.0
         self._map_hp_heal_until = 0.0
@@ -2546,6 +2558,40 @@ class GlobalRouteController:
         self._save_live_snap(ctx, "tick_%s" % self.phase, now, force=False)
         return res
 
+    def _maybe_nightingale_emergency(self, ctx, act, ready, now):
+        if not (self.nightingale_emergency_enabled and self._evac_mode):
+            return False
+        if self._nightingale_done or self._nightingale_tries >= self.nightingale_emergency_max_tries:
+            return False
+        if self._raid_deadline_at is None or self.nightingale_emergency_remain_sec <= 0:
+            return False
+        remain = float(self._raid_deadline_at - now)
+        if not (0.0 < remain <= self.nightingale_emergency_remain_sec):
+            return False
+        if str(self.phase or "").lower() in ("evac_handoff", "submit", "done"):
+            return False
+        try:
+            self._release_nav_hold(ctx)
+            if self._map_open:
+                self._close_map(ctx, act)
+            from core.nightingale import try_nightingale_emergency_submit
+            self._nightingale_tries += 1
+            res = try_nightingale_emergency_submit(
+                ctx, act,
+                gate=bool(ready.get("nav_map", True)),
+                threshold=self.nightingale_emergency_icon_threshold,
+            )
+            status = str((res or {}).get("status", "unknown"))
+            if status in ("submitted", "empty"):
+                self._nightingale_done = True
+            if self.log:
+                self.log("[GlobalRoute][夜莺] 剩余 %.0fs 触发保底提交 -> %s" % (remain, res))
+            return status == "submitted"
+        except Exception as exc:                     # noqa: BLE001
+            if self.log:
+                self.log("[GlobalRoute][夜莺] 异常跳过：%s" % exc)
+            return False
+
     def _poll_raid_countdown(self, ctx, now):
         """节流读顶部「倒计时 mm:ss」，把真实剩余秒锚到本地时钟（2026-12-03 · D006）。
 
@@ -2802,6 +2848,9 @@ class GlobalRouteController:
                 and (self._raid_deadline_at - now)
                 <= self.raid_countdown_hard_evac_sec):
             self.request_evac("raid_countdown")
+        # ★ 2026-12-29 b75（D006 可回退）：最后 60s 未回准备房提交时用夜莺 Y 保底提交。
+        if self._maybe_nightingale_emergency(ctx, act, ready, now):
+            return False, None
 
         # ★ 2026-12-04 174549（配额补猎预算闸 · D006）：补猎预算到期 / 倒计时逼近
         #   150s → 清剩余 hunt 目标转撤离（只清 hunt=True，非 hunt 目标不受影响）。
