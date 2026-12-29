@@ -60,6 +60,7 @@ def test_default_config_pins_journal_defaults() -> None:
         "journal_rewards": False,
         "lobby_preset_check_enabled": True,
         "weekly_cap_stop_enabled": False,
+        "nightingale_emergency_enabled": True,
     }
     assert JournalSettings.from_config(parse_config(data)) == JournalSettings()
 

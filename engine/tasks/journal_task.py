@@ -115,6 +115,7 @@ _DEFAULT_JOURNAL = {
     "lobby_preset_check_enabled": True,
     "weekly_cap_stop_enabled": False,
     "cross_midnight_daily_refresh_enabled": True,
+    "nightingale_emergency_enabled": True,
 }
 
 _DISCONNECT_HINTS = ("失去连接", "断开连接", "返回登录", "网络连接")
@@ -240,6 +241,8 @@ class JournalSettings:
     cross_midnight_cycle_fix_enabled: bool = True
     # 2026-12-29 b74（D006 可回退）：跨零点重置 3 局领奖计数并重检加页手记每日签到/每日任务。
     cross_midnight_daily_refresh_enabled: bool = True
+    # 2026-12-29 b76（D006 可回退）：最后 60s 夜莺 Y 键应急保底提交开关。
+    nightingale_emergency_enabled: bool = True
     # 2026-12-28 b68（D006 可回退）：开局前及每局轮间检测/切换地图、难度、职业。
     lobby_preset_check_enabled: bool = True
     # 2026-12-28 b68（D006 可回退）：达到推理之径本周积分上限后自动停止。
@@ -295,6 +298,8 @@ class JournalSettings:
                 raw.get("cross_midnight_cycle_fix_enabled", True)),
             cross_midnight_daily_refresh_enabled=bool(
                 raw.get("cross_midnight_daily_refresh_enabled", True)),
+            nightingale_emergency_enabled=bool(
+                raw.get("nightingale_emergency_enabled", True)),
             lobby_preset_check_enabled=bool(
                 raw.get("lobby_preset_check_enabled", True)),
             weekly_cap_stop_enabled=weekly_cap_stop_enabled,
@@ -766,6 +771,7 @@ class IdvAutoJournalRuntime:
             live_snap_enabled=bool(self.settings.live_snap),
             live_snap_dir=str(self._runtime_dir / "live_snaps"),
             live_snap_interval_sec=10.0, live_snap_max_files=120,
+            nightingale_emergency_enabled=bool(getattr(self.settings, "nightingale_emergency_enabled", True)),
         )
         config.GLOBAL_ROUTE.clear()
         config.GLOBAL_ROUTE.update(route)

@@ -44,6 +44,7 @@ export interface JournalRunSettings {
   journal_rewards?: boolean;
   weekly_cap_stop_enabled?: boolean;
   lobby_preset_check_enabled?: boolean;
+  nightingale_emergency_enabled?: boolean;
 }
 export const defaultJournalRunSettings: JournalRunSettings = {
   sec: 0,
@@ -69,6 +70,7 @@ export const defaultJournalRunSettings: JournalRunSettings = {
   journal_rewards: false,
   weekly_cap_stop_enabled: false,
   lobby_preset_check_enabled: true,
+  nightingale_emergency_enabled: true,
 };
 export interface JournalMap { index: number; category: string; name: string; floors: Record<string, string>; display: Record<string, string> }
 export interface JournalPack { id: string; name: string; version: string; season_id: string; season_name: string; difficulty: string; maps: JournalMap[] }

@@ -401,7 +401,9 @@ const translations = {
       journalCheckin: "加页手记每日签到（活动 → 每日签到）",
       journalWeeklyCapStop: "完成周上限",
       journalWeeklyCapStopHint: "达到推理之径本周积分上限（如 42000/42000）后自动停止；开启时忽略「连续完成轮数」",
-      journalRewards: "加页手记奖励/里程碑领取（OCR 实验开关）",
+      journalRewards: "加页手记每日任务的领取",
+      journalNightingale: "夜莺保底提交（最后 60 秒）",
+      journalNightingaleHint: "撤离剩余 ≤60 秒仍未回准备房提交时，按 Y 打开「提交辞章」保底送回价值最高的一件物品",
       overlayTitle: "实时日志依附",
       overlayHint: "把游戏实时运行日志贴在游戏窗口旁；默认侧边栏，也可切换为左下角遮罩。",
       overlayModeLabel: "依附模式",
@@ -782,7 +784,9 @@ const translations = {
       journalCheckin: "Journal daily check-in (Activity → Daily check-in)",
       journalWeeklyCapStop: "Stop at weekly cap",
       journalWeeklyCapStopHint: "Auto-stop when Logic Path weekly limit (e.g. 42000/42000) is reached; ignores the round limit while enabled",
-      journalRewards: "Journal milestone/reward claim (OCR experimental)",
+      journalRewards: "Journal daily task rewards",
+      journalNightingale: "Nightingale emergency submit (last 60s)",
+      journalNightingaleHint: "When ≤60s remain during evacuation, press Y to submit the highest-value item as a fallback",
       overlayTitle: "Live log overlay",
       overlayHint: "Attach live run logs to the game window. The sidebar is the default; a bottom-left corner mask is also available.",
       overlayModeLabel: "Overlay mode",
@@ -852,6 +856,16 @@ const nav: Array<{ id: Page; icon: IconName }> = [
   { id: "logs", icon: "logs" },
   { id: "settings", icon: "settings" },
 ];
+const TASK_ORDER_KEY = "idv-assistant:task-order";
+function applyTaskOrder(items: TaskItem[]): TaskItem[] {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(TASK_ORDER_KEY) ?? "[]");
+    if (!Array.isArray(raw) || !raw.length) return items;
+    const rank = new Map<string, number>();
+    raw.forEach((id, idx) => { if (typeof id === "string" && !rank.has(id)) rank.set(id, idx); });
+    return [...items].sort((a, b) => (rank.get(a.id) ?? 9999) - (rank.get(b.id) ?? 9999));
+  } catch { return items; }
+}
 const initialTasks: TaskItem[] = [
   {
     id: "login_lobby",
@@ -1051,6 +1065,7 @@ function journalEngineConfig(journal?: JournalRunConfig): Record<string, unknown
       : defaultJournalRunSettings.disconnect_max_reconnects,
     journal_checkin: journal?.journal_checkin ?? defaultJournalRunSettings.journal_checkin,
     journal_rewards: journal?.journal_rewards ?? defaultJournalRunSettings.journal_rewards,
+    nightingale_emergency_enabled: journal?.nightingale_emergency_enabled ?? defaultJournalRunSettings.nightingale_emergency_enabled,
     weekly_cap_stop_enabled: journal?.weekly_cap_stop_enabled ?? defaultJournalRunSettings.weekly_cap_stop_enabled,
     lobby_preset_check_enabled: journal?.lobby_preset_check_enabled ?? defaultJournalRunSettings.lobby_preset_check_enabled,
     difficulty: "S0",
@@ -1111,6 +1126,9 @@ function hydrateJournal(loaded: Settings): { run: JournalRunSettings; view: Jour
       journal_rewards: typeof legacy.journal_rewards === "boolean"
         ? legacy.journal_rewards
         : defaultJournalRunSettings.journal_rewards,
+      nightingale_emergency_enabled: typeof legacy.nightingale_emergency_enabled === "boolean"
+        ? legacy.nightingale_emergency_enabled
+        : defaultJournalRunSettings.nightingale_emergency_enabled,
       weekly_cap_stop_enabled: typeof legacy.weekly_cap_stop_enabled === "boolean"
         ? legacy.weekly_cap_stop_enabled
         : defaultJournalRunSettings.weekly_cap_stop_enabled,
@@ -1197,7 +1215,7 @@ export default function App() {
   const [savedFocused, setSavedFocused] = useState(false);
   const savedToastRef = useRef<HTMLDivElement>(null);
   engineStatusRef.current = engineState(snapshot);
-  const [tasks, setTasks] = useState(initialTasks);
+  const [tasks, setTasks] = useState<TaskItem[]>(() => applyTaskOrder(initialTasks));
   const enabledTaskIds = tasks.filter((task) => task.enabled).map((task) => task.id).join(",");
   const requestedTaskQueueRef = useRef<string[]>([]);
   const activeTaskIdRef = useRef<string | null>(null);
@@ -1433,7 +1451,7 @@ export default function App() {
             id === "home_book" ? "blackjack" : id,
           ),
         );
-        setTasks(initialTasks.map((task) => ({ ...task, enabled: enabled.has(task.id) })));
+        setTasks(applyTaskOrder(initialTasks.map((task) => ({ ...task, enabled: enabled.has(task.id) }))));
         const journalState = hydrateJournal(loaded);
         const hydrated: Settings = {
           ...defaults,
@@ -2396,6 +2414,21 @@ function Tasks({
   const labels = translations[language].settings;
   const [editingTask, setEditingTask] = useState<string | null>(null);
   const [closingTask, setClosingTask] = useState<string | null>(null);
+  const [dragTaskId, setDragTaskId] = useState<string | null>(null);
+  const [dragOverTaskId, setDragOverTaskId] = useState<string | null>(null);
+  const reorderTasks = (fromId: string, toId: string) => {
+    if (!fromId || !toId || fromId === toId) return;
+    onChange((current) => {
+      const fromIdx = current.findIndex((item) => item.id === fromId);
+      const toIdx = current.findIndex((item) => item.id === toId);
+      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return current;
+      const next = [...current];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      try { localStorage.setItem(TASK_ORDER_KEY, JSON.stringify(next.map((item) => item.id))); } catch { /* ignore */ }
+      return next;
+    });
+  };
   useEffect(() => {
     if (!closingTask) return;
     const timer = window.setTimeout(() => setClosingTask(null),
@@ -2561,8 +2594,42 @@ function Tasks({
                 : t.startTask;
           const [name, description] = taskCopy(task, language);
           return (
-            <div className="task-block" key={task.id}>
+            <div
+              className={`task-block${dragTaskId === task.id ? " is-dragging" : ""}${dragOverTaskId === task.id && dragTaskId !== task.id ? " is-drag-over" : ""}`}
+              key={task.id}
+              draggable={!hasActiveTask && editingTask !== task.id}
+              onDragStart={(event) => {
+                setDragTaskId(task.id);
+                event.dataTransfer.effectAllowed = "move";
+                event.dataTransfer.setData("text/plain", task.id);
+              }}
+              onDragOver={(event) => {
+                if (!dragTaskId || dragTaskId === task.id) return;
+                event.preventDefault();
+                event.dataTransfer.dropEffect = "move";
+                if (dragOverTaskId !== task.id) setDragOverTaskId(task.id);
+              }}
+              onDragLeave={() => {
+                if (dragOverTaskId === task.id) setDragOverTaskId(null);
+              }}
+              onDrop={(event) => {
+                event.preventDefault();
+                const fromId = dragTaskId || event.dataTransfer.getData("text/plain");
+                reorderTasks(fromId, task.id);
+                setDragTaskId(null);
+                setDragOverTaskId(null);
+              }}
+              onDragEnd={() => {
+                setDragTaskId(null);
+                setDragOverTaskId(null);
+              }}
+            >
             <article className="task-card" data-enabled={task.enabled}>
+              <span
+                className="task-drag-handle"
+                title={language === "zh-CN" ? "拖动调整任务顺序" : "Drag to reorder task"}
+                aria-hidden="true"
+              >⋮⋮</span>
               <label className="switch">
                 <input
                   type="checkbox"
@@ -2691,6 +2758,13 @@ function Tasks({
                   <span>{labels.journalRewards}</span>
                   <label className="switch">
                     <input type="checkbox" aria-label={labels.journalRewards} checked={settings.journal?.journal_rewards ?? false} onChange={(event) => updateJournal({ journal_rewards: event.target.checked })} />
+                    <span />
+                  </label>
+                </div>
+                <div className="task-toggle" title={labels.journalNightingaleHint}>
+                  <span>{labels.journalNightingale}</span>
+                  <label className="switch">
+                    <input type="checkbox" aria-label={labels.journalNightingale} checked={settings.journal?.nightingale_emergency_enabled ?? true} onChange={(event) => updateJournal({ nightingale_emergency_enabled: event.target.checked })} />
                     <span />
                   </label>
                 </div>

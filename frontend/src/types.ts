@@ -225,6 +225,7 @@ export interface JournalRunConfig {
   journal_rewards?: boolean;
   weekly_cap_stop_enabled?: boolean;
   lobby_preset_check_enabled?: boolean;
+  nightingale_emergency_enabled?: boolean;
 }
 
 /** task_progress payload for the journal task. Metric keys are reserved by the UI

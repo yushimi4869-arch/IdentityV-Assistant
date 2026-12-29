@@ -288,6 +288,8 @@ class JournalConfig(_ConfigModel):
     #   日历今日格子→确认记录），默认开启；置 False 即回退为完全不签到（D006）。
     journal_checkin: StrictBool = True
     journal_rewards: StrictBool = False
+    # ★ 2026-12-29 b76（D006 可回退）：撤离最后 60s 未回准备房提交时用夜莺 Y 键保底提交。
+    nightingale_emergency_enabled: StrictBool = True
 
     @field_validator("sec", mode="before")
     @classmethod
