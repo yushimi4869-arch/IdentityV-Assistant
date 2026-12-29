@@ -3383,6 +3383,34 @@ class B60ApproachDivergeGuardTests(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertIn("走满 6 步", res["reason"])
 
+    def test_b78_skew_shrink_distance_gate(self):
+        from core.entry_node import EntryNode
+        from types import SimpleNamespace
+        # vec_w=(32,0) 配合 (100,40) 方向残差 ~21.8° > 15°
+        def run_case(dist, max_dist):
+            calls = []
+            ctl = EntryNode(
+                {"skew_step_shrink": True, "skew_step_shrink_deg": 15.0,
+                 "skew_step_shrink_factor": 0.6, "skew_step_shrink_max_dist_px": max_dist,
+                 "continuous": True, "step_sec": 0.8, "min_step_sec": 0.15,
+                 "control_px_per_sec": 32.0},
+                log=lambda _m: None,
+            )
+            ctl.walker.vec_w = (32.0, 0.0)
+            ctl.steps = 0
+            ctl.walker.pulse = lambda *_a, **_k: (calls.append("pulse") or True)
+            ctl.walker._release = lambda _c: []
+            ctl._publish = lambda _c, s, msg, **_kw: {"status": s, "msg": msg}
+            ctx = SimpleNamespace(motion=SimpleNamespace(move=lambda **_k: None))
+            act = lambda _c, _l, _r, fn, *a, **k: (calls.append("hold") or True)
+            detail = {"target": (100.0, 40.0), "player": (0.0, 0.0)}
+            ctl._send_walk_keys(ctx, act, ("w",), dist, detail, False)
+            return calls
+
+        self.assertEqual(run_case(250.0, 90.0), ["hold"])
+        self.assertEqual(run_case(50.0, 90.0), ["pulse"])
+        self.assertEqual(run_case(250.0, 0.0), ["pulse"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

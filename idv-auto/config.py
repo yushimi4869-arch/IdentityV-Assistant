@@ -297,9 +297,9 @@ GLOBAL_ROUTE = dict(
     max_steps=180,               # 单段导航硬步数上限
     time_budget_sec=570.0,       # 整局导航时间预算（秒）；D006 回退：改回 420.0
     # ---------- Step 5 / P4 运行时（D006 回退：enabled=False 时全部不生效） ----------
-    open_wait_sec=0.60,          # 按 G 后等地图闸的额外观察窗口
+    open_wait_sec=0.25,          # 按 G 后等地图闸的额外观察窗口（b78: 0.60→0.25；D006 回退 0.60）
     view_retry_gap_sec=2.50,     # 全览 toggle 被误切回我的位置后的补切冷却
-    fullview_wait_sec=0.50,      # 点「全览」后等地图稳定的窗口
+    fullview_wait_sec=0.25,      # 点「全览」后等地图稳定的窗口（b78: 0.50→0.25，实测 283/283 首拍即中；D006 回退 0.50）
     step_sec=1.05,               # 一次 WASD 闭环步的按键保持时长
     settle_sec=0.25,             # 一次动作后的最小稳定等待
     cursor_safe_xy=(960, 120),   # 开图/点全览后的安全光标位（脱离右下禁区）
@@ -959,6 +959,7 @@ GLOBAL_ROUTE = dict(
     run_refresh_map_close_enabled=True,
     run_refresh_walk_sec=6.0,            # 开图期连续稳定走路多久才触发（秒）
     run_refresh_cooldown_sec=20.0,       # 两次「关图补右键」的最小间隔（秒）
+    run_refresh_min_dist_px=40.0,        # 距当前目标 ≤ 该值时不关图补右键（b78；D006 0.0=旧行为）
     # ★ 2026-12-05 fix_b8v2（用户真机确认 · D006 可回退）：
     #   关图闭环后、点右键前重抓新帧读左下角跑步图标（暖黄=奔跑中／灰蓝=走路中）。
     #   奔跑中被家具顶住 ≥6s 时速度中位数≈0 也会触发补右键序列 → 点右键会把奔跑
@@ -1443,6 +1444,13 @@ GLOBAL_ROUTE = dict(
     exit_outdoor_detour_max_y=720.0,           # 南向绕行抬升的屏幕 y 上限（0.0=不限制，旧行为）
     exit_outdoor_detour_drop_clear_px=40.0,    # drop 被挡切 cross 后须再向西跨该值才允许短路回 drop（0.0=旧）
     exit_outdoor_detour_drop_max_retries=3,    # 单轮绕行 drop 被挡重试上限（超限停绕回原直走）
+    # ---------- ★ 2026-12-29 b78 室外返程主动北绕（防撞圣诞树后翻南困死 · D006 可回退） ----------
+    #   实测 journal_20261229_175527.log：15/15 局全撞 (1189,525)，3/3 败全因贴树后北抬受阻
+    #   翻南陷入 (985,631)/(1004,609) 至 762-769s 超时；提前在 x∈[1205,1275] 北抬可绕开。
+    exit_outdoor_prelift_enabled=True,         # False=旧 b47（撞停后再绕）
+    exit_outdoor_prelift_x_min=1205.0,
+    exit_outdoor_prelift_x_max=1275.0,
+    exit_outdoor_prelift_min_y=420.0,
     # ---------- 实时诊断抓帧（桌面真机跑时供 Agent 侧 read_file 看画面） ----------
     # 默认关（D006）；由 work/local_normal_route.py 显式打开并按时间戳建目录。
     live_snap_enabled=False,
@@ -3554,6 +3562,7 @@ ENTRY_NODE = dict(
     skew_step_shrink=True,
     skew_step_shrink_deg=15.0,
     skew_step_shrink_factor=0.6,
+    skew_step_shrink_max_dist_px=90.0,         # 仅近目标 ≤90px 时退脉冲防过冲（b78；D006 0.0=全程退脉冲）
     # ★★★ 2026-10-04（用户拍板「并存」）：**区域识别兜底** ★★★
     #   真因（logs/_q2.stdout.log）：全局锚点「右墙双门形 响应 0.468 < 0.900」
     #   ⇒ 硬件级定位失败 ⇒ 交还 Explore，角色一直进不了楼。

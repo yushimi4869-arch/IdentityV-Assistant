@@ -973,6 +973,8 @@ class GlobalRouteController:
             c.get("run_refresh_walk_sec", 6.0) or 0.0)
         self.run_refresh_cooldown_sec = float(
             c.get("run_refresh_cooldown_sec", 20.0) or 0.0)
+        self.run_refresh_min_dist_px = float(
+            c.get("run_refresh_min_dist_px", 40.0) or 0.0)
         # ★ 2026-12-05 fix_b8v2（用户真机确认 · D006 可回退）：
         #   关图闭环后、点右键前重抓新帧读跑步图标（暖黄=奔跑中 → 跳过右键防反切；
         #   灰蓝=走路中 → 点右键；读不到 → 落回 b8 速度证据）。
@@ -1447,6 +1449,14 @@ class GlobalRouteController:
             c.get("exit_outdoor_detour_drop_clear_px", 40.0) or 0.0)
         self.exit_outdoor_detour_drop_max_retries = max(
             0, int(c.get("exit_outdoor_detour_drop_max_retries", 3) or 0))
+        self.exit_outdoor_prelift_enabled = bool(
+            c.get("exit_outdoor_prelift_enabled", True))
+        self.exit_outdoor_prelift_x_min = float(
+            c.get("exit_outdoor_prelift_x_min", 1205.0) or 0.0)
+        self.exit_outdoor_prelift_x_max = float(
+            c.get("exit_outdoor_prelift_x_max", 1275.0) or 0.0)
+        self.exit_outdoor_prelift_min_y = float(
+            c.get("exit_outdoor_prelift_min_y", 420.0) or 0.0)
         # ★ 2026-12-16 b39（全部 D006 可回退）：99% 稳定与满目标剩余配置读取。
         self.exit_safebox_loot_keep_trying_enabled = bool(
             c.get("exit_safebox_loot_keep_trying_enabled", True))
@@ -1943,6 +1953,7 @@ class GlobalRouteController:
         self._od_detour_flips = 0           # 抬升撞墙翻向次数（≤1）
         self._od_detour_drop_blocked = False  # b60: drop 被挡切回 cross 后的防乒乓锁
         self._od_detour_drop_retry_x = 0.0    # b60: drop 被挡瞬间的 x（须再西移 ≥ clear_px）
+        self._od_prelift_done = False         # b78: 单轮室外返程仅主动北绕一次
         self._od_detour_drop_retries = 0      # b60: drop 被挡重试次数
 
     @property
@@ -7241,33 +7252,60 @@ class GlobalRouteController:
         x, y = float(pos[0]), float(pos[1])
         st = self._od_detour_state
         if not st:
-            lp = self._od_detour_last_pos
-            self._od_detour_last_pos = (x, y)
-            if lp is not None and math.hypot(x - lp[0], y - lp[1]) < 5.0:
-                self._od_detour_stuck += 1
-            else:
+            # b78: 主动北绕——在撞上圣诞树 (1189,525) 前提前于开阔带 (1205..1275) 北抬。
+            if (self.exit_outdoor_prelift_enabled
+                    and not self._od_prelift_done
+                    and self.exit_outdoor_prelift_x_min <= x <= self.exit_outdoor_prelift_x_max
+                    and y >= self.exit_outdoor_prelift_min_y):
+                self._od_prelift_done = True
+                self._od_detour_state = st = "lift"
+                self._od_detour_origin = (x, y)
+                self._od_detour_dir = -1.0
+                self._od_detour_goal_y = y - self.exit_outdoor_detour_lift_px
+                if self.exit_outdoor_detour_min_y > 0:
+                    self._od_detour_goal_y = max(self._od_detour_goal_y,
+                                                 self.exit_outdoor_detour_min_y)
+                self._od_detour_goal_x = x - self.exit_outdoor_detour_span_px
+                self._od_detour_ticks = 0
+                self._od_detour_flips = 0
+                self._od_detour_drop_blocked = False
+                self._od_detour_drop_retry_x = 0.0
+                self._od_detour_drop_retries = 0
+                self._od_detour_stall_n = 0
                 self._od_detour_stuck = 0
-            if self._od_detour_stuck < self.exit_outdoor_detour_stuck_n:
-                return None
-            self._od_detour_state = st = "lift"
-            self._od_detour_origin = (x, y)
-            self._od_detour_dir = -1.0
-            self._od_detour_goal_y = y - self.exit_outdoor_detour_lift_px
-            if self.exit_outdoor_detour_min_y > 0:
-                self._od_detour_goal_y = max(self._od_detour_goal_y,
-                                             self.exit_outdoor_detour_min_y)
-            self._od_detour_goal_x = x - self.exit_outdoor_detour_span_px
-            self._od_detour_ticks = 0
-            self._od_detour_flips = 0
-            self._od_detour_drop_blocked = False
-            self._od_detour_drop_retry_x = 0.0
-            self._od_detour_drop_retries = 0
-            self._od_detour_stall_n = 0
-            self._od_detour_stuck = 0
-            self._od_detour_last_pos = None
-            if self.log:
-                self.log("[GlobalRoute] 室外返程卡滞（屏幕 @(%.0f,%.0f)）→ b47 直角三角形绕行："
-                         "先向上抬升 %.0fpx" % (x, y, self.exit_outdoor_detour_lift_px))
+                self._od_detour_last_pos = None
+                if self.log:
+                    self.log("[GlobalRoute] b78 室外返程主动北绕（屏幕 @(%.0f,%.0f)）"
+                             "→ 避开圣诞树，先向上抬升到 y≈%.0f"
+                             % (x, y, self._od_detour_goal_y))
+            else:
+                lp = self._od_detour_last_pos
+                self._od_detour_last_pos = (x, y)
+                if lp is not None and math.hypot(x - lp[0], y - lp[1]) < 5.0:
+                    self._od_detour_stuck += 1
+                else:
+                    self._od_detour_stuck = 0
+                if self._od_detour_stuck < self.exit_outdoor_detour_stuck_n:
+                    return None
+                self._od_detour_state = st = "lift"
+                self._od_detour_origin = (x, y)
+                self._od_detour_dir = -1.0
+                self._od_detour_goal_y = y - self.exit_outdoor_detour_lift_px
+                if self.exit_outdoor_detour_min_y > 0:
+                    self._od_detour_goal_y = max(self._od_detour_goal_y,
+                                                 self.exit_outdoor_detour_min_y)
+                self._od_detour_goal_x = x - self.exit_outdoor_detour_span_px
+                self._od_detour_ticks = 0
+                self._od_detour_flips = 0
+                self._od_detour_drop_blocked = False
+                self._od_detour_drop_retry_x = 0.0
+                self._od_detour_drop_retries = 0
+                self._od_detour_stall_n = 0
+                self._od_detour_stuck = 0
+                self._od_detour_last_pos = None
+                if self.log:
+                    self.log("[GlobalRoute] 室外返程卡滞（屏幕 @(%.0f,%.0f)）→ b47 直角三角形绕行："
+                             "先向上抬升 %.0fpx" % (x, y, self.exit_outdoor_detour_lift_px))
         self._od_detour_ticks += 1
         if self._od_detour_ticks > self.exit_outdoor_detour_max_ticks:
             if self.log:
@@ -10719,7 +10757,18 @@ class GlobalRouteController:
                     or self._door_stage in ("approach", "sweep")
                     or self.phase in _EXIT_PHASES
                     or self.phase in (CHEST_NATIVE, EVAC_NATIVE,
-                                      STUCK_3D_ESCAPE))
+                                      STUCK_3D_ESCAPE)
+                    or self._blind_sweep is not None)
+                if not blocked_phase and self.run_refresh_min_dist_px > 0:
+                    _pxy = self._prev_obs_xy
+                    _txy = self._target_xy()
+                    if _pxy is not None and _txy is not None:
+                        try:
+                            if math.hypot(float(_txy[0]) - float(_pxy[0]),
+                                          float(_txy[1]) - float(_pxy[1])) <= self.run_refresh_min_dist_px:
+                                blocked_phase = True
+                        except (TypeError, ValueError, IndexError):
+                            pass
                 if (not blocked_phase
                         and self._run_walk_since is not None
                         and now - self._run_walk_since >= self.run_refresh_walk_sec

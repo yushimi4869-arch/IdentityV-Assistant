@@ -1154,7 +1154,10 @@ class EntryNode:
         #   并且**这一拍退回定长脉冲**（continuous 模式会一直按住，
         #   方向不变就不松键 ⇒ 越线后还在冲，正是 56px 过冲的形态）。
         _shrink = False
-        if bool(self.cfg.get("skew_step_shrink", False)) and self.walker.vec_w is not None:
+        _skew_max_d = float(self.cfg.get("skew_step_shrink_max_dist_px", 0.0) or 0.0)
+        _skew_in_range = (_skew_max_d <= 0.0) or (dist <= _skew_max_d)
+        if (bool(self.cfg.get("skew_step_shrink", False)) and _skew_in_range
+                and self.walker.vec_w is not None):
             resid = None
             try:
                 tgt, ply = detail.get("target"), detail.get("player")

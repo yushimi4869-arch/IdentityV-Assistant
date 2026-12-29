@@ -17197,6 +17197,70 @@ class B60OutdoorDetourHardeningTests(unittest.TestCase):
         self.assertEqual(out[2], "b47绕行·横穿")
         self.assertTrue(any("贴北界" in s for s in logs), logs)
 
+    def test_b78_proactive_prelift_triggers_before_tree(self):
+        c, logs = self._ctl(
+            exit_outdoor_prelift_enabled=True,
+            exit_outdoor_prelift_x_min=1205.0,
+            exit_outdoor_prelift_x_max=1275.0,
+            exit_outdoor_prelift_min_y=420.0,
+            exit_outdoor_detour_lift_px=170.0,
+            exit_outdoor_detour_min_y=230.0,
+        )
+        out = c._od_detour_update((1260.0, 525.0))
+        self.assertIsNotNone(out)
+        self.assertEqual(c._od_detour_state, "lift")
+        self.assertTrue(c._od_prelift_done)
+        self.assertEqual(out[2], "b47绕行·抬升")
+        self.assertAlmostEqual(c._od_detour_goal_y, 355.0)
+        self.assertTrue(any("主动北绕" in s for s in logs), logs)
+        # 完成并复位状态机后，同轮内不重复主动北绕
+        c._od_detour_state = ""
+        c._od_detour_last_pos = None
+        c._od_detour_stuck = 0
+        self.assertIsNone(c._od_detour_update((1250.0, 525.0)))
+        # 新一轮 reset 后恢复
+        c._od_detour_reset()
+        self.assertFalse(c._od_prelift_done)
+
+    def test_b78_proactive_prelift_d006_off_waits_for_stall(self):
+        c, _logs = self._ctl(exit_outdoor_prelift_enabled=False)
+        self.assertIsNone(c._od_detour_update((1260.0, 525.0)))
+        self.assertEqual(c._od_detour_state, "")
+
+    def test_b78_run_refresh_skips_blind_sweep_and_near_goal(self):
+        c, _logs = self._ctl(
+            run_retry_enabled=True,
+            run_refresh_map_close_enabled=True,
+            run_refresh_walk_sec=1.0,
+            run_refresh_min_dist_px=40.0,
+        )
+        c._map_open = True
+        c._run_walk_since = 0.0
+        c._run_retry_at = 0.0
+        c._blind_sweep = {"idx": 0}
+        called = []
+        c._refresh_run_via_map_cycle = lambda *a, **k: (called.append(1) or True)
+        self.assertFalse(c._maybe_refresh_run(object(), 10.0, lambda *a, **k: True, {}))
+        self.assertEqual(called, [])
+        c._blind_sweep = None
+        c._prev_obs_xy = (100.0, 100.0)
+        c._target = {"kind": "xy", "xy": (120.0, 110.0)}
+        self.assertFalse(c._maybe_refresh_run(object(), 10.0, lambda *a, **k: True, {}))
+        self.assertEqual(called, [])
+        c._target = {"kind": "xy", "xy": (200.0, 100.0)}
+        self.assertTrue(c._maybe_refresh_run(object(), 10.0, lambda *a, **k: True, {}))
+        self.assertEqual(called, [1])
+
+    def test_b78_speedup_config_defaults(self):
+        import config
+        gr = config.GLOBAL_ROUTE
+        en = config.ENTRY_NODE
+        self.assertEqual(gr["open_wait_sec"], 0.25)
+        self.assertEqual(gr["fullview_wait_sec"], 0.25)
+        self.assertEqual(gr["run_refresh_min_dist_px"], 40.0)
+        self.assertTrue(gr["exit_outdoor_prelift_enabled"])
+        self.assertEqual(en["skew_step_shrink_max_dist_px"], 90.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
