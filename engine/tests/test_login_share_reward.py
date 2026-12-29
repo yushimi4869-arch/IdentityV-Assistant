@@ -693,8 +693,67 @@ def test_weekly_checkin_only_skips_makeup_when_zero_cards_and_already_claimed() 
     assert "open_share_panel" not in names
 
 
-def test_weekly_share_default_is_disabled_in_schema() -> None:
+def test_weekly_share_default_is_enabled_in_schema() -> None:
     from config.schema import LoginRoutineConfig
 
-    assert LoginRoutineConfig().share_weekly_share_enabled is False
+    assert LoginRoutineConfig().share_weekly_share_enabled is True
+
+
+def test_personal_profile_share_flow_claims_via_social_mail() -> None:
+    profile = _card_frame(
+        _result("个人档案", 77, 251, w=144, h=41),
+        _result("我的战斗", 21, 351, w=142, h=41),
+        _result("我的收集", 21, 452, w=143, h=41),
+        _result("更换角色侧写", 578, 959, w=207, h=48),
+        _result("分享", 57, 1000, w=70, h=42),
+    )
+    sheet = _card_frame(
+        _result("分享至：", 173, 980, w=122, h=43),
+        _result("朋友圈", 357, 1020, w=92, h=35),
+        _result("微信好友", 486, 1020, w=121, h=35),
+        _result("保存本地", 1605, 1020, w=120, h=35),
+    )
+    success = _card_frame(
+        _result("分享成功", 874, 490, w=178, h=48),
+        _result("分享至：", 173, 980, w=122, h=43),
+        _result("朋友圈", 357, 1020, w=92, h=35),
+    )
+    home = _frame("编辑大厅", "危机", "互动")
+    social = _frame("好友", "邮件", "战队", "查找好友")
+    mail = _frame("邮件", "一键领取")
+    confirmed = _frame("确认记录")
+    ui = _FakeUi(
+        [
+            home,
+            _frame("第四十六赛季", "剧情奖励", "对战统计", "登录分享"),
+            _card_frame(
+                _result("本周登录", 262, 245),
+                _result("已领取", 360, 459),
+                _result("本周首次分享", 1463, 631, w=244, h=52),
+                _card_roi_item("点击分享", 1439, 880),
+            ),
+            profile,
+            sheet,
+            success,
+            profile,
+            home,
+            home,
+            social,
+            mail,
+            confirmed,
+            home,
+        ],
+    )
+    runner = _runner(ui, weekly_share_enabled=True, use_makeup_card=False)
+    runner._run_mail_daily = lambda n: LoginRoutineRunner._run_mail_daily(runner, n)
+    result = asyncio.run(LoginRoutineRunner._run_share_reward(runner, "share_reward"))
+    assert result.status == "done"
+    names = _action_names(ui)
+    assert "profile_open_share_sheet" in names
+    assert "share_sheet_pick_target" in names
+    assert names.count("share_exit_to_home_1") == 1
+    assert names.count("share_exit_to_home_2") == 1
+    assert "open_mail" in names
+    assert "open_mail_tab" in names
+    assert "claim_all_mail" in names
 

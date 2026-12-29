@@ -65,7 +65,7 @@ class LoginRoutineConfig(_ConfigModel):
     enabled: StrictBool = True
     share_reward: StrictBool = False
     share_use_makeup_card: StrictBool = False
-    share_weekly_share_enabled: StrictBool = False
+    share_weekly_share_enabled: StrictBool = True
     daily_reward: StrictBool = False
     guild_checkin: StrictBool = False
     store_special: StrictBool = True

@@ -349,6 +349,14 @@ class LoginRoutineRunner:
     SHARE_MAIL_CLAIMED_LABELS = ("已领取", "已读", "一键已读")
     # 左侧「本周登录」签到区（1920×1080：覆盖第1~7天、额外奖励与补签卡数量，排除右侧分享卡与左侧页签栏）。
     SHARE_WEEKLY_LOGIN_ROI = (0.12, 0.14, 0.56, 0.72)
+    # 2026-12-29 实拍：点击分享 -> 个人档案 -> 左下「分享」 -> 分享至底栏 -> 「分享成功」 -> 退出2次回首页 -> 好友/邮件一键领取。
+    PERSONAL_PROFILE_ANCHORS = ("个人档案", "更换角色侧写", "我的战斗", "我的收集")
+    PERSONAL_PROFILE_SHARE_ROI = (0.01, 0.88, 0.14, 0.11)
+    PERSONAL_PROFILE_SHARE_FALLBACK = Point(92, 1030)
+    SHARE_SHEET_ANCHORS = ("分享至", "保存本地", "朋友圈")
+    SHARE_SHEET_ROI = (0.06, 0.85, 0.92, 0.14)
+    SHARE_SHEET_TARGETS = ("朋友圈", "微信好友", "微博", "QQ空间", "小红书", "保存本地")
+    PROFILE_EXIT_POINT = Point(72, 86)
 
     @staticmethod
     def _frame_image_shape(frame: Any) -> tuple[int, ...] | None:
@@ -458,12 +466,24 @@ class LoginRoutineRunner:
         )
 
     @classmethod
+    def _is_personal_profile(cls, text: Any) -> bool:
+        return text.has(*cls.PERSONAL_PROFILE_ANCHORS) and (
+            text.has("更换角色侧写") or (text.has("个人档案") and text.has("我的战斗"))
+        )
+
+    @classmethod
+    def _is_share_sheet(cls, text: Any) -> bool:
+        return text.has("分享至") or (text.has("保存本地") and text.has("朋友圈", "微信好友", "微博"))
+
+    @classmethod
     def _is_share_panel_ready(
         cls,
         text: Any,
         *,
         image_shape: tuple[int, ...] | None = None,
     ) -> bool:
+        if cls._is_personal_profile(text) or cls._is_share_sheet(text) or text.has("分享成功"):
+            return True
         if cls._is_share_mail_panel(text):
             return True
         if text.has("取消") and text.has("分享"):
@@ -690,6 +710,71 @@ class LoginRoutineRunner:
             await self._confirm_reward()
         return makeup_claimed, False
 
+    async def _complete_personal_profile_share(self, name: str, panel: UiFrame) -> RoutineResult:
+        """Handle 个人档案 -> 分享 -> 分享至 -> 分享成功 -> exit x2 -> social/mail claim."""
+        log = lambda lvl, msg: LoginRoutineRunner._share_log(self, lvl, msg)
+        frame = panel
+        if LoginRoutineRunner._is_personal_profile(frame.text) and not LoginRoutineRunner._is_share_sheet(frame.text):
+            clicked = await self.ui.click_text(
+                "分享",
+                action="profile_open_share_sheet",
+                exact=True,
+                rect=LoginRoutineRunner.PERSONAL_PROFILE_SHARE_ROI,
+            )
+            if not clicked:
+                clicked = await self.ui.click_reference(
+                    LoginRoutineRunner.PERSONAL_PROFILE_SHARE_FALLBACK,
+                    "profile_open_share_sheet_point",
+                )
+            if not clicked:
+                return RoutineResult(name, "failed", "个人档案左下分享按钮点击失败")
+            await self.ui.sleep(0.8)
+            frame = await self.ui.wait_for(*LoginRoutineRunner.SHARE_SHEET_ANCHORS, timeout=6)
+            if frame is None:
+                return RoutineResult(name, "failed", "分享底栏未加载")
+
+        if not frame.text.has("分享成功"):
+            shared = False
+            for target in LoginRoutineRunner.SHARE_SHEET_TARGETS:
+                if not await self.ui.click_text(
+                    target,
+                    action="share_sheet_pick_target",
+                    exact=True,
+                    rect=LoginRoutineRunner.SHARE_SHEET_ROI,
+                ):
+                    continue
+                await self.ui.sleep(0.8)
+                done_frame = await self.ui.wait_for("分享成功", timeout=4)
+                if done_frame is not None:
+                    shared = True
+                    await log("info", f"分享奖励：已通过「{target}」完成分享（识别到分享成功）")
+                    break
+            if not shared:
+                LoginRoutineRunner._save_share_diag("share_sheet_failed", frame)
+                return RoutineResult(name, "failed", "未识别到分享成功提示")
+
+        # 按实拍流程连点左上退出两次返回首页（若仍在子页最多补点 2 次兜底）。
+        for step in range(4):
+            await self.ui.click_reference(
+                LoginRoutineRunner.PROFILE_EXIT_POINT,
+                f"share_exit_to_home_{step + 1}",
+            )
+            await self.ui.sleep(0.7)
+            cur = await self.ui.read()
+            if step >= 1 and cur is not None and cur.text.has(*HOME_LABELS):
+                break
+        if hasattr(self, "_run_mail_daily"):
+            mail_result = await self._run_mail_daily(name)
+        else:
+            mail_result = await LoginRoutineRunner._run_mail_daily(self, name)
+        if mail_result.status == "unavailable":
+            await self.ui.sleep(1.0)
+            if hasattr(self, "_run_mail_daily"):
+                mail_result = await self._run_mail_daily(name)
+            else:
+                mail_result = await LoginRoutineRunner._run_mail_daily(self, name)
+        return mail_result
+
     async def _run_share_reward(self, name: str) -> RoutineResult:
         verify_status = bool(getattr(self.config, "share_reward_status_verify_enabled", True))
         weekly_share_enabled = bool(getattr(self.config, "share_weekly_share_enabled", False))
@@ -797,7 +882,19 @@ class LoginRoutineRunner:
                 return RoutineResult(name, "failed", "分享奖励面板未加载")
             has_cancel = panel.text.has("取消")
             is_mail_panel = LoginRoutineRunner._is_share_mail_panel(panel.text)
-            if has_cancel and panel.text.has("分享"):
+            if (
+                LoginRoutineRunner._is_personal_profile(panel.text)
+                or LoginRoutineRunner._is_share_sheet(panel.text)
+                or panel.text.has("分享成功")
+            ):
+                profile_result = await LoginRoutineRunner._complete_personal_profile_share(self, name, panel)
+                if profile_result.status == "done":
+                    share_claimed_now = True
+                elif profile_result.status == "skipped_already":
+                    share_already_claimed = True
+                else:
+                    return profile_result
+            elif has_cancel and panel.text.has("分享"):
                 clicked = await self.ui.click_text(
                     "分享",
                     action="confirm_share",

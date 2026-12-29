@@ -63,6 +63,45 @@
 .launcher-game-error button{padding:0 4px;margin-left:auto;color:inherit;background:transparent;border:0;box-shadow:none;font-size:16px;line-height:1.2}
 .launcher-notice-slot.is-leaving{animation:notice-fade .38s ease-in both}
 .launcher-proxy-label{animation:launcher-status-change .18s ease-out both}
+.launcher-tabs{display:flex;gap:30px;border-bottom:1px solid var(--border)}
+.launcher-tab{position:relative;padding:0 0 10px;border:0;border-radius:0;background:transparent;color:var(--muted);font-size:14px;box-shadow:none}
+.launcher-tab:hover:not(:disabled){background:transparent;color:var(--text);transform:none;box-shadow:none}
+.launcher-tab.is-active{color:var(--title);font-weight:700}
+.launcher-tab.is-active:after{content:"";position:absolute;right:0;bottom:-1px;left:0;height:2px;background:var(--accent)}
+.launcher-more-wrap{position:relative}
+.launcher-dropdown-menu{position:absolute;top:calc(100% + 4px);right:0;z-index:20;min-width:156px;padding:4px;background:var(--surface);border:1px solid var(--border-strong);box-shadow:var(--shadow-card)}
+.launcher-dropdown-menu button{display:block;width:100%;min-height:30px;padding:0 10px;color:var(--text);background:transparent;border:0;border-radius:0;box-shadow:none;font-size:12px;text-align:left;white-space:nowrap}
+.launcher-dropdown-menu button:hover:not(:disabled){background:var(--surface-raised);box-shadow:none;transform:none}
+.launcher-dropdown-menu button:disabled{color:var(--muted);opacity:.55}
+.launcher-dropdown-menu button+button{border-top:1px solid var(--border)}
+.account-manager-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--s-3);padding:var(--s-3) var(--s-4);border-bottom:1px solid var(--border)}
+.account-manager-summary{display:flex;align-items:center;gap:var(--s-2);min-width:0}
+.account-manager-title{color:var(--title);font-size:14px;font-weight:700}
+.account-proxy-pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;color:var(--muted-strong);background:var(--surface-raised);border:1px solid var(--border);font-size:11px;white-space:nowrap}
+.account-proxy-pill .dot{width:6px;height:6px}
+.account-manager-tools{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s-2)}
+.account-search{min-width:180px;min-height:28px;padding:2px 8px;color:var(--text);background:var(--input);border:1px solid var(--border);border-radius:0;font-size:12px}
+.account-manager-tools button,.account-row-actions button,.account-rename-form button{min-height:28px;padding:0 10px;color:var(--title);background:var(--surface);border:1px solid var(--border-strong);border-radius:0;box-shadow:none;font-size:11px;white-space:nowrap}
+.account-manager-tools button:hover:not(:disabled),.account-row-actions button:hover:not(:disabled),.account-rename-form button:hover:not(:disabled){background:var(--surface-raised);box-shadow:none;transform:none}
+.account-manager-banner{padding:8px var(--s-4);color:var(--safe);background:color-mix(in srgb,var(--safe) 8%,var(--surface));border-bottom:1px solid var(--border);font-size:12px}
+.account-manager-banner.is-error{color:var(--danger);background:color-mix(in srgb,var(--danger) 8%,var(--surface))}
+.account-manager-empty{padding:28px var(--s-4);color:var(--muted);font-size:12px;text-align:center}
+.account-list{display:flex;flex-direction:column}
+.account-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--s-3);padding:12px var(--s-4);border-bottom:1px solid var(--border)}
+.account-row.is-active{background:var(--surface-raised)}
+.account-row-main{display:grid;gap:4px;min-width:0;flex:1}
+.account-row-title-line{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.account-row-name{color:var(--title);font-size:13px;font-weight:700}
+.account-badge{padding:1px 6px;color:var(--muted-strong);background:var(--surface);border:1px solid var(--border);font-size:10px;white-space:nowrap}
+.account-badge.is-official{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,var(--border))}
+.account-badge.is-selected{color:var(--safe);border-color:color-mix(in srgb,var(--safe) 45%,var(--border))}
+.account-row-meta{display:flex;flex-wrap:wrap;gap:12px;color:var(--muted);font-size:11px}
+.account-row-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.account-row-actions button.is-danger{color:var(--accent-ink);background:var(--danger);border-color:var(--danger)}
+.account-row-actions button.is-danger-ghost{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 40%,var(--border))}
+.account-rename-form{display:flex;align-items:center;gap:6px}
+.account-rename-form input{min-width:160px;min-height:28px;padding:2px 8px;color:var(--text);background:var(--input);border:1px solid var(--border-strong);border-radius:0;font-size:12px}
+.account-manager-foot{padding:10px var(--s-4);color:var(--muted);background:var(--surface-raised);font-size:11px;line-height:1.5}
 @keyframes launcher-status-change{0%{opacity:0;transform:translateY(3px)}
 to{opacity:1;transform:translateY(0)}
 }

@@ -1177,11 +1177,11 @@ function WindowTitleBar({ language }: { language: Language }) {
 
 export default function App() {
   if (isOverlayWindow()) return <OverlayView />;
-  const [page, setPage] = useState<Page>("dashboard");
+  const [page, setPage] = useState<Page>("launcher");
   const [pagePhase, setPagePhase] = useState<"enter" | "leave" | "idle">(() =>
     window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "idle" : "enter");
   const [pageDirection, setPageDirection] = useState(1);
-  const pendingPageRef = useRef<Page>("dashboard");
+  const pendingPageRef = useRef<Page>("launcher");
   const pageTransitionTimer = useRef<number | null>(null);
   const workspaceRef = useRef<HTMLElement | null>(null);
   const [snapshot, setSnapshot] = useState<EngineSnapshot>({

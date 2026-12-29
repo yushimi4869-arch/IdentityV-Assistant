@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { useDialog } from "./useDialog";
 import { bridge, type LauncherStatus, type ComponentUpdateInfo, type ComponentUpdateProgress, type LoginAccountList } from "./bridge";
+import AccountManagerTab from "./AccountManagerTab";
 import ComponentUpdateDialog from "./ComponentUpdateDialog";
 import type { Settings } from "./types";
 import Icon from "./Icon";
@@ -191,6 +192,19 @@ export default function GameLauncher({ language, appSettings, onAppSettingsChang
   const [accountsBusy, setAccountsBusy] = useState(false);
   const [accountSaving, setAccountSaving] = useState(false);
   const [accountNotice, setAccountNotice] = useState("");
+  const [launcherTab, setLauncherTab] = useState<"launch" | "accounts">("launch");
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const accountMenuRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!accountMenuOpen) return;
+    const onPointerDown = (event: globalThis.MouseEvent) => {
+      if (!accountMenuRef.current?.contains(event.target as Node)) setAccountMenuOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setAccountMenuOpen(false); };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKey);
+    return () => { window.removeEventListener("pointerdown", onPointerDown); window.removeEventListener("keydown", onKey); };
+  }, [accountMenuOpen]);
   const [hero, setHero] = useState<string>(readStoredHero);
   const [heroError, setHeroError] = useState("");
   const [heroMenu, setHeroMenu] = useState<{ x: number; y: number } | null>(null);
@@ -257,6 +271,7 @@ export default function GameLauncher({ language, appSettings, onAppSettingsChang
     const account = accounts?.accounts.find((item) => item.uuid === uuid);
     setAccountSaving(true);
     setAccountsError("");
+    setAccountNotice("");
     try {
       await bridge.selectLoginAccount(uuid, account?.name ?? "");
       onAutomationChange({
@@ -267,6 +282,64 @@ export default function GameLauncher({ language, appSettings, onAppSettingsChang
       setAccounts((current) => current && {...current, selectedUuid: uuid});
     } catch (error) {
       setAccountsError(String(error));
+    } finally {
+      setAccountSaving(false);
+    }
+  };
+  const clearDefaultAccount = async () => {
+    setAccountSaving(true);
+    setAccountsError("");
+    setAccountNotice("");
+    try {
+      await bridge.clearLoginAccountDefault();
+      onAutomationChange({ ...automationSettings, login_account_uuid: "", login_account_name: "" });
+      setAccounts((current) => current && { ...current, selectedUuid: "" });
+      setAccountNotice(zh ? "已恢复跟随 IDV-LOGIN 默认账号。" : "Switched back to IDV-LOGIN default.");
+    } catch (error) {
+      setAccountsError(String(error));
+    } finally {
+      setAccountSaving(false);
+    }
+  };
+  const renameAccount = async (uuid: string, newName: string) => {
+    setAccountSaving(true);
+    setAccountsError("");
+    setAccountNotice("");
+    try {
+      await bridge.renameLoginAccount(uuid, newName);
+      const list = await bridge.listLoginAccounts();
+      setAccounts(list);
+      if (automationSettings.login_account_uuid === uuid) {
+        onAutomationChange({ ...automationSettings, login_account_name: newName });
+      }
+      setAccountNotice(zh ? `账号已改名为「${newName}」。` : `Renamed account to "${newName}".`);
+      return true;
+    } catch (error) {
+      setAccountsError(String(error));
+      return false;
+    } finally {
+      setAccountSaving(false);
+    }
+  };
+  const deleteAccount = async (uuid: string) => {
+    setAccountSaving(true);
+    setAccountsError("");
+    setAccountNotice("");
+    try {
+      await bridge.deleteLoginAccount(uuid);
+      if (automationSettings.login_account_uuid === uuid) {
+        onAutomationChange({ ...automationSettings, login_account_uuid: "", login_account_name: "" });
+      }
+      try {
+        setAccounts(await bridge.listLoginAccounts());
+      } catch {
+        setAccounts(null);
+      }
+      setAccountNotice(zh ? "账号记录已删除（已自动备份 .bak-manage）。" : "Account removed (backup saved).");
+      return true;
+    } catch (error) {
+      setAccountsError(String(error));
+      return false;
     } finally {
       setAccountSaving(false);
     }
@@ -542,6 +615,33 @@ export default function GameLauncher({ language, appSettings, onAppSettingsChang
         void bridge.cancelGameLaunch().catch(error => { setUpdateError(String(error)); setCancelling(false); });
       }} />}
 
+    <div className="launcher-tabs" role="tablist" aria-label={zh ? "游戏启动视图" : "Launcher views"}>
+      <button type="button" role="tab" aria-selected={launcherTab === "launch"}
+        className={`launcher-tab${launcherTab === "launch" ? " is-active" : ""}`}
+        onClick={() => setLauncherTab("launch")}>{zh ? "游戏启动" : "Launch"}</button>
+      <button type="button" role="tab" aria-selected={launcherTab === "accounts"}
+        className={`launcher-tab${launcherTab === "accounts" ? " is-active" : ""}`}
+        onClick={() => setLauncherTab("accounts")}>{zh ? "账号管理" : "Accounts"}</button>
+    </div>
+    {launcherTab === "accounts" ? (
+      <AccountManagerTab
+        language={language}
+        accounts={accounts}
+        selectedUuid={automationSettings.login_account_uuid ?? ""}
+        busy={accountsBusy || busy}
+        saving={accountSaving}
+        notice={accountNotice}
+        error={accountsError}
+        proxyDot={proxyDot}
+        proxyLabel={proxyLabel}
+        onSelect={(uuid) => void chooseAccount(uuid)}
+        onClearDefault={() => void clearDefaultAccount()}
+        onRename={renameAccount}
+        onDelete={deleteAccount}
+        onSync={() => void syncAccounts()}
+        onRefresh={() => void refreshAccounts()}
+      />
+    ) : (<>
     <section
       className="launcher-hero"
       tabIndex={0}
@@ -610,22 +710,27 @@ export default function GameLauncher({ language, appSettings, onAppSettingsChang
         </div>
         <div className="launcher-vline" aria-hidden="true" />
         <div className="launcher-col">
-          <div className="launcher-col-head"><span>{zh ? "账号配置" : "Account setup"}</span><span className="launcher-count">4</span></div>
+          <div className="launcher-col-head"><span>{zh ? "账号配置" : "Account setup"}</span><span className="launcher-count">3</span></div>
           <div className="launcher-row is-first">
-            <div className="launcher-row-copy"><span className="launcher-row-title">{zh ? "账号档案" : "Account profile"}</span><span className="launcher-row-hint">{accountName || (zh ? "跟随 IDV-LOGIN 默认账号" : "Use IDV-LOGIN default")}</span></div>
+            <div className="launcher-row-copy"><span className="launcher-row-title">{zh ? "账号档案" : "Account profile"}</span><span className="launcher-row-hint">{accountNotice || accountsError || accountName || (zh ? "跟随 IDV-LOGIN 默认账号" : "Use IDV-LOGIN default")}</span></div>
             <div className="launcher-row-control">
               <select aria-label={zh ? "启动账号" : "Launch account"} value={automationSettings.login_account_uuid ?? ""} disabled={accountsBusy || accountSaving || busy || !accounts}
                 onChange={(event) => void chooseAccount(event.target.value)}>
                 <option value="">{zh ? "默认账号" : "Default account"}</option>
                 {(accounts?.accounts ?? []).map((account) => <option key={account.uuid} value={account.uuid}>{account.name}{account.channel ? ` · ${account.channel}` : ""}</option>)}
               </select>
-            </div>
-          </div>
-          <div className="launcher-row">
-            <div className="launcher-row-copy"><span className="launcher-row-title">{zh ? "账号同步" : "Account sync"}</span><span className="launcher-row-hint">{accountNotice || accountsError || (zh ? "从原生工具拉取账号" : "Import accounts from the native tool")}</span></div>
-            <div className="launcher-row-control">
-              <button disabled={accountsBusy || accountSaving || busy} onClick={() => void syncAccounts()}>{accountsBusy ? (zh ? "读取中…" : "Loading…") : (zh ? "同步原生" : "Sync")}</button>
-              <button disabled={accountsBusy || accountSaving || busy} onClick={() => void refreshAccounts()}>{zh ? "刷新" : "Refresh"}</button>
+              <div className="launcher-more-wrap" ref={accountMenuRef}>
+                <button type="button" aria-haspopup="menu" aria-expanded={accountMenuOpen} disabled={busy}
+                  onClick={() => setAccountMenuOpen((open) => !open)}>{zh ? "更多 ▾" : "More ▾"}</button>
+                {accountMenuOpen && (
+                  <div className="launcher-dropdown-menu" role="menu">
+                    <button type="button" role="menuitem" onClick={() => { setAccountMenuOpen(false); setLauncherTab("accounts"); }}>{zh ? "统一账号管理…" : "Manage accounts…"}</button>
+                    <button type="button" role="menuitem" disabled={accountsBusy || accountSaving} onClick={() => { setAccountMenuOpen(false); void syncAccounts(); }}>{zh ? "同步原生账号库" : "Sync native store"}</button>
+                    <button type="button" role="menuitem" disabled={accountsBusy || accountSaving} onClick={() => { setAccountMenuOpen(false); void refreshAccounts(); }}>{zh ? "刷新账号列表" : "Refresh accounts"}</button>
+                    <button type="button" role="menuitem" disabled={accountSaving || !automationSettings.login_account_uuid} onClick={() => { setAccountMenuOpen(false); void clearDefaultAccount(); }}>{zh ? "恢复跟随默认账号" : "Use default account"}</button>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
           <div className="launcher-row">
@@ -666,5 +771,6 @@ export default function GameLauncher({ language, appSettings, onAppSettingsChang
         <button className="launcher-start" disabled={cancelling || cleaning || status?.phase === "stopping" || (!starting && !installing && (choosing || locating || !gamePath || !status || !!statusError))} onClick={() => void launch()}>{cancelling ? (zh ? "正在取消…" : "Cancelling…") : cleaning ? (zh ? "正在清理登录工具…" : "Cleaning stale login tool…") : installing ? (zh ? "取消配置" : "Cancel setup") : starting ? (zh ? "取消启动" : "Cancel launch") : (zh ? "启动游戏" : "Launch game")}</button>
       </div>
     </section>
+    </>)}
   </section>;
 }

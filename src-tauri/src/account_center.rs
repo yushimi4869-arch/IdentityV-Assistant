@@ -258,11 +258,110 @@ pub fn list_accounts() -> Result<LoginAccountList, String> {
     load_from_path(&path, &selected)
 }
 
+pub fn is_official_channel(channel: &str) -> bool {
+    let normalized = channel.trim().to_ascii_lowercase();
+    let raw = channel.trim();
+    matches!(
+        normalized.as_str(),
+        "netease" | "official" | "netease_global" | "pc"
+    ) || matches!(raw, "官服" | "官方" | "网易" | "网易官服")
+}
+
+pub fn is_official_account(uuid: &str) -> bool {
+    let target = uuid.trim();
+    if target.is_empty() {
+        return false;
+    }
+    list_accounts().ok().is_some_and(|list| {
+        list.accounts
+            .iter()
+            .any(|account| account.uuid == target && is_official_channel(&account.channel))
+    })
+}
+
+fn read_records_value(path: &Path) -> Result<(Value, bool), String> {
+    let raw: Value = serde_json::from_slice(
+        &fs::read(path).map_err(|error| format!("无法读取账号库: {error}"))?,
+    )
+    .map_err(|_| "IDV-LOGIN 账号库格式无效".to_string())?;
+    let is_array = raw.is_array();
+    Ok((raw, is_array))
+}
+
+fn write_records_atomic(path: &Path, raw: &Value) -> Result<(), String> {
+    if path.is_file() {
+        let backup = path.with_file_name(format!(
+            "{}.bak-manage",
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(CHANNELS_FILE)
+        ));
+        let _ = fs::copy(path, backup);
+    }
+    let tmp = path.with_file_name(format!(
+        "{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(CHANNELS_FILE)
+    ));
+    let bytes = serde_json::to_vec_pretty(raw).map_err(|error| error.to_string())?;
+    fs::write(&tmp, bytes).map_err(|error| format!("写入账号库临时文件失败: {error}"))?;
+    fs::rename(&tmp, path).map_err(|error| format!("更新账号库失败: {error}"))
+}
+
+fn records_mut(raw: &mut Value) -> Option<&mut Vec<Value>> {
+    if raw.is_array() {
+        return raw.as_array_mut();
+    }
+    let obj = raw.as_object_mut()?;
+    let key = if obj.contains_key("channels") {
+        "channels"
+    } else {
+        "accounts"
+    };
+    obj.get_mut(key).and_then(Value::as_array_mut)
+}
+
+fn rename_in_path(path: &Path, uuid: &str, new_name: &str) -> Result<(), String> {
+    let trimmed = new_name.trim();
+    if uuid.trim().is_empty() || trimmed.is_empty() {
+        return Err("账号 UUID 与新名称不能为空".into());
+    }
+    let (mut raw, _is_array) = read_records_value(path)?;
+    let list = records_mut(&mut raw).ok_or("IDV-LOGIN 账号库格式无效")?;
+    let target = list
+        .iter_mut()
+        .find(|item| record_uuid(item) == Some(uuid.trim()))
+        .ok_or("未找到对应账号记录")?;
+    target
+        .as_object_mut()
+        .ok_or("账号记录格式无效")?
+        .insert("name".into(), Value::String(trimmed.to_owned()));
+    write_records_atomic(path, &raw)
+}
+
+fn delete_in_path(path: &Path, uuid: &str) -> Result<(), String> {
+    let target_uuid = uuid.trim();
+    if target_uuid.is_empty() {
+        return Err("账号 UUID 不能为空".into());
+    }
+    let (mut raw, _is_array) = read_records_value(path)?;
+    let list = records_mut(&mut raw).ok_or("IDV-LOGIN 账号库格式无效")?;
+    let before = list.len();
+    list.retain(|item| record_uuid(item) != Some(target_uuid));
+    if list.len() == before {
+        return Err("未找到对应账号记录".into());
+    }
+    write_records_atomic(path, &raw)
+}
+
 pub fn select_account(uuid: &str, name: &str) -> Result<(), String> {
-    let path = account_file()?;
-    let list = load_from_path(&path, uuid)?;
-    if !uuid.is_empty() && !list.accounts.iter().any(|account| account.uuid == uuid) {
-        return Err("所选账号不在 IDV-LOGIN 账号库中".into());
+    if !uuid.trim().is_empty() {
+        let path = account_file()?;
+        let list = load_from_path(&path, uuid)?;
+        if !list.accounts.iter().any(|account| account.uuid == uuid) {
+            return Err("所选账号不在 IDV-LOGIN 账号库中".into());
+        }
     }
     let mut settings = crate::config::load()?;
     let automation = settings
@@ -271,11 +370,11 @@ pub fn select_account(uuid: &str, name: &str) -> Result<(), String> {
         .ok_or("助手设置缺少 automation")?;
     automation.insert(
         "login_account_uuid".into(),
-        Value::String(uuid.to_owned()),
+        Value::String(uuid.trim().to_owned()),
     );
     automation.insert(
         "login_account_name".into(),
-        Value::String(name.to_owned()),
+        Value::String(name.trim().to_owned()),
     );
     crate::config::save(&settings)
 }
@@ -288,6 +387,31 @@ pub fn list_login_accounts() -> Result<LoginAccountList, String> {
 #[tauri::command]
 pub fn select_login_account(uuid: String, name: String) -> Result<(), String> {
     select_account(&uuid, &name)
+}
+
+#[tauri::command]
+pub fn clear_login_account_default() -> Result<(), String> {
+    select_account("", "")
+}
+
+#[tauri::command]
+pub fn rename_login_account(uuid: String, new_name: String) -> Result<(), String> {
+    let path = account_file()?;
+    rename_in_path(&path, &uuid, &new_name)?;
+    if read_selected() == uuid.trim() {
+        let _ = select_account(&uuid, new_name.trim());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn delete_login_account(uuid: String) -> Result<(), String> {
+    let path = account_file()?;
+    delete_in_path(&path, &uuid)?;
+    if read_selected() == uuid.trim() {
+        let _ = select_account("", "");
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -353,6 +477,28 @@ mod tests {
         let merged: Value = serde_json::from_slice(&fs::read(&local).unwrap()).unwrap();
         assert_eq!(merged.as_array().unwrap()[0]["name"], "本地号");
         assert!(directory.path().join("local.json.bak-sync").is_file());
+    }
+
+    #[test]
+    fn official_channel_detection_and_rename_delete_work() {
+        assert!(is_official_channel("netease"));
+        assert!(is_official_channel("官服"));
+        assert!(!is_official_channel("OPPO"));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(CHANNELS_FILE);
+        fs::write(
+            &path,
+            r#"[{"uuid":"aaa","name":"旧名","login_info":{"channel_name":"netease"}},
+                {"uuid":"bbb","name":"OPPO号","login_info":{"channel_name":"OPPO"}}]"#,
+        )
+        .unwrap();
+        rename_in_path(&path, "aaa", "官服主号").unwrap();
+        assert_eq!(load_from_path(&path, "aaa").unwrap().accounts[0].name, "官服主号");
+        delete_in_path(&path, "bbb").unwrap();
+        let after = load_from_path(&path, "").unwrap();
+        assert_eq!(after.accounts.len(), 1);
+        assert_eq!(after.accounts[0].uuid, "aaa");
+        assert!(directory.path().join("channels-v2.json.bak-manage").is_file());
     }
 }
 

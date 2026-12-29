@@ -486,8 +486,39 @@ impl Launcher {
                 })
                 .unwrap_or_default();
             if !selected_uuid.trim().is_empty() {
-                self.report("starting", Some("正在切换 IDV-LOGIN 账号…".into()));
-                component.session.switch_account(&selected_uuid).await?;
+                if crate::account_center::is_official_account(&selected_uuid) {
+                    // 官服账号在 idv-login 的渠道缓存里可能缺少 extra_unisdk_data JSON，
+                    // 调 refresh_saved_account 会报错中止启动；跳过切换，直接由游戏内下拉框登录。
+                    if let Some(handle) = app {
+                        crate::logs::record(
+                            handle,
+                            "info",
+                            "launcher",
+                            "所选为官服账号，跳过渠道缓存刷新，直接启动代理与游戏（请在游戏内确认账号）",
+                            serde_json::json!({ "important": true }),
+                        );
+                    }
+                } else {
+                    self.report("starting", Some("正在切换 IDV-LOGIN 账号…".into()));
+                    if let Err(err) = component.session.switch_account(&selected_uuid).await {
+                        let recoverable = err.contains("渠道登录数据校验失败")
+                            || err.contains("invalid_login_channel")
+                            || err.contains("extra_unisdk_data");
+                        if recoverable && component.session.is_running() {
+                            if let Some(handle) = app {
+                                crate::logs::record(
+                                    handle,
+                                    "warning",
+                                    "launcher",
+                                    "渠道登录缓存校验未通过，保留当前代理并继续启动游戏（请在游戏内手动选择账号）",
+                                    serde_json::json!({ "important": true, "error": err }),
+                                );
+                            }
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
             }
             self.report("starting", Some("代理已通过检查，正在启动第五人格…".into()));
             let config = crate::config::load().ok();
