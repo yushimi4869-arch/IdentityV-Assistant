@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -171,12 +172,7 @@ class LoginRoutineState:
         value = day.get(routine)
         return value if isinstance(value, str) else None
 
-    def put(self, account: str, routine: str, status: str) -> None:
-        day = self.data.get(account)
-        if not isinstance(day, dict) or day.get("date") != date.today().isoformat():
-            day = {"date": date.today().isoformat()}
-            self.data[account] = day
-        day[routine] = status
+    def _save(self) -> None:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.path.with_suffix(".tmp")
@@ -184,6 +180,39 @@ class LoginRoutineState:
             os.replace(temporary, self.path)
         except Exception:
             pass
+
+    def _today_bucket(self, account: str, *, create: bool = False) -> dict[str, Any] | None:
+        today = date.today().isoformat()
+        day = self.data.get(account)
+        if not isinstance(day, dict) or day.get("date") != today:
+            if not create:
+                return None
+            day = {"date": today}
+            self.data[account] = day
+        return day
+
+    def matches_today(self, account: str) -> int:
+        day = self._today_bucket(account)
+        if day is None:
+            return 0
+        raw = day.get("matches_today", 0)
+        return int(raw) if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else 0
+
+    def record_match_completed(self, account: str, delta: int = 1) -> int:
+        day = self._today_bucket(account, create=True)
+        assert day is not None
+        current = day.get("matches_today", 0)
+        base = int(current) if isinstance(current, int) and not isinstance(current, bool) and current >= 0 else 0
+        updated = base + max(1, int(delta))
+        day["matches_today"] = updated
+        self._save()
+        return updated
+
+    def put(self, account: str, routine: str, status: str) -> None:
+        day = self._today_bucket(account, create=True)
+        assert day is not None
+        day[routine] = status
+        self._save()
 
 
 class LoginRoutineRunner:
@@ -1147,9 +1176,22 @@ class LoginRoutineRunner:
         if claimed > 0:
             return RoutineResult(name, "done", f"已领取 {claimed} 项")
         _rem_pts, final_claimed_cnt = _match_battle_templates(frame)
-        if frame.text.has("已领取") or final_claimed_cnt >= 3 or (
+        under_three = bool(re.search(r"\b[012]\s*/\s*3\b", frame.text.normalized))
+        has_any_claimable_now = (
+            frame.text.has("点击领取", "一键领取", "键领取") or bool(_rem_pts)
+        )
+        claimed_text_count = sum(
+            1 for item in getattr(frame.text, "items", ()) if "已领取" in item.text
+        )
+        all_done_by_tpl = final_claimed_cnt >= 3 or (
             initial_claimed_cnt >= 3 and not has_claimable
-        ):
+        )
+        all_done_by_text = (
+            claimed_text_count >= 3
+            and not has_any_claimable_now
+            and not under_three
+        )
+        if all_done_by_tpl or all_done_by_text:
             return RoutineResult(name, "skipped_already", "今日对战奖励已领完")
         return RoutineResult(name, "not_ready", "今日对局未满3局，暂不可领取")
 
@@ -1318,4 +1360,68 @@ class LoginRoutineRunner:
                             continue
                     await self.ui.press("esc", "return_home")
         await self.ui.log("warning", "登录后日常结束，但未确认回到归宿")
+
+
+def _account_key_from_ctx(ctx: AutomationContext) -> str:
+    automation = getattr(getattr(ctx, "config", None), "automation", None)
+    return (
+        getattr(automation, "login_account_uuid", "")
+        or getattr(automation, "login_account_name", "")
+        or "default"
+    )
+
+
+async def maybe_claim_daily_battle_rewards(
+    ctx: AutomationContext,
+    control: TaskControl,
+    *,
+    source: str,
+    return_home: bool = True,
+    delta: int = 1,
+    deadline_sec: float = 120.0,
+) -> RoutineResult | None:
+    """Increment the shared daily match counter and claim battle_stats at >= N matches."""
+    automation = getattr(getattr(ctx, "config", None), "automation", None)
+    routine_cfg = getattr(automation, "login_routine", None)
+    if routine_cfg is None:
+        return None
+    account = _account_key_from_ctx(ctx)
+    state = LoginRoutineState.load()
+    matches = (
+        state.record_match_completed(account, delta=delta)
+        if delta > 0
+        else state.matches_today(account)
+    )
+    if not (
+        getattr(routine_cfg, "enabled", False)
+        and getattr(routine_cfg, "battle_stats", True)
+        and getattr(routine_cfg, "battle_stats_after_matches", True)
+    ):
+        return None
+    if state.get(account, "battle_stats") in ("done", "skipped_already"):
+        return None
+    min_matches = max(1, int(getattr(routine_cfg, "battle_stats_min_matches", 3) or 3))
+    if matches < min_matches:
+        return None
+    await ctx.emit(
+        "log",
+        level="info",
+        source=source,
+        message=f"今日跨模式已完成 {matches} 局，前往推理之径领取每日对局奖励",
+        data={"important": True},
+    )
+    try:
+        runner = LoginRoutineRunner(ctx, control, monotonic() + deadline_sec)
+        return await runner.run_battle_stats_only(return_home=return_home)
+    except TaskCancelled:
+        raise
+    except Exception as error:
+        await ctx.emit(
+            "log",
+            level="warning",
+            source=source,
+            message=f"跨模式领取每日对局奖励失败：{error}",
+            data={"important": True},
+        )
+        return RoutineResult("battle_stats", "failed", str(error))
 

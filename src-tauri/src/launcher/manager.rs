@@ -587,6 +587,52 @@ impl Launcher {
     pub fn resume(&self) {
         self.closing.store(false, Ordering::Relaxed);
     }
+
+    pub async fn open_native_gui(&self) -> Result<(), String> {
+        let owned = self.owned.lock().await;
+        if owned.is_some() {
+            return Err(
+                "助手内置代理正在运行，请先重启助手（关闭内置代理）后再打开原生 IDV-LOGIN 界面，避免端口 443/管道冲突。"
+                    .into(),
+            );
+        }
+        drop(owned);
+        let directory = directory()?;
+        let python = runtime::component_path(&directory)?
+            .ok_or("请先配置官方 idv-login 组件")?;
+        let rt = runtime::runtime_from_python(python)?;
+        let root = rt
+            .python
+            .parent()
+            .and_then(Path::parent)
+            .ok_or("登录组件路径无效")?
+            .to_path_buf();
+        let (running, detail) = tokio::task::spawn_blocking(runtime::conflict_summary)
+            .await
+            .map_err(|e| e.to_string())?;
+        if running {
+            return Err(format!(
+                "原生 IDV-LOGIN 似乎已在运行（{detail}），请先切换到其窗口或退出/清理占用后再试。"
+            ));
+        }
+        let bat = root.join("点我启动工具.bat");
+        let spawn_result = if bat.is_file() {
+            use std::os::windows::process::CommandExt;
+            let mut cmd = std::process::Command::new("cmd.exe");
+            cmd.args(["/C", "start", ""])
+                .arg(&bat)
+                .current_dir(&root)
+                .creation_flags(0x08000000);
+            cmd.spawn()
+        } else {
+            let mut cmd = std::process::Command::new(&rt.python);
+            cmd.arg(&rt.script).current_dir(&root);
+            cmd.spawn()
+        };
+        spawn_result
+            .map(|_| ())
+            .map_err(|error| format!("启动原生 IDV-LOGIN 界面失败：{error}"))
+    }
 }
 
 #[tauri::command]
@@ -743,6 +789,29 @@ pub async fn clear_idv_login_occupancy(app: tauri::AppHandle) -> Result<String, 
         "launcher.occupancy",
         "清理 IDV-LOGIN 占用结束 / IDV-LOGIN occupancy cleanup ended",
         serde_json::json!({"report": result.as_ref().ok(), "error": result.as_ref().err()}),
+    );
+    result
+}
+
+#[tauri::command]
+pub async fn open_idv_login_gui(
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, Launcher>,
+) -> Result<(), String> {
+    crate::logs::record(
+        &app,
+        "info",
+        "launcher.native_gui",
+        "请求打开原生 IDV-LOGIN 界面 / Opening native IDV-LOGIN GUI",
+        serde_json::json!({}),
+    );
+    let result = manager.open_native_gui().await;
+    crate::logs::record(
+        &app,
+        if result.is_ok() { "info" } else { "error" },
+        "launcher.native_gui",
+        "打开原生 IDV-LOGIN 界面结果 / Native IDV-LOGIN GUI result",
+        serde_json::json!({"ok": result.is_ok(), "error": result.as_ref().err()}),
     );
     result
 }

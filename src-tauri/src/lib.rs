@@ -154,6 +154,7 @@ pub fn run() {
             launcher::manager::launch_game,
             launcher::manager::check_idv_login_conflict,
             launcher::manager::clear_idv_login_occupancy,
+            launcher::manager::open_idv_login_gui,
             account_center::list_login_accounts,
             account_center::select_login_account,
             account_center::clear_login_account_default,

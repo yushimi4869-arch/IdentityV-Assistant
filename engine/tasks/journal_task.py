@@ -82,7 +82,7 @@ from tasks.journal_daily import JournalDailyRoutine
 from tasks.journal_preset import JournalPresetRunner
 from tasks.journal_weekly_cap import JournalWeeklyCapChecker
 from tasks.login_lobby_task import LoginLobbyTask
-from tasks.login_routine import LoginRoutineRunner
+from tasks.login_routine import LoginRoutineRunner, LoginRoutineState, _account_key_from_ctx
 from tasks.mode_entry import ensure_mode_entry
 from tasks.ui_automation import UiAutomation
 from tasks.chapter_sell import ChapterSellRunner, ChapterSellSettings
@@ -1256,6 +1256,8 @@ class JournalTask(AutomationTask):
         #   `_claim_attempts` 达到 2 后不再尝试（领到即置 99）。
         self._claim_attempts = 0
         self._last_claim_cycles = 0
+        self._last_recorded_match_cycles = 0
+        self._shared_matches_base = 0
         self._sell_runner: ChapterSellRunner | None = None
         self._last_sell_cycles = 0
         self._last_preset_cycles = 0
@@ -1434,6 +1436,8 @@ class JournalTask(AutomationTask):
         self.cycles = 0
         self._last_sell_cycles = 0
         self._last_claim_cycles = 0
+        self._last_recorded_match_cycles = 0
+        self._shared_matches_base = self._load_shared_matches_base(ctx)
         self._last_preset_cycles = 0
         self._last_weekly_cap_cycles = 0
         self._last_weekly_cap_info = (None, None)
@@ -1593,6 +1597,7 @@ class JournalTask(AutomationTask):
                     )
                     if not should_sell:
                         await self._sell_runner.run_after_settle(cycles_now)
+                shared_matches = self._sync_shared_matches(ctx, cycles_now)
                 # ★ 2026-12-19 b41（D006 可回退）：轮间领取对局奖励。
                 need_claim = False
                 if (self._claim_attempts < 2
@@ -1602,7 +1607,7 @@ class JournalTask(AutomationTask):
                     override = int(getattr(settings, "battle_claim_midrun_min_matches", 0) or 0)
                     if override > 0:
                         min_matches = override
-                    need_claim = bool(claim_ok and min_matches > 0 and cycles_now >= min_matches)
+                    need_claim = bool(claim_ok and min_matches > 0 and shared_matches >= min_matches)
                 not_at_loop_end = not (settings.loop > 0 and cycles_now >= settings.loop)
                 need_weekly_cap = bool(
                     not_at_loop_end
@@ -1694,6 +1699,30 @@ class JournalTask(AutomationTask):
                 pass
         return reason, disconnected
 
+    def _load_shared_matches_base(self, ctx: AutomationContext) -> int:
+        automation = getattr(getattr(ctx, "config", None), "automation", None)
+        if getattr(automation, "login_routine", None) is None:
+            return 0
+        try:
+            account = _account_key_from_ctx(ctx)
+            return LoginRoutineState.load().matches_today(account)
+        except Exception:
+            return 0
+
+    def _sync_shared_matches(self, ctx: AutomationContext, cycles_now: int) -> int:
+        delta = cycles_now - self._last_recorded_match_cycles
+        if delta <= 0:
+            return max(cycles_now, self._shared_matches_base + cycles_now)
+        self._last_recorded_match_cycles = cycles_now
+        automation = getattr(getattr(ctx, "config", None), "automation", None)
+        if getattr(automation, "login_routine", None) is None:
+            return cycles_now
+        try:
+            account = _account_key_from_ctx(ctx)
+            return max(cycles_now, LoginRoutineState.load().record_match_completed(account, delta=delta))
+        except Exception:
+            return max(cycles_now, self._shared_matches_base + cycles_now)
+
     def _claim_gate(self, ctx: AutomationContext) -> tuple[bool, int]:
         """返回 (是否启用对局奖励领取, 最低局数)。
 
@@ -1729,7 +1758,7 @@ class JournalTask(AutomationTask):
             override = int(getattr(settings, "battle_claim_midrun_min_matches", 0) or 0)
             if override > 0:
                 min_matches = override
-            if claim_ok and min_matches > 0 and cycles_total >= min_matches:
+            if claim_ok and min_matches > 0 and max(cycles_total, self._shared_matches_base + cycles_total) >= min_matches:
                 return True
         if ctx is not None:
             if (self._can_run_weekly_cap(ctx, settings)
@@ -1798,7 +1827,8 @@ class JournalTask(AutomationTask):
         rounds_today = getattr(getattr(runtime, "quota", None), "rounds_today", None)
         if rounds_today is None:
             rounds_today = self.cycles
-        if int(rounds_today or 0) < min_matches:
+        total_today = max(int(rounds_today or 0), self._sync_shared_matches(ctx, self.cycles))
+        if total_today < min_matches:
             return
         try:
             runner = LoginRoutineRunner(ctx, control, time.monotonic() + 90)

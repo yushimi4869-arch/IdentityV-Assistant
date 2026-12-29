@@ -510,10 +510,16 @@ def test_runtime_say_on_main_thread_redirects_stdout_to_stderr(capsys) -> None:
     assert "journal 结束：completed" in captured.err
 
 
-def test_journal_post_3_match_hook_respects_match_threshold(monkeypatch) -> None:
+def test_journal_post_3_match_hook_respects_match_threshold(monkeypatch, tmp_path) -> None:
     import tasks.journal_task as journal_module
+    from tasks.login_routine import LoginRoutineState
 
     calls: list[bool] = []
+    monkeypatch.setattr(
+        journal_module.LoginRoutineState,
+        "load",
+        classmethod(lambda cls: LoginRoutineState(tmp_path / "state.json")),
+    )
 
     class FakeBattleRunner:
         def __init__(self, _ctx, _control, _deadline) -> None:
@@ -526,6 +532,9 @@ def test_journal_post_3_match_hook_respects_match_threshold(monkeypatch) -> None
     monkeypatch.setattr(journal_module, "LoginRoutineRunner", FakeBattleRunner)
 
     async def exercise(cycles_per_tick: int, finishes_after: int):
+        state_file = tmp_path / "state.json"
+        if state_file.exists():
+            state_file.unlink()
         ctx = FakeContext(journal={"loop": 0})
         runtime = RecordingRuntime(
             ctx,
@@ -745,6 +754,13 @@ def test_midrun_sell_and_claim_keep_control_resumed_and_hold_fsm(monkeypatch) ->
 
     monkeypatch.setattr(journal_module, "ChapterSellRunner", HoldCheckingSellRunner)
     monkeypatch.setattr(journal_module, "LoginRoutineRunner", HoldCheckingBattleRunner)
+    monkeypatch.setattr(
+        journal_module.LoginRoutineState,
+        "load",
+        classmethod(lambda cls: journal_module.LoginRoutineState(
+            __import__("pathlib").Path(__import__("tempfile").gettempdir()) / "iva_test_hold_state.json"
+        )),
+    )
 
     ctx = FakeContext(journal={
         "loop": 3,

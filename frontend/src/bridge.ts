@@ -85,6 +85,7 @@ export const bridge = {
   launchGame: (executablePath: string) => invoke<void>("launch_game", { executablePath }),
   checkIdvLoginConflict: () => invoke<IdvLoginConflict>("check_idv_login_conflict"),
   clearIdvLoginOccupancy: () => invoke<string>("clear_idv_login_occupancy"),
+  openIdvLoginGui: () => invoke<void>("open_idv_login_gui"),
   listLoginAccounts: () => invoke<LoginAccountList>("list_login_accounts"),
   selectLoginAccount: (uuid: string, name: string) => invoke<void>("select_login_account", { uuid, name }),
   clearLoginAccountDefault: () => invoke<void>("clear_login_account_default"),

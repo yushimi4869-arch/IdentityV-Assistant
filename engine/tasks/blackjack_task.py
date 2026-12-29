@@ -12,6 +12,7 @@ from core.models import CoordinateSpace, Point, Rect
 from input.mouse_path import curved_route, route_duration
 from input.windows_sendinput import ForegroundLostError, WindowsSendInput
 from tasks.base import AutomationTask, TaskControl, await_with_workers, cancel_tasks
+from tasks.login_routine import maybe_claim_daily_battle_rewards
 from tasks.mode_entry import ensure_mode_entry
 from vision.blackjack_detector import BlackjackDetector, MARKS
 from vision.home_detector import detect_home_book
@@ -82,6 +83,7 @@ class BlackjackTask(AutomationTask):
                     continue
                 self.cycles += 1
                 await self._progress(ctx, "cycle_complete")
+                await maybe_claim_daily_battle_rewards(ctx, control, source="blackjack", return_home=True)
                 if not ctx.config.automation.blackjack_infinite_loop:
                     return TaskFinishReason.COMPLETED
         except _Stopped:

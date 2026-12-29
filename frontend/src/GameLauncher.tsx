@@ -156,6 +156,7 @@ export default function GameLauncher({ language, appSettings, onAppSettingsChang
   const [cleaning, setCleaning] = useState(false);
   const [conflictDetail, setConflictDetail] = useState<string | null>(null);
   const [configuring, setConfiguring] = useState(false);
+  const [openingNativeGui, setOpeningNativeGui] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [setup, setSetup] = useState(false);
   const [setupVisible, setSetupVisible] = useState(false);
@@ -534,6 +535,20 @@ export default function GameLauncher({ language, appSettings, onAppSettingsChang
       setConfiguring(false); unlisten?.(); setUpdatePhase("idle"); setUpdateProgress(null); setCancelling(false);
     }
   };
+  const openNativeIdvLoginGui = async () => {
+    setOpeningNativeGui(true);
+    setLaunchError("");
+    try {
+      await bridge.openIdvLoginGui();
+      const message = zh ? "已打开原生 IDV-LOGIN 图形界面；使用完毕并退出后再启动助手代理。" : "Opened native IDV-LOGIN GUI; close it before starting the built-in proxy.";
+      setAccountNotice(message);
+      onLog(message);
+    } catch (error) {
+      setLaunchError(String(error));
+    } finally {
+      setOpeningNativeGui(false);
+    }
+  };
   const chooseComponent = async () => {
     setChoosing(true);
     setLaunchError("");
@@ -742,6 +757,9 @@ export default function GameLauncher({ language, appSettings, onAppSettingsChang
           <div className="launcher-row">
             <div className="launcher-row-copy"><span className="launcher-row-title">{zh ? "登录组件" : "Login component"}</span><span className="launcher-row-hint">{componentName || (zh ? "尚未配置" : "Not configured")}</span></div>
             <div className="launcher-row-control">
+              <button type="button" disabled={choosing || busy || openingNativeGui || !status?.component_path}
+                title={status?.phase === "ready" ? (zh ? "内置代理运行中，重启助手后可打开原生界面" : "Stop the built-in proxy first to open native GUI") : undefined}
+                onClick={() => void openNativeIdvLoginGui()}>{openingNativeGui ? (zh ? "正在打开…" : "Opening…") : (zh ? "打开原生界面" : "Native GUI")}</button>
               <button ref={setupTrigger} disabled={choosing || busy} onClick={() => setSetup((open) => !open)} aria-expanded={setup}>{zh ? "配置" : "Configure"}</button>
             </div>
           </div>
@@ -762,7 +780,7 @@ export default function GameLauncher({ language, appSettings, onAppSettingsChang
         <div className="launcher-setup-path" title={status?.component_path || undefined}>{status?.component_path || (zh ? "尚未设置" : "Not configured")}</div>
         <div className="launcher-setup-buttons"><button disabled={choosing || busy || status?.phase === "ready"} onClick={() => void chooseComponent()}>{zh ? "选择登录组件" : "Choose component"}</button><button disabled={choosing || busy || status?.phase === "ready"} onClick={() => void configureComponent(true)}>{zh ? "官方下载" : "Official download"}</button><button disabled={choosing || busy || status?.phase === "ready"} onClick={() => void configureComponent(false)}>{zh ? "自动配置" : "Auto configure"}</button></div>
         <p className="launcher-setup-note" title={zh ? "自动配置扫描已有组件；官方下载按所选源安装到助手目录。也可选择包含“点我启动工具.bat”的文件夹。退出助手仅关闭自有代理，保留游戏。" : "Scan an existing component or download to the assistant directory using the selected source. You can also select its startup BAT folder. Quitting closes only the owned proxy and keeps the game open."}>{zh ? "自动扫描或按所选源下载配置。组件需安装证书，首次使用需本人登录。" : "Scan or download using your selected source. Certificate installation and first sign-in are required."}</p>
-        <div className="launcher-setup-buttons"><button disabled={busy || !status?.component_path} onClick={() => void checkUpdates(false)}>{zh ? "检查组件更新" : "Check component updates"}</button></div>
+        <div className="launcher-setup-buttons"><button disabled={busy || !status?.component_path} onClick={() => void checkUpdates(false)}>{zh ? "检查组件更新" : "Check component updates"}</button><button type="button" disabled={choosing || busy || openingNativeGui || !status?.component_path} onClick={() => void openNativeIdvLoginGui()}>{zh ? "打开原生 IDV-LOGIN" : "Open native IDV-LOGIN"}</button></div>
       </section>}
       <LauncherNotice message={heroError || gameError || launchError || statusError || checkWarning || (!busy && status?.message) || ""} language={language} />
       <div className="launcher-actions">

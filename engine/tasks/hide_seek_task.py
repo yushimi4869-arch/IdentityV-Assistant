@@ -10,6 +10,7 @@ from core.enums import TaskFinishReason
 from input.windows_sendinput import ForegroundLostError, WindowsSendInput
 from tasks.base import TaskControl, await_with_workers
 from tasks.blackjack_task import BlackjackTask, _Stopped, _WindowLost, _WindowRecoveryTimeout
+from tasks.login_routine import maybe_claim_daily_battle_rewards
 from vision.blackjack_detector import BlackjackDetector
 from vision.hide_seek_detector import HideSeekDetector
 from vision.home_detector import detect_home_book
@@ -62,6 +63,7 @@ class HideSeekTask(BlackjackTask):
                     continue
                 self.cycles += 1
                 await self._progress(ctx, "cycle_complete")
+                await maybe_claim_daily_battle_rewards(ctx, control, source=self.task_id, return_home=True)
                 if not self._infinite(ctx):
                     return TaskFinishReason.COMPLETED
         except _Stopped:

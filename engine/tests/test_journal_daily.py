@@ -278,24 +278,90 @@ def test_journal_checkin_already_popup_marks_skipped(tmp_path: Path) -> None:
     assert state.get("acc-1", "journal_checkin") == "skipped_already"
 
 
-def test_journal_rewards_scaffold_claims_and_persists_once_per_day(tmp_path: Path) -> None:
-    screens = [
-        {"texts": [("任务奖励", (220, 200, 90, 40)), ("开始推演", (1594, 1033, 147, 39))]},
-        {"texts": [("全部领取", (900, 600, 120, 48))]},
-        {"texts": [("已领取", (900, 600, 120, 48))]},
-        _LOBBY,
-    ]
-    ui = _FakeDailyUi(screens)
+def _red_img(boxes: list[tuple[int, int, int, int]]) -> np.ndarray:
+    img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    for x0, y0, x1, y1 in boxes:
+        img[y0:y1, x0:x1] = (40, 40, 220)  # BGR bright red dot
+    return img
+
+
+class _FakeRedDotUi(_FakeDailyUi):
+    async def read(self):
+        cur = self._current()
+        items = [OcrResult(txt, 0.96, Rect(*box)) for txt, box in cur.get("texts", [])]
+        snap = build_snapshot(items)
+        img = _red_img(cur.get("reds", [])) if cur.get("reds") else _green_image(cur.get("greens", []))
+        return SimpleNamespace(image=img, text=snap)
+
+
+def test_journal_rewards_red_dot_submit_claim_confirm_and_persist(tmp_path: Path) -> None:
+    lobby_dot = {
+        "texts": [("开始推演", (1594, 1033, 147, 39)), ("活动", (1808, 370, 59, 34))],
+        "reds": [(1850, 305, 1872, 327)],
+    }
+    act_dot = {
+        "texts": [("精彩活动", (16, 232, 152, 41)), ("每日签到", (17, 365, 147, 41)), ("每日任务", (16, 496, 151, 45))],
+        "reds": [(166, 490, 184, 508)],
+    }
+    submit_page = {
+        "texts": [
+            ("圣诞每日任务（3选1）", (817, 4, 436, 50)),
+            ("提交物品", (1472, 709, 133, 46)),
+            ("领取奖励", (1575, 939, 149, 41)),
+            ("暂未提交物品", (875, 1017, 175, 33)),
+        ],
+    }
+    ready_page = {
+        "texts": [("已完成", (1488, 708, 105, 48)), ("领取奖励", (1575, 939, 148, 41))],
+    }
+    memory_popup = {
+        "texts": [("获得新记忆", (818, 230, 287, 61)), ("确认记录", (891, 944, 143, 41))],
+    }
+    claimed_page = {
+        "texts": [("每日任务", (16, 496, 151, 45)), ("已领取", (1575, 939, 120, 41))],
+    }
+    ui = _FakeRedDotUi([lobby_dot, act_dot, submit_page, ready_page, memory_popup, claimed_page, _LOBBY])
     state_path = tmp_path / "state.json"
     cfg = JournalDailyConfig(checkin_enabled=False, rewards_enabled=True)
     first = asyncio.run(_runner(ui, tmp_path, cfg=cfg, state=LoginRoutineState(state_path)).run())
-    assert len(first) == 1 and first[0].status == "done"
-    assert [a for a, _ in ui.clicks] == ["journal_rewards_open", "journal_rewards_claim"]
-    ui2 = _FakeDailyUi(screens)
+    assert len(first) == 1 and first[0].status == "done", first
+    assert [a for a, _ in ui.clicks] == [
+        "journal_rewards_open_activity",
+        "journal_rewards_open_task",
+        "journal_rewards_submit",
+        "journal_rewards_claim",
+        "journal_rewards_confirm",
+    ]
+    assert ui.refs and ui.refs[-1] == (journal_daily.BACK_ARROW_POINT, "journal_daily_back_1")
+    ui2 = _FakeRedDotUi([lobby_dot])
     reloaded = LoginRoutineState(state_path, json.loads(state_path.read_text(encoding="utf-8")))
     second = asyncio.run(_runner(ui2, tmp_path, cfg=cfg, state=reloaded).run())
-    assert second[0].status == "done"
+    assert second[0].status == "done" and "今日已完成" in second[0].message
     assert ui2.clicks == []
+
+
+def test_journal_rewards_skips_when_no_red_dot_without_persisting(tmp_path: Path) -> None:
+    ui = _FakeRedDotUi([_LOBBY])
+    state = LoginRoutineState(tmp_path / "state.json")
+    cfg = JournalDailyConfig(checkin_enabled=False, rewards_enabled=True)
+    res = asyncio.run(_runner(ui, tmp_path, cfg=cfg, state=state).run())
+    assert res[0].status == "skipped" and "无红点" in res[0].message
+    assert ui.clicks == [] and ui.refs == []
+    assert state.get("acc-1", "journal_rewards") is None
+
+
+def test_journal_rewards_skips_when_activity_task_has_no_red_dot(tmp_path: Path) -> None:
+    lobby_dot = {
+        "texts": [("开始推演", (1594, 1033, 147, 39)), ("活动", (1808, 370, 59, 34))],
+        "reds": [(1850, 305, 1872, 327)],
+    }
+    ui = _FakeRedDotUi([lobby_dot, _ACTIVITY, _LOBBY])
+    state = LoginRoutineState(tmp_path / "state.json")
+    cfg = JournalDailyConfig(checkin_enabled=False, rewards_enabled=True)
+    res = asyncio.run(_runner(ui, tmp_path, cfg=cfg, state=state).run())
+    assert res[0].status == "skipped" and "每日任务" in res[0].message
+    assert [a for a, _ in ui.clicks] == ["journal_rewards_open_activity"]
+    assert state.get("acc-1", "journal_rewards") is None
 
 
 def test_journal_daily_unavailable_entry_never_blind_clicks(tmp_path: Path) -> None:
@@ -305,8 +371,8 @@ def test_journal_daily_unavailable_entry_never_blind_clicks(tmp_path: Path) -> N
     cfg = JournalDailyConfig(checkin_enabled=True, rewards_enabled=True)
     res = asyncio.run(_runner(ui, tmp_path, cfg=cfg, state=state).run())
     # 签到：大厅锚点在 → 活动入口 OCR 缺失时用标定坐标点一次，活动页未加载即止；
-    # 奖励：OCR 未识别到入口 → unavailable，不做任何点击。
-    assert [r.status for r in res] == ["failed", "unavailable"]
+    # 奖励：无红点 → skipped，不做任何点击。
+    assert [r.status for r in res] == ["failed", "skipped"]
     assert [a for _, a in ui.clicks] == []
     assert [a for _, a in ui.refs] == ["journal_checkin_open_activity_point"]
     assert state.get("acc-1", "journal_checkin") is None

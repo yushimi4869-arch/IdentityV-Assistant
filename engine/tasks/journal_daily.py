@@ -29,8 +29,10 @@ LOBBY_ACTIVITY_RECT = (0.88, 0.30, 0.12, 0.12)
 LOBBY_ACTIVITY_POINT = Point(1836.0, 387.0)
 ACTIVITY_DAILY_RECT = (0.0, 0.30, 0.13, 0.12)
 ACTIVITY_DAILY_POINT = Point(89.0, 386.0)
+ACTIVITY_TASK_RECT = (0.0, 0.42, 0.13, 0.14)
+ACTIVITY_TASK_POINT = Point(89.0, 496.0)
 CONFIRM_RECORD_POINT = Point(961.0, 966.0)
-# 加页手记大厅子页（活动 / 日历）左上角返回箭头；子页忽略 ESC，只认这个按钮
+# 加页手记大厅子页（活动 / 日历 / 每日任务）左上角返回箭头；子页忽略 ESC，只认这个按钮
 BACK_ARROW_POINT = Point(46.0, 80.0)
 
 JOURNAL_LOBBY_ANCHORS = ("开始推演",)
@@ -39,9 +41,13 @@ CALENDAR_ANCHORS = ("每日打卡", "已过期", "MON")
 CHECKIN_POPUP_LABELS = ("确认记录", "获得新记忆")
 CHECKIN_ALREADY_POPUP_LABELS = ("今日已签", "已签到", "已经签到", "已领取")
 
-# ---- 「任务/里程碑奖励」旧 OCR 脚手架（journal_rewards） ----
-JOURNAL_REWARD_ENTRIES = ("任务奖励", "里程碑", "活动奖励", "奖励", "任务")
-CLAIM_LABELS = ("全部领取", "一键领取", "领取全部", "确认领取", "立即签到", "签到", "领取")
+# ---- 「每日任务」红点检测 ROI（1920×1080 客户区归一化 l, t, r, b，2026-12-29 实测） ----
+# 1924×1126 截图减去约 44px 顶部边框：大厅「活动」红点 256 px，活动页「每日任务」红点 88 px。
+LOBBY_ACTIVITY_RED_DOT_RECT = (0.93, 0.25, 0.995, 0.35)
+ACTIVITY_TASK_RED_DOT_RECT = (0.075, 0.43, 0.135, 0.52)
+RED_DOT_MIN_PIXELS = 25
+DAILY_TASK_PAGE_ANCHORS = ("每日任务", "提交物品", "领取奖励", "已领取", "暂未提交物品", "圣诞每日任务")
+CLAIM_LABELS = ("领取奖励", "全部领取", "一键领取", "领取全部", "确认领取", "立即签到", "签到", "领取")
 ALREADY_CLAIMED_LABELS = ("已领取", "今日已签", "已签到", "已完成")
 
 # ---- 每日签到日历（1920×1080 客户区，2026-12 样本实测） ----
@@ -157,7 +163,7 @@ class JournalDailyRoutine:
         if self.cfg.rewards_enabled:
             results.append(await self._run_once(
                 "journal_rewards",
-                lambda name: self._run_claim_panel(name, JOURNAL_REWARD_ENTRIES),
+                self._run_journal_rewards,
             ))
         return results
 
@@ -384,7 +390,105 @@ class JournalDailyRoutine:
         mask = (g > r + 18) & (g > b + 25) & (g > 60)
         return int(mask.sum()) >= GREEN_MIN_PIXELS
 
-    # ------------------------------------------------ 奖励领取（OCR 脚手架）
+    # ------------------------------------ 每日任务红点奖励领取（2026-12-29 标定）
+    @staticmethod
+    def _has_red_dot(
+        frame: Any,
+        roi: tuple[float, float, float, float],
+        *,
+        min_pixels: int = RED_DOT_MIN_PIXELS,
+    ) -> bool:
+        img = getattr(frame, "image", None)
+        if img is None or len(getattr(img, "shape", ())) < 3:
+            return False
+        try:
+            import numpy as np
+        except Exception:
+            return False
+        img_h, img_w = int(img.shape[0]), int(img.shape[1])
+        if img_w <= 0 or img_h <= 0:
+            return False
+        x0 = max(0, int(round(roi[0] * img_w)))
+        y0 = max(0, int(round(roi[1] * img_h)))
+        x1 = min(img_w, int(round(roi[2] * img_w)))
+        y1 = min(img_h, int(round(roi[3] * img_h)))
+        crop = img[y0:y1, x0:x1]
+        if getattr(crop, "size", 0) == 0:
+            return False
+        c = crop[..., :3].astype(np.int32)
+        b, g, r = c[..., 0], c[..., 1], c[..., 2]
+        mask = (r > 140) & (r - g > 60) & (r - b > 60)
+        return int(mask.sum()) >= min_pixels
+
+    async def _run_journal_rewards(self, name: str) -> RoutineResult:
+        frame = await self.ui.read()
+        if frame is None:
+            return RoutineResult(name, "failed", "游戏窗口不可用")
+        if not frame.text.has(*JOURNAL_LOBBY_ANCHORS, min_confidence=0.55):
+            return RoutineResult(name, "unavailable", "未识别到加页手记大厅「开始推演」")
+        if not self._has_red_dot(frame, LOBBY_ACTIVITY_RED_DOT_RECT):
+            return RoutineResult(name, "skipped", "大厅「活动」无红点，跳过")
+        self._dirty = True
+        opened = await self.ui.click_text(
+            "活动", action="journal_rewards_open_activity",
+            rect=LOBBY_ACTIVITY_RECT, min_confidence=0.6,
+        )
+        if not opened:
+            opened = await self.ui.click_reference(LOBBY_ACTIVITY_POINT, "journal_rewards_open_activity_point")
+        if not opened:
+            return RoutineResult(name, "failed", "大厅「活动」入口点击失败")
+        frame = await self.ui.wait_for(*ACTIVITY_PAGE_ANCHORS, timeout=6.0)
+        if frame is None:
+            return RoutineResult(name, "failed", "活动页未加载")
+        if not self._has_red_dot(frame, ACTIVITY_TASK_RED_DOT_RECT):
+            return RoutineResult(name, "skipped", "活动页「每日任务」无红点，跳过")
+        opened = await self.ui.click_text(
+            "每日任务", action="journal_rewards_open_task",
+            rect=ACTIVITY_TASK_RECT, min_confidence=0.6,
+        )
+        if not opened:
+            opened = await self.ui.click_reference(ACTIVITY_TASK_POINT, "journal_rewards_open_task_point")
+        if not opened:
+            return RoutineResult(name, "failed", "「每日任务」入口点击失败")
+        panel = await self.ui.wait_for(*DAILY_TASK_PAGE_ANCHORS, timeout=6.0)
+        if panel is None:
+            return RoutineResult(name, "unavailable", "每日任务页未加载")
+        if panel.text.has("已领取", min_confidence=0.55) and not panel.text.has(
+            "提交物品", "领取奖励", min_confidence=0.55
+        ):
+            return RoutineResult(name, "skipped_already", "今日每日任务奖励已领取")
+        submitted = False
+        if panel.text.has("提交物品", min_confidence=0.55):
+            if await self.ui.click_text("提交物品", action="journal_rewards_submit", min_confidence=0.55):
+                submitted = True
+                await self.ui.sleep(0.8)
+                panel = await self.ui.wait_for(
+                    "已完成", "领取奖励", "获得新记忆", "确认记录", timeout=6.0
+                ) or await self.ui.read()
+        if panel is None:
+            return RoutineResult(name, "failed", "每日任务页状态丢失")
+        if panel.text.has("暂未提交物品", min_confidence=0.55) and not submitted:
+            return RoutineResult(name, "skipped", "每日任务物资不足，暂未提交物品")
+        if panel.text.has("领取奖励", min_confidence=0.55) and not panel.text.has("已领取", min_confidence=0.55):
+            if not await self.ui.click_text("领取奖励", action="journal_rewards_claim", min_confidence=0.55):
+                return RoutineResult(name, "failed", "「领取奖励」按钮点击失败")
+            await self.ui.sleep(0.8)
+        popup = await self.ui.wait_for("确认记录", "获得新记忆", "已领取", timeout=5.0)
+        if popup is not None and popup.text.has("确认记录", "获得新记忆", min_confidence=0.55):
+            confirmed = await self.ui.click_text("确认记录", action="journal_rewards_confirm", min_confidence=0.55)
+            if not confirmed:
+                confirmed = await self.ui.click_reference(CONFIRM_RECORD_POINT, "journal_rewards_confirm_point")
+            if not confirmed:
+                return RoutineResult(name, "failed", "「确认记录」按钮点击失败")
+            await self.ui.sleep(0.6)
+        for _ in range(3):
+            after = await self.ui.read()
+            if after is not None and after.text.has("已领取", min_confidence=0.55):
+                return RoutineResult(name, "done", "每日任务奖励已领取并确认")
+            await self.ui.sleep(0.5)
+        return RoutineResult(name, "failed", "未复核到每日任务奖励「已领取」状态")
+
+    # ------------------------------------------------ 奖励领取（保留兼容函数）
     async def _run_claim_panel(self, name: str, entries: tuple[str, ...]) -> RoutineResult:
         frame = await self.ui.read()
         if frame is None:

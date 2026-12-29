@@ -647,6 +647,55 @@ class LoginLobbyTask(AutomationTask):
             return Point(960, 955), "dismiss_journal_settle"
         raise ValueError(f"unsupported login stage: {stage}")
 
+    @staticmethod
+    def _account_match_candidates(name: str, uuid: str = "") -> tuple[list[str], bool]:
+        """Return ordered OCR match tokens and whether the target is an OPPO account."""
+        import re
+
+        raw_name = (name or "").strip()
+        raw_uuid = (uuid or "").strip()
+        combined = f"{raw_name} {raw_uuid}".lower()
+        is_oppo = "oppo" in combined
+        candidates: list[str] = []
+
+        def _add(token: str) -> None:
+            cleaned = token.strip()
+            if len(cleaned) >= 2 and cleaned not in candidates:
+                candidates.append(cleaned)
+
+        if raw_name:
+            _add(raw_name)
+            stripped = re.sub(
+                r"^(?:oppo|官服|官方|网易|netease|渠道服?|ios|安卓|android|pc|b站|bilibili|huawei|华为|xiaomi|小米|vivo)\s*[-_:·|/]?\s*",
+                "",
+                raw_name,
+                flags=re.IGNORECASE,
+            ).strip()
+            if stripped:
+                _add(stripped)
+            if "@" in stripped:
+                _add(stripped.split("@", 1)[0])
+            for part in re.split(r"[\s·|/]+", stripped):
+                if len(part) >= 3:
+                    _add(part)
+        if raw_uuid:
+            ignore = {"idv", "phone", "default", "account", "user", "login", "netease", "oppo", "android", "ios"}
+            for part in re.split(r"[-_:\s]+", raw_uuid):
+                if len(part) >= 4 and part.lower() not in ignore:
+                    _add(part)
+        if is_oppo:
+            _add("OPPO")
+        return candidates, is_oppo
+
+    @classmethod
+    def _find_account_match(cls, text: Any, name: str, uuid: str = "", *, min_confidence: float = 0.4):
+        candidates, _is_oppo = cls._account_match_candidates(name, uuid)
+        for token in candidates:
+            match = text.find(token, min_confidence=min_confidence)
+            if match is not None:
+                return match
+        return None
+
     async def _ensure_selected_account(
         self,
         ctx: AutomationContext,
@@ -660,18 +709,81 @@ class LoginLobbyTask(AutomationTask):
         so verify and select the requested name here as a fallback.
         """
         name = (ctx.config.automation.login_account_name or "").strip()
-        if not name:
+        uuid = (getattr(ctx.config.automation, "login_account_uuid", "") or "").strip()
+        if not name and not uuid:
             return
+        candidates, _is_oppo = self._account_match_candidates(name, uuid)
+        label = name or uuid
         if self._account_screen_point is not None:
-            # The account dialog is outside the game client. The desktop OCR
-            # pass already saw the persisted OPPO account; there is no client
-            # row to click, and the popup's entry button is handled below.
+            # The account dialog is a separate native top-level popup outside
+            # the game client. Verify the displayed account before short-circuiting.
+            full = self._capture_screen(ctx, deadline)
+            if full is None:
+                return
+            full_text = self._read_text(full.image)
+            if self._find_account_match(full_text, name, uuid, min_confidence=0.45) is not None:
+                return
+            await ctx.emit(
+                "log",
+                level="info",
+                source="login_account",
+                message=f"桌面弹窗当前账号与目标「{label}」不符，尝试打开下拉切换",
+                data={"important": True},
+            )
+            self._save_account_debug(full, "popup_mismatch")
+            row_match = (
+                full_text.find("OPPO", min_confidence=0.35)
+                or full_text.find("切换账号", min_confidence=0.35)
+                or full_text.find("使用其他账号登录", min_confidence=0.35)
+                or full_text.find("其他账号", min_confidence=0.35)
+            )
+            if row_match is None:
+                return
+            window = ctx.window.find_window()
+            click_pt = (
+                self._ocr_base_point(
+                    full,
+                    row_match.result.bbox,
+                    origin=(window.client_rect.left, window.client_rect.top),
+                    source_size=(window.client_rect.width, window.client_rect.height),
+                )
+                if window is not None
+                else Point(
+                    round(row_match.result.bbox.left + row_match.result.bbox.width / 2),
+                    round(row_match.result.bbox.top + row_match.result.bbox.height / 2),
+                )
+            )
+            await self._tap(ctx, control, deadline, "account_login", click_pt, "open_account_dropdown")
+            await self._random_delay(ctx, control, 400, 0, deadline)
+            after_full = self._capture_screen(ctx, deadline)
+            if after_full is None:
+                return
+            self._save_account_debug(after_full, "popup_after")
+            after_text = self._read_text(after_full.image)
+            match = self._find_account_match(after_text, name, uuid, min_confidence=0.35)
+            if match is not None and window is not None:
+                point = self._ocr_base_point(
+                    after_full,
+                    match.result.bbox,
+                    origin=(window.client_rect.left, window.client_rect.top),
+                    source_size=(window.client_rect.width, window.client_rect.height),
+                )
+                await self._tap(ctx, control, deadline, "account_login", point, "select_login_account")
+                await self._random_delay(ctx, control, 400, 0, deadline)
+            else:
+                await ctx.emit(
+                    "log",
+                    level="warning",
+                    source="login_account",
+                    message=f"未在桌面账号下拉列表中找到目标账号: {label}（候选项: {candidates}）",
+                    data={"important": True},
+                )
             return
         frame = self._capture_frame(ctx, deadline)
         if frame is None:
             return
         text = self._read_text(frame.image)
-        if text.find(name, min_confidence=0.5) is not None:
+        if self._find_account_match(text, name, uuid, min_confidence=0.5) is not None:
             return
         self._save_account_debug(frame, "before")
         # The account row is a dropdown; its y depends on the dialog layout.
@@ -691,16 +803,12 @@ class LoginLobbyTask(AutomationTask):
                 continue
             self._save_account_debug(frame, "after")
             text = self._read_text(frame.image)
-            match = text.find(name, min_confidence=0.4)
-            if match is None:
-                match = text.find("OPPO", min_confidence=0.4)
+            match = self._find_account_match(text, name, uuid, min_confidence=0.4)
             if match is not None:
                 break
         else:
             match = None
-        match = text.find(name, min_confidence=0.4)
-        if match is None:
-            match = text.find("OPPO", min_confidence=0.4)
+        match = self._find_account_match(text, name, uuid, min_confidence=0.4)
         if match is None:
             # Last resort: open the official "使用其他账号登录" entry, which
             # lists saved channel accounts even if the small dropdown missed.
@@ -721,9 +829,7 @@ class LoginLobbyTask(AutomationTask):
                 if frame is not None:
                     self._save_account_debug(frame, "other")
                     text = self._read_text(frame.image)
-                    match = text.find(name, min_confidence=0.4)
-                    if match is None:
-                        match = text.find("OPPO", min_confidence=0.4)
+                    match = self._find_account_match(text, name, uuid, min_confidence=0.4)
         window = ctx.window.find_window()
         if match is None and window is not None:
             # The channel menu can be a separate native popup outside the
@@ -739,9 +845,7 @@ class LoginLobbyTask(AutomationTask):
                     message=f"全屏账号下拉识别: {full_text.text}",
                     data={"important": True},
                 )
-                match = full_text.find(name, min_confidence=0.35)
-                if match is None:
-                    match = full_text.find("OPPO", min_confidence=0.35)
+                match = self._find_account_match(full_text, name, uuid, min_confidence=0.35)
                 if match is not None:
                     client = window.client_rect
                     point = self._ocr_base_point(
@@ -758,9 +862,13 @@ class LoginLobbyTask(AutomationTask):
                     return
         await ctx.emit(
             "log",
-            level="info",
+            level="info" if match is not None else "warning",
             source="login_account",
-            message=f"账号下拉识别: {text.text}",
+            message=(
+                f"账号下拉识别: {text.text}"
+                if match is not None
+                else f"账号下拉未匹配到目标「{label}」（候选项: {candidates}），识别文本: {text.text}"
+            ),
             data={"important": True},
         )
         if match is not None:
