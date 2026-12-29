@@ -284,6 +284,7 @@ class JournalConfig(_ConfigModel):
     lobby_preset_check_enabled: StrictBool = True
     # ★ 2026-12-28 b68（D006 可回退）：达到推理之径本周积分上限（如 42000/42000）后自动停止。
     weekly_cap_stop_enabled: StrictBool = False
+    weekly_cap_check_every_n: Annotated[StrictInt, Field(ge=1, le=20)] = 5
     # ★ 2026-12-21：加页手记大厅「活动 → 每日签到」确定性流程（大厅右侧活动→左栏每日签到→
     #   日历今日格子→确认记录），默认开启；置 False 即回退为完全不签到（D006）。
     journal_checkin: StrictBool = True

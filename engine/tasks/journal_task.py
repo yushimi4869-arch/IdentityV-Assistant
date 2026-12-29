@@ -114,6 +114,7 @@ _DEFAULT_JOURNAL = {
     "journal_rewards": False,
     "lobby_preset_check_enabled": True,
     "weekly_cap_stop_enabled": False,
+    "weekly_cap_check_every_n": 5,
     "cross_midnight_daily_refresh_enabled": True,
     "nightingale_emergency_enabled": True,
 }
@@ -247,6 +248,8 @@ class JournalSettings:
     lobby_preset_check_enabled: bool = True
     # 2026-12-28 b68（D006 可回退）：达到推理之径本周积分上限后自动停止。
     weekly_cap_stop_enabled: bool = False
+    # 2026-12-29 b77（提速）：未逼近上限时每 N 局抽检一次周上限（剩余<2000自动每局查；设为1即旧行为）。
+    weekly_cap_check_every_n: int = 5
 
     @classmethod
     def from_config(cls, config: EngineConfig) -> "JournalSettings":
@@ -303,6 +306,8 @@ class JournalSettings:
             lobby_preset_check_enabled=bool(
                 raw.get("lobby_preset_check_enabled", True)),
             weekly_cap_stop_enabled=weekly_cap_stop_enabled,
+            weekly_cap_check_every_n=_integer(
+                raw.get("weekly_cap_check_every_n"), 5, 1, 20),
         )
 
 
@@ -1289,6 +1294,19 @@ class JournalTask(AutomationTask):
         self._cycle_resume_event.set()
         self._cycle_done_for = 0
 
+    def _should_check_weekly_cap_now(self, ctx: AutomationContext, settings: JournalSettings, cycles_total: int) -> bool:
+        if not self._can_run_weekly_cap(ctx, settings):
+            return False
+        if cycles_total <= self._last_weekly_cap_cycles:
+            return False
+        every_n = max(1, int(getattr(settings, "weekly_cap_check_every_n", 5) or 1))
+        if every_n <= 1:
+            return True
+        cur, lim = self._last_weekly_cap_info
+        if cur is not None and lim is not None and (lim - cur) <= 2000:
+            return True
+        return (cycles_total - self._last_weekly_cap_cycles) >= every_n
+
     def _can_run_weekly_cap(self, ctx: AutomationContext, settings: JournalSettings) -> bool:
         if not bool(getattr(settings, "weekly_cap_stop_enabled", False)):
             return False
@@ -1657,8 +1675,7 @@ class JournalTask(AutomationTask):
                 not_at_loop_end = not (settings.loop > 0 and cycles_now >= settings.loop)
                 need_weekly_cap = bool(
                     not_at_loop_end
-                    and self._can_run_weekly_cap(ctx, settings)
-                    and cycles_now > self._last_weekly_cap_cycles
+                    and self._should_check_weekly_cap_now(ctx, settings, cycles_now)
                 )
                 need_preset = bool(
                     not_at_loop_end
@@ -1827,8 +1844,7 @@ class JournalTask(AutomationTask):
                 and date.today().isoformat() != self._active_date
             ):
                 return True
-            if (self._can_run_weekly_cap(ctx, settings)
-                    and cycles_total > self._last_weekly_cap_cycles):
+            if self._should_check_weekly_cap_now(ctx, settings, cycles_total):
                 return True
             if (self._can_run_preset_check(ctx, settings)
                     and cycles_total > self._last_preset_cycles):

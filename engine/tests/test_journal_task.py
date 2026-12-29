@@ -813,7 +813,7 @@ def test_weekly_cap_stops_pre_round_and_mid_round_cleanly() -> None:
         async def check(self):
             return checks.pop(0)
 
-    ctx2 = FakeContext(journal={"loop": 5, "weekly_cap_stop_enabled": True})
+    ctx2 = FakeContext(journal={"loop": 5, "weekly_cap_stop_enabled": True, "weekly_cap_check_every_n": 1})
     ctrl2 = TaskControl()
     rt2 = RecordingRuntime(ctx2, JournalSettings.from_config(ctx2.config),
                            tick_delay=0.01, cycles_per_tick=1)
@@ -830,7 +830,7 @@ def test_weekly_cap_stops_pre_round_and_mid_round_cleanly() -> None:
 def test_weekly_cap_overrides_positive_loop_limit() -> None:
     from tasks.journal_weekly_cap import WeeklyCapResult
 
-    ctx = FakeContext(journal={"loop": 2, "weekly_cap_stop_enabled": True})
+    ctx = FakeContext(journal={"loop": 2, "weekly_cap_stop_enabled": True, "weekly_cap_check_every_n": 1})
     settings = JournalSettings.from_config(ctx.config)
     assert settings.loop == 0
     assert settings.weekly_cap_stop_enabled is True

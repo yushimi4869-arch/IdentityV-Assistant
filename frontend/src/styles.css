@@ -495,9 +495,10 @@ button:disabled,button.primary:disabled{opacity:1;color:var(--muted);background:
 .task-card{padding:var(--s-4) 0;background:transparent;border:0;border-radius:0}
 .task-block.is-dragging .task-card{opacity:.48}
 .task-block.is-drag-over{border-top:2px solid var(--accent)}
-.task-drag-handle{display:inline-flex;align-items:center;justify-content:center;width:20px;height:28px;color:var(--muted);cursor:grab;user-select:none;font-size:14px;line-height:1;letter-spacing:-2px;flex:none}
-.task-drag-handle:hover{color:var(--title)}
+.task-drag-handle{display:inline-flex;align-items:center;justify-content:center;width:22px;height:28px;padding:0;background:transparent;border:0;box-shadow:none;color:var(--muted);cursor:grab;user-select:none;touch-action:none;font-size:14px;line-height:1;letter-spacing:-2px;flex:none}
+.task-drag-handle:hover:not(:disabled){color:var(--title);background:transparent;transform:none;box-shadow:none}
 .task-drag-handle:active{cursor:grabbing}
+.task-drag-handle:disabled{opacity:.35;cursor:not-allowed}
 .task-card:hover{border-color:transparent}
 .task-card[data-enabled=true]{border-left-color:transparent}
 .task-editor.panel{padding:var(--s-4);margin-bottom:var(--s-4);background:var(--surface-raised);border:0;border-radius:var(--r-control)}

@@ -401,7 +401,7 @@ const translations = {
       journalCheckin: "加页手记每日签到（活动 → 每日签到）",
       journalWeeklyCapStop: "完成周上限",
       journalWeeklyCapStopHint: "达到推理之径本周积分上限（如 42000/42000）后自动停止；开启时忽略「连续完成轮数」",
-      journalRewards: "加页手记每日任务的领取",
+      journalRewards: "自动领取每日辞章任务提交奖励",
       journalNightingale: "夜莺保底提交（最后 60 秒）",
       journalNightingaleHint: "撤离剩余 ≤60 秒仍未回准备房提交时，按 Y 打开「提交辞章」保底送回价值最高的一件物品",
       overlayTitle: "实时日志依附",
@@ -784,7 +784,7 @@ const translations = {
       journalCheckin: "Journal daily check-in (Activity → Daily check-in)",
       journalWeeklyCapStop: "Stop at weekly cap",
       journalWeeklyCapStopHint: "Auto-stop when Logic Path weekly limit (e.g. 42000/42000) is reached; ignores the round limit while enabled",
-      journalRewards: "Journal daily task rewards",
+      journalRewards: "Auto-claim daily badge task submission reward",
       journalNightingale: "Nightingale emergency submit (last 60s)",
       journalNightingaleHint: "When ≤60s remain during evacuation, press Y to submit the highest-value item as a fallback",
       overlayTitle: "Live log overlay",
@@ -2416,6 +2416,8 @@ function Tasks({
   const [closingTask, setClosingTask] = useState<string | null>(null);
   const [dragTaskId, setDragTaskId] = useState<string | null>(null);
   const [dragOverTaskId, setDragOverTaskId] = useState<string | null>(null);
+  const taskListRef = useRef<HTMLDivElement>(null);
+  const dragOverRef = useRef<string | null>(null);
   const reorderTasks = (fromId: string, toId: string) => {
     if (!fromId || !toId || fromId === toId) return;
     onChange((current) => {
@@ -2429,6 +2431,47 @@ function Tasks({
       return next;
     });
   };
+  useEffect(() => {
+    if (!dragTaskId) return;
+    const onMove = (event: PointerEvent) => {
+      const list = taskListRef.current;
+      if (!list) return;
+      const blocks = Array.from(list.querySelectorAll<HTMLElement>("[data-task-id]"));
+      let target: string | null = null;
+      for (const el of blocks) {
+        const rect = el.getBoundingClientRect();
+        if (event.clientY >= rect.top && event.clientY <= rect.bottom) {
+          target = el.dataset.taskId ?? null;
+          break;
+        }
+      }
+      if (!target && blocks.length) {
+        const first = blocks[0].getBoundingClientRect();
+        const last = blocks[blocks.length - 1].getBoundingClientRect();
+        if (event.clientY < first.top) target = blocks[0].dataset.taskId ?? null;
+        else if (event.clientY > last.bottom) target = blocks[blocks.length - 1].dataset.taskId ?? null;
+      }
+      if (target && target !== dragOverRef.current) {
+        dragOverRef.current = target;
+        setDragOverTaskId(target);
+      }
+    };
+    const onUp = () => {
+      const toId = dragOverRef.current;
+      if (toId && toId !== dragTaskId) reorderTasks(dragTaskId, toId);
+      dragOverRef.current = null;
+      setDragTaskId(null);
+      setDragOverTaskId(null);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+  }, [dragTaskId]);
   useEffect(() => {
     if (!closingTask) return;
     const timer = window.setTimeout(() => setClosingTask(null),
@@ -2571,7 +2614,7 @@ function Tasks({
           {t.overlayToggle}
         </button></div>
       </div>
-      <div className="task-list">
+      <div className="task-list" ref={taskListRef}>
         {tasks.map((task) => {
           const loopKey = task.id === "blackjack"
             ? "blackjack_infinite_loop"
@@ -2597,39 +2640,23 @@ function Tasks({
             <div
               className={`task-block${dragTaskId === task.id ? " is-dragging" : ""}${dragOverTaskId === task.id && dragTaskId !== task.id ? " is-drag-over" : ""}`}
               key={task.id}
-              draggable={!hasActiveTask && editingTask !== task.id}
-              onDragStart={(event) => {
-                setDragTaskId(task.id);
-                event.dataTransfer.effectAllowed = "move";
-                event.dataTransfer.setData("text/plain", task.id);
-              }}
-              onDragOver={(event) => {
-                if (!dragTaskId || dragTaskId === task.id) return;
-                event.preventDefault();
-                event.dataTransfer.dropEffect = "move";
-                if (dragOverTaskId !== task.id) setDragOverTaskId(task.id);
-              }}
-              onDragLeave={() => {
-                if (dragOverTaskId === task.id) setDragOverTaskId(null);
-              }}
-              onDrop={(event) => {
-                event.preventDefault();
-                const fromId = dragTaskId || event.dataTransfer.getData("text/plain");
-                reorderTasks(fromId, task.id);
-                setDragTaskId(null);
-                setDragOverTaskId(null);
-              }}
-              onDragEnd={() => {
-                setDragTaskId(null);
-                setDragOverTaskId(null);
-              }}
+              data-task-id={task.id}
             >
             <article className="task-card" data-enabled={task.enabled}>
-              <span
+              <button
+                type="button"
                 className="task-drag-handle"
-                title={language === "zh-CN" ? "拖动调整任务顺序" : "Drag to reorder task"}
-                aria-hidden="true"
-              >⋮⋮</span>
+                disabled={hasActiveTask}
+                title={language === "zh-CN" ? "按住拖动调整任务顺序" : "Hold and drag to reorder"}
+                aria-label={language === "zh-CN" ? `拖动${name}` : `Drag ${name}`}
+                onPointerDown={(event) => {
+                  if (event.button !== 0 || hasActiveTask) return;
+                  event.preventDefault();
+                  dragOverRef.current = task.id;
+                  setDragTaskId(task.id);
+                  setDragOverTaskId(task.id);
+                }}
+              >⋮⋮</button>
               <label className="switch">
                 <input
                   type="checkbox"
