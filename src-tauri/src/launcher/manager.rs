@@ -615,21 +615,15 @@ impl Launcher {
                 "原生 IDV-LOGIN 似乎已在运行（{detail}），请先切换到其窗口或退出/清理占用后再试。"
             ));
         }
-        let bat = root.join("点我启动工具.bat");
-        let spawn_result = if bat.is_file() {
-            use std::os::windows::process::CommandExt;
-            let mut cmd = std::process::Command::new("cmd.exe");
-            cmd.args(["/C", "start", ""])
-                .arg(&bat)
-                .current_dir(&root)
-                .creation_flags(0x08000000);
-            cmd.spawn()
-        } else {
-            let mut cmd = std::process::Command::new(&rt.python);
-            cmd.arg(&rt.script).current_dir(&root);
-            cmd.spawn()
-        };
-        spawn_result
+        let mut cmd = std::process::Command::new(&rt.python);
+        cmd.arg(&rt.script)
+            .arg("--open-ui")
+            .current_dir(&root)
+            .env_remove("PYTHONHOME")
+            .env_remove("PYTHONPATH");
+        // idv-login has no tray icon and sets quitOnLastWindowClosed=false, so keep
+        // its console attached for clean exit/proxy cleanup while --open-ui opens the GUI.
+        cmd.spawn()
             .map(|_| ())
             .map_err(|error| format!("启动原生 IDV-LOGIN 界面失败：{error}"))
     }
