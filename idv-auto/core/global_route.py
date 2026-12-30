@@ -39,6 +39,12 @@ except Exception:                                # noqa: BLE001
     measure_step_motion = None
     yaw_delta_deg = None
 
+# ★ 2026-12-30 b82（D006 可回退）：门前棕色木门侧偏面向视觉检测（只读复用）。
+try:
+    from core.gate_visual import measure_brown_gate
+except Exception:                                # noqa: BLE001
+    measure_brown_gate = None
+
 # 相位名（不新增 State 子类，避免 selftest::test_state_reachability 的注册表约束）
 NAV_OPEN = "NAV_OPEN"
 NAV_OPEN_WAIT = "NAV_OPEN_WAIT"
@@ -808,6 +814,8 @@ class GlobalRouteController:
             c.get("stuck_blind_sweep_min_px", 8.0) or 0.0)
         self.stuck_blind_sweep_cooldown_sec = float(
             c.get("stuck_blind_sweep_cooldown_sec", 25.0) or 0.0)
+        self.stuck_blind_sweep_inject_origin_enabled = bool(
+            c.get("stuck_blind_sweep_inject_origin_enabled", True))
         self._blind_sweep = None
         self._blind_sweep_done_at = 0.0
         self.door_gate_press_entry = bool(c.get("door_gate_press_entry", True))
@@ -890,6 +898,20 @@ class GlobalRouteController:
         # ★ 2026-11-30 lead（bug① · D006）：门逼近闭环复核 + 扫视转后计时。
         self.door_approach_verify = bool(c.get("door_approach_verify", True))
         self.door_interact_px = float(c.get("door_interact_px", 24.0) or 0.0)
+        # ★ 2026-12-30 b82（D006 可回退）：门闭环复核更紧逼近 + 棕色门面侧偏转向。
+        self.door_tight_approach_px = float(
+            c.get("door_tight_approach_px", 10.0) or 0.0)
+        self.door_visual_face_enabled = bool(
+            c.get("door_visual_face_enabled", True))
+        self.door_visual_min_ratio = float(
+            c.get("door_visual_min_ratio", 0.18) or 0.0)
+        self.door_visual_ratio_gain = float(
+            c.get("door_visual_ratio_gain", 1.35) or 0.0)
+        self.door_visual_turn_deg = float(
+            c.get("door_visual_turn_deg", 22.0) or 0.0)
+        self.door_visual_max_turns = max(
+            0, int(c.get("door_visual_max_turns", 2) or 0))
+        self._door_visual_turns = 0
         # ★ 2026-12-06（b23 · D006 可回退）：未标定态不抢跑关图逼近门。
         #   全览门图标命中但 navigator 仍在 calibrating 且门距 > door_interact_px
         #   ⇒ 本拍不进门相位，先让 NAV_WALK 跑完 0.60s 探针标出真实 vec_w。
@@ -934,6 +956,8 @@ class GlobalRouteController:
             0, int(c.get("door_timeout_block_count", 2) or 0))
         self.door_timeout_block_ttl_sec = float(
             c.get("door_timeout_block_ttl_sec", 180.0) or 0.0)
+        self.door_stall_no_prompt_skip_sec = float(
+            c.get("door_stall_no_prompt_skip_sec", 90.0) or 0.0)
         self._door_timeout_counts = {}
         # ---------- 局内道具槽语义（1~4 哪个是武器/嗅盒/夜视） ----------
         self.inventory_enabled = bool(c.get("inventory_enabled", True))
@@ -1205,6 +1229,25 @@ class GlobalRouteController:
             c.get("chest_native_footprint_scan_deg", 40.0) or 0.0)
         self.chest_native_footprint_max_scans = max(
             0, int(c.get("chest_native_footprint_max_scans", 9) or 0))
+        # ★ 2026-12-30 b82（D006 可回退）：CHEST_NATIVE 四修（A1~A4）。
+        self.chest_native_refresh_q_budget_enabled = bool(
+            c.get("chest_native_refresh_q_budget_enabled", True))
+        self.chest_native_eye_flicker_max_resets = max(
+            0, int(c.get("chest_native_eye_flicker_max_resets", 3) or 0))
+        self.chest_native_max_total_scans = max(
+            0, int(c.get("chest_native_max_total_scans", 12) or 0))
+        self.chest_native_arrow_align_enabled = bool(
+            c.get("chest_native_arrow_align_enabled", True))
+        self.chest_native_obstacle_avoid_enabled = bool(
+            c.get("chest_native_obstacle_avoid_enabled", True))
+        self.chest_native_stall_ticks = max(
+            1, int(c.get("chest_native_stall_ticks", 3) or 1))
+        self.chest_native_jump_max = max(
+            0, int(c.get("chest_native_jump_max", 2) or 0))
+        self.chest_native_orbit_hold_sec = float(
+            c.get("chest_native_orbit_hold_sec", 0.55) or 0.0)
+        self.chest_native_orbit_max = max(
+            0, int(c.get("chest_native_orbit_max", 4) or 0))
         # ★ 2026-11-30 lead（bug④）：撤离段卡死是否落临时家具阻塞圆（False=禁用，防自堵通道）。
         self.evac_stuck_inject_enabled = bool(
             c.get("evac_stuck_inject_enabled", False))
@@ -1457,6 +1500,9 @@ class GlobalRouteController:
             c.get("exit_outdoor_prelift_x_max", 1275.0) or 0.0)
         self.exit_outdoor_prelift_min_y = float(
             c.get("exit_outdoor_prelift_min_y", 420.0) or 0.0)
+        # ★ 2026-12-30 b82（D006 可回退）：b78/b47 抬升过冲防乒乓。
+        self.exit_outdoor_detour_lift_overshoot_enabled = bool(
+            c.get("exit_outdoor_detour_lift_overshoot_enabled", True))
         # ★ 2026-12-16 b39（全部 D006 可回退）：99% 稳定与满目标剩余配置读取。
         self.exit_safebox_loot_keep_trying_enabled = bool(
             c.get("exit_safebox_loot_keep_trying_enabled", True))
@@ -1723,6 +1769,7 @@ class GlobalRouteController:
         self._door_face_done = False
         self._door_faced = False
         self._door_face_deg = 0.0
+        self._door_visual_turns = 0
         self._need_recalib = False
         self._stall_count = 0
         self._prev_obs_xy = None
@@ -1875,6 +1922,14 @@ class GlobalRouteController:
         #   `__init__` 末尾就是本 `reset()`，故两条构造路径都在此统一初始化。
         self._chest_native_pitch_deg = 0.0
         self._chest_native_scans = 0
+        self._chest_native_total_scans = 0
+        self._chest_native_eye_resets = 0
+        self._chest_native_last_scan_no_fp = False
+        self._chest_native_prev_frame = None
+        self._chest_native_stall_count = 0
+        self._chest_native_jumps = 0
+        self._chest_native_orbits = 0
+        self._chest_native_orbit_flip = 0
         self._indoor_entry_advance_done = False
         # PC 出口返程的全套运行态（防跨局/跨撤离污染）。
         self._clear_exit_state()
@@ -2096,6 +2151,15 @@ class GlobalRouteController:
             #   （`_indoor_entry_advance_done` 刻意不复位：进楼预走预转单局只做一次）。
             self._chest_native_pitch_deg = 0.0
             self._chest_native_scans = 0
+            self._chest_native_total_scans = 0
+            self._chest_native_eye_resets = 0
+            self._chest_native_last_scan_no_fp = False
+            self._chest_native_prev_frame = None
+            self._chest_native_stall_count = 0
+            self._chest_native_jumps = 0
+            self._chest_native_orbits = 0
+            self._chest_native_orbit_flip = 0
+            self._door_visual_turns = 0
             # ★ 184617：新一轮撤离重新允许输出一次「阈值延后」日志。
             self._evac_defer_logged = False
             if self.log:
@@ -5008,6 +5072,40 @@ class GlobalRouteController:
                              "origin=(%.1f,%.1f) → now=(%.1f,%.1f)）→ 清卡死计数、重规划原目标"
                              % (tid, moved, self.stuck_blind_sweep_min_px,
                                 "+".join(pending), ox, oy, xy[0], xy[1]))
+                if (self.stuck_blind_sweep_inject_origin_enabled
+                        and self.stuck_obstacle_radius_px > 0):
+                    _evac_ok = bool(
+                        self.evac_stuck_inject_enabled
+                        or (self.evac_wide_room_inject_enabled
+                            and self._is_wide_room_at((ox, oy))))
+                    _inj_ok = not (self._evac_mode and not _evac_ok)
+                    if self._green35_active:
+                        _inj_ok = False
+                    if _inj_ok and not self.door_stuck_inject_enabled and self._door_target_canvas is not None:
+                        if math.hypot(ox - self._door_target_canvas[0],
+                                      oy - self._door_target_canvas[1]) <= self.door_stuck_near_px:
+                            _inj_ok = False
+                    if _inj_ok and self.stuck_approx_skip_inject and obs_is_approx(obs):
+                        _inj_ok = False
+                    _nav = getattr(self, "_navigator", None)
+                    _add_obs = getattr(_nav, "add_dynamic_obstacle", None) if _nav is not None else None
+                    _existing = getattr(_nav, "dynamic_blocked", None) or ()
+                    if (_inj_ok and callable(_add_obs) and not any(
+                        math.hypot(float(bx) - ox, float(by) - oy) < 4.0
+                        for bx, by, _br in _existing
+                    )):
+                        try:
+                            _added = bool(_add_obs(
+                                (ox, oy), radius_px=self.stuck_obstacle_radius_px))
+                        except TypeError:
+                            _added = bool(_add_obs((ox, oy)))
+                        except Exception:            # noqa: BLE001
+                            _added = False
+                        if _added:
+                            self._preserve_obstacles_next = True
+                            if self.log:
+                                self.log("[GlobalRoute] 盲扫脱困原点留障：center=(%.1f,%.1f) r=%.1f"
+                                         % (ox, oy, self.stuck_obstacle_radius_px))
                 self._blind_sweep = None
                 self._blind_sweep_done_at = float(now)
                 self._stuck_replans = 0
@@ -6450,6 +6548,110 @@ class GlobalRouteController:
                      % (delta, reason or "exit", ok))
         return bool(ok)
 
+    @staticmethod
+    def _chest_native_bearing_delta(bearing):
+        """雷达方位角(0=右, +90=前, 180=左, -90=后) → 相对正前方的转角 [-180,180]（正=右转）。"""
+        return ((90.0 - float(bearing) + 180.0) % 360.0) - 180.0
+
+    @staticmethod
+    def _chest_native_center_thumb(frame):
+        """截取中心 ROI (0.2..0.8) 缩略灰度图，供卡滞帧差判定；缺失/桩帧返回 None。"""
+        if (frame is None or not hasattr(frame, "shape")
+                or getattr(frame, "ndim", 0) < 2):
+            return None
+        try:
+            import cv2
+            import numpy as _np
+            h, w = int(frame.shape[0]), int(frame.shape[1])
+            if h < 10 or w < 10:
+                return None
+            y1, y2 = int(h * 0.2), max(int(h * 0.2) + 1, int(h * 0.8))
+            x1, x2 = int(w * 0.2), max(int(w * 0.2) + 1, int(w * 0.8))
+            roi = frame[y1:y2, x1:x2]
+            if roi.size <= 0:
+                return None
+            if getattr(roi, "ndim", 0) == 3:
+                ch = int(roi.shape[2])
+                if ch == 4:
+                    gray = cv2.cvtColor(roi, cv2.COLOR_BGRA2GRAY)
+                elif ch >= 3:
+                    gray = cv2.cvtColor(roi[:, :, :3], cv2.COLOR_BGR2GRAY)
+                else:
+                    gray = roi[:, :, 0]
+            else:
+                gray = roi
+            return cv2.resize(gray, (80, 45), interpolation=cv2.INTER_AREA).astype(_np.float32)
+        except Exception:                        # noqa: BLE001
+            return None
+
+    def _chest_native_seed_prev_frame(self, ctx):
+        if self.chest_native_obstacle_avoid_enabled and self._chest_native_prev_frame is None:
+            self._chest_native_prev_frame = self._chest_native_center_thumb(_ctx_frame(ctx))
+
+    def _chest_native_update_stall(self, ctx):
+        cur = self._chest_native_center_thumb(_ctx_frame(ctx))
+        if cur is None:
+            self._chest_native_prev_frame = None
+            self._chest_native_stall_count = 0
+            return False
+        prev = self._chest_native_prev_frame
+        self._chest_native_prev_frame = cur
+        if prev is None or prev.shape != cur.shape:
+            return False
+        try:
+            import numpy as _np
+            diff = float(_np.mean(_np.abs(cur - prev)))
+        except Exception:                        # noqa: BLE001
+            return False
+        if diff < 2.5:
+            self._chest_native_stall_count += 1
+        else:
+            self._chest_native_stall_count = 0
+        return self._chest_native_stall_count >= self.chest_native_stall_ticks
+
+    def _chest_native_avoid_obstacle(self, ctx, act, ready, arrow=None, reason="stall"):
+        """b82 A4：低矮障碍优先跳越，否则左右交替侧移绕行并略回转。"""
+        self._chest_native_stall_count = 0
+        mot_ready = bool((ready or {}).get("motion", False))
+        lo = self._check_low_obstacle(ctx)
+        if (lo.get("valid") and lo.get("is_low_obstacle")
+                and self._chest_native_jumps < self.chest_native_jump_max):
+            self._chest_native_jumps += 1
+            act(ctx, "全局路线：紫箱原生导航跳跃越障(%d/%d)"
+                % (self._chest_native_jumps, self.chest_native_jump_max),
+                mot_ready, _jump_move_keys, ctx, ["w"], self.stuck_jump_hold_sec)
+            self._grab_frame(ctx)
+            self._chest_native_prev_frame = self._chest_native_center_thumb(_ctx_frame(ctx))
+            if self.log:
+                self.log("[GlobalRoute] CHEST_NATIVE 低矮障碍跳跃越障 %d/%d（reason=%s）"
+                         % (self._chest_native_jumps, self.chest_native_jump_max, reason))
+            return True
+        if self._chest_native_orbits < self.chest_native_orbit_max:
+            side_key = "d" if (self._chest_native_orbit_flip % 2) else "a"
+            self._chest_native_orbit_flip += 1
+            self._chest_native_orbits += 1
+            act(ctx, "全局路线：紫箱原生导航侧移绕障 %s(%d/%d)"
+                % (side_key, self._chest_native_orbits, self.chest_native_orbit_max),
+                mot_ready, _hold_keys, ctx, [side_key], self.chest_native_orbit_hold_sec)
+            if (isinstance(arrow, dict) and arrow.get("found")
+                    and arrow.get("bearing") is not None):
+                delta = self._chest_native_bearing_delta(arrow["bearing"])
+                lim = abs(self.chest_native_turn_deg) if self.chest_native_turn_deg > 0 else 25.0
+                back_deg = max(-lim, min(lim, delta))
+            else:
+                back_deg = 25.0 if side_key == "a" else -25.0
+            if abs(back_deg) >= 1.5:
+                act(ctx, "全局路线：紫箱原生导航绕障回转 %+.0f°" % back_deg,
+                    mot_ready, _motion(ctx).turn_deg, back_deg)
+            self._grab_frame(ctx)
+            self._chest_native_prev_frame = self._chest_native_center_thumb(_ctx_frame(ctx))
+            if self.log:
+                self.log("[GlobalRoute] CHEST_NATIVE 侧移绕障 %s + 回转 %+.0f°（%d/%d reason=%s）"
+                         % (side_key, back_deg, self._chest_native_orbits,
+                            self.chest_native_orbit_max, reason))
+            return True
+        return False
+
     def _begin_chest_native(self, ctx, now, obs, act, ready, reason="stuck"):
         """紫箱兜底：点地图上紫箱自带的「导航」→ 移开光标 → 关图 → CHEST_NATIVE。
 
@@ -6488,6 +6690,14 @@ class GlobalRouteController:
         # ★ 2026-12-03 fix_210532 批次2：进相位重置寻链拍数与低头俯角记录。
         self._chest_native_scans = 0
         self._chest_native_pitch_deg = 0.0
+        self._chest_native_total_scans = 0
+        self._chest_native_eye_resets = 0
+        self._chest_native_last_scan_no_fp = False
+        self._chest_native_prev_frame = None
+        self._chest_native_stall_count = 0
+        self._chest_native_jumps = 0
+        self._chest_native_orbits = 0
+        self._chest_native_orbit_flip = 0
         self.phase = CHEST_NATIVE
         # ★ 2026-12-03 fix_210532 批次2（D006：chest_native_footprint_enabled=False 退旧）：
         #   低头俯视看地板紫箱脚印；仅 act 成功才记俯角（退出时按实记角度 100% 回正）。
@@ -6554,6 +6764,9 @@ class GlobalRouteController:
         if (self.chest_native_timeout_sec > 0
                 and now - self._chest_native_t0 >= self.chest_native_timeout_sec):
             self._restore_chest_native_pitch(ctx, act, ready, "timeout")
+            if self.chest_native_refresh_q_budget_enabled:
+                self._q_t0 = float(now)
+                self._q_done = False
             if self.log:
                 self.log("[GlobalRoute] 紫箱原生导航超时 %.0fs → Q_START 就地扫箱"
                          % self.chest_native_timeout_sec)
@@ -6561,12 +6774,16 @@ class GlobalRouteController:
             return True, None
 
         if self.chest_native_footprint_enabled:
-            # ---- 新：低头 + 地板脚印慢步伺服；眼/箭头仅作次优先兜底 ----
+            # ---- 新：低头 + 地板脚印慢步伺服；眼/箭头次优先；A2/A3/A4 防卡滞 ----
             eye = self._safe_get(p, "eye", {}) or {}
             fp = self._safe_get(p, "footprints", {}) or {}
+            arrow = self._safe_get(p, "arrow", {}) or {}
+            _total_ok = (self.chest_native_max_total_scans <= 0
+                         or self._chest_native_total_scans < self.chest_native_max_total_scans)
             # ① 地板脚印链可见：横向纠偏（最大单拍 ±22°）+ 偏差小才慢步前移。
             if fp.get("found"):
                 self._chest_native_scans = 0
+                self._chest_native_last_scan_no_fp = False
                 self._chest_native_signal_lost_at = 0.0
                 dx_norm = max(-1.0, min(1.0, float(fp.get("dx_norm", 0.0) or 0.0)))
                 deg = dx_norm * self.chest_native_footprint_turn_deg
@@ -6575,31 +6792,79 @@ class GlobalRouteController:
                         _motion(ctx).turn_deg, deg)
                 # ★ 防撞门框闸：偏差 > 0.65 只转向不盲冲，绝不拿脸怼门框。
                 if abs(dx_norm) <= 0.65:
+                    self._chest_native_seed_prev_frame(ctx)
                     act(ctx, "全局路线：紫箱脚印导航慢步前移",
                         ready.get("motion", False), _hold_keys, ctx, ["w"],
                         self.chest_native_footprint_step_sec)
+                    self._grab_frame(ctx)
+                    if (self.chest_native_obstacle_avoid_enabled
+                            and self._chest_native_update_stall(ctx)):
+                        self._chest_native_avoid_obstacle(ctx, act, ready, arrow, "stall")
+                    return True, None
                 self._grab_frame(ctx)
                 return True, None
-            # ② 脚印暂不可见但眼睛原生指引仍在 → 沿用旧 eye 伺服贴近。
+            # ② 脚印暂不可见但眼睛原生指引仍在 → 沿用旧 eye 伺服贴近（A2 限制闪烁重置）。
             if eye.get("found"):
-                self._chest_native_scans = 0
+                _just_flickered = bool(self._chest_native_last_scan_no_fp)
+                if _just_flickered:
+                    self._chest_native_eye_resets += 1
+                    self._chest_native_last_scan_no_fp = False
+                _eye_cap_hit = (
+                    (self.chest_native_eye_flicker_max_resets > 0
+                     and self._chest_native_eye_resets >= self.chest_native_eye_flicker_max_resets)
+                    or not _total_ok)
+                if not _eye_cap_hit:
+                    self._chest_native_scans = 0
                 self._chest_native_signal_lost_at = 0.0
+                if (self.chest_native_obstacle_avoid_enabled
+                        and _eye_cap_hit and _just_flickered
+                        and self._chest_native_avoid_obstacle(
+                            ctx, act, ready, arrow, "eye_flicker_cap")):
+                    return True, None
                 cmd = max(-1.0, min(1.0, float(eye.get("dx_norm", 0.0) or 0.0)))
                 deg = cmd * self.chest_native_turn_deg
                 if abs(deg) >= 1.5:
                     act(ctx, "全局路线：紫箱原生导航转向", ready.get("motion", False),
                         _motion(ctx).turn_deg, deg)
+                self._chest_native_seed_prev_frame(ctx)
                 act(ctx, "全局路线：紫箱原生导航前移", ready.get("motion", False),
                     _hold_keys, ctx, ["w"], self.chest_native_step_sec)
+                self._grab_frame(ctx)
+                if (self.chest_native_obstacle_avoid_enabled
+                        and self._chest_native_update_stall(ctx)):
+                    self._chest_native_avoid_obstacle(ctx, act, ready, arrow, "stall")
+                return True, None
+            # ②b 脚印与眼睛皆不可见时，接入雷达箭头方向对齐（b82 A3）。
+            if (self.chest_native_arrow_align_enabled and _total_ok
+                    and arrow.get("found") and arrow.get("bearing") is not None):
+                self._chest_native_signal_lost_at = 0.0
+                delta = self._chest_native_bearing_delta(arrow["bearing"])
+                lim = abs(self.chest_native_turn_deg)
+                deg = max(-lim, min(lim, delta))
+                if abs(deg) >= 1.5:
+                    act(ctx, "全局路线：紫箱雷达箭头对齐转向", ready.get("motion", False),
+                        _motion(ctx).turn_deg, deg)
+                if abs(delta) <= 75.0:
+                    self._chest_native_seed_prev_frame(ctx)
+                    act(ctx, "全局路线：紫箱雷达箭头前移", ready.get("motion", False),
+                        _hold_keys, ctx, ["w"], self.chest_native_step_sec)
+                    self._grab_frame(ctx)
+                    if (self.chest_native_obstacle_avoid_enabled
+                            and self._chest_native_update_stall(ctx)):
+                        self._chest_native_avoid_obstacle(ctx, act, ready, arrow, "stall")
+                    return True, None
                 self._grab_frame(ctx)
                 return True, None
             # ③ 视野内暂未见脚印与眼睛：低头原地慢扫找链（绝不盲走撞墙）。
             has_fp = ((isinstance(p, dict) and "footprints" in p)
                       or (not isinstance(p, dict) and hasattr(p, "footprints")))
             if ((self._chest_native_pitch_deg > 0 or has_fp)
+                    and _total_ok
                     and self._chest_native_scans < self.chest_native_footprint_max_scans
                     and self.chest_native_footprint_scan_deg > 0):
                 self._chest_native_scans += 1
+                self._chest_native_total_scans += 1
+                self._chest_native_last_scan_no_fp = True
                 self._chest_native_signal_lost_at = 0.0
                 act(ctx, "全局路线：紫箱脚印原地寻链 %d/%d +%.0f°"
                     % (self._chest_native_scans,
@@ -6615,6 +6880,9 @@ class GlobalRouteController:
             lost = now - self._chest_native_signal_lost_at
             if lost >= self.chest_native_signal_grace_sec:
                 self._restore_chest_native_pitch(ctx, act, ready, "signal_lost")
+                if self.chest_native_refresh_q_budget_enabled:
+                    self._q_t0 = float(now)
+                    self._q_done = False
                 if self.log:
                     self.log("[GlobalRoute] 紫箱脚印/眼睛全丢 %.1fs"
                              "（已到终点/指引已清）→ Q_START 就地扫箱" % lost)
@@ -6642,6 +6910,9 @@ class GlobalRouteController:
             lost = now - self._chest_native_signal_lost_at
             if lost >= self.chest_native_signal_grace_sec:
                 self._restore_chest_native_pitch(ctx, act, ready, "signal_lost")
+                if self.chest_native_refresh_q_budget_enabled:
+                    self._q_t0 = float(now)
+                    self._q_done = False
                 if self.log:
                     self.log("[GlobalRoute] 紫箱原生导航双信号丢失 %.1fs"
                              "（已到终点/指引已清）→ Q_START 就地扫箱" % lost)
@@ -7321,7 +7592,12 @@ class GlobalRouteController:
         for _ in range(3):
             if st == "lift":
                 dy = self._od_detour_goal_y - y
-                if abs(dy) <= 12.0:
+                if self.exit_outdoor_detour_lift_overshoot_enabled:
+                    lift_tol = max(12.0, float(tol))
+                    lift_done = (self._od_detour_dir * dy) <= lift_tol
+                else:
+                    lift_done = abs(dy) <= 12.0
+                if lift_done:
                     self._od_detour_state = st = "cross"
                     self._od_detour_stall_n = 0
                     continue
@@ -9091,6 +9367,7 @@ class GlobalRouteController:
         self._door_face_done = False
         self._door_faced = False
         self._door_face_deg = 0.0
+        self._door_visual_turns = 0
         if (self.door_face_before_approach_enabled
                 and yaw_delta_deg is not None and dist > 1e-6):
             nav = getattr(self, "_navigator", None)
@@ -9176,6 +9453,7 @@ class GlobalRouteController:
         self._door_face_done = False
         self._door_faced = False
         self._door_face_deg = 0.0
+        self._door_visual_turns = 0
         # 扫视过 360° 会改变镜头朝向；回到导航时必须重新 set_goal/标定，
         # 不能把“朝向没变”的旧缓存继续用。
         # ★ 2026-11-28 缺陷 3：未扫视直接按 F 开门时镜头没动 —— 这里**不得**调用
@@ -9374,6 +9652,73 @@ class GlobalRouteController:
                          % (base_dist, vdist))
             return True
         return False
+
+    def _try_door_visual_face(self, ctx, now, act, ready):
+        """b82 B2（D006 可回退）：门前无提示时复用棕色木门左右面积占比修正朝向。"""
+        if (not self.door_visual_face_enabled
+                or measure_brown_gate is None
+                or self._door_stage != "approach"
+                or self._door_visual_turns >= self.door_visual_max_turns
+                or self.door_visual_turn_deg <= 0.0):
+            return False
+        frame = _ctx_frame(ctx)
+        if frame is None or not hasattr(frame, "shape") or getattr(frame, "ndim", 0) != 3:
+            return False
+        try:
+            h, w = int(frame.shape[0]), int(frame.shape[1])
+        except (TypeError, ValueError, IndexError):
+            return False
+        if h <= 0 or w <= 0:
+            return False
+        sx, sy = float(w) / 1920.0, float(h) / 1080.0
+
+        def _roi(x1, y1, x2, y2):
+            return (int(round(x1 * sx)), int(round(y1 * sy)),
+                    int(round(x2 * sx)), int(round(y2 * sy)))
+
+        lr = measure_brown_gate(frame, roi=_roi(360, 180, 760, 900))
+        cr = measure_brown_gate(frame, roi=_roi(760, 180, 1160, 900))
+        rr = measure_brown_gate(frame, roi=_roi(1160, 180, 1560, 900))
+        if not (lr.get("ok") and cr.get("ok") and rr.get("ok")):
+            return False
+        left_r = float(lr.get("ratio", 0.0) or 0.0)
+        center_r = float(cr.get("ratio", 0.0) or 0.0)
+        right_r = float(rr.get("ratio", 0.0) or 0.0)
+        need = max(self.door_visual_min_ratio, center_r * self.door_visual_ratio_gain)
+        if (left_r >= self.door_visual_min_ratio
+                and left_r > center_r * self.door_visual_ratio_gain
+                and left_r > right_r * 1.10):
+            deg, side = -abs(self.door_visual_turn_deg), "左"
+        elif (right_r >= self.door_visual_min_ratio
+              and right_r > center_r * self.door_visual_ratio_gain
+              and right_r > left_r * 1.10):
+            deg, side = abs(self.door_visual_turn_deg), "右"
+        else:
+            return False
+        try:
+            turn_fn = _motion(ctx).turn_deg
+        except Exception:                            # noqa: BLE001
+            return False
+        if not callable(turn_fn):
+            return False
+        self._door_visual_turns += 1
+        ok = act(ctx, "全局路线：门前视觉面向修正%s %+.0f°(%d/%d)"
+                 % (side, deg, self._door_visual_turns, self.door_visual_max_turns),
+                 ready.get("motion", False), turn_fn, deg)
+        if not ok:
+            return False
+        self._door_swept = True
+        self._grab_frame(ctx)
+        _t_now = (float(self.clock())
+                  if self.door_sweep_clock_fresh_enabled
+                  else float(now))
+        self._door_next_at = _t_now + self.door_sweep_settle_sec
+        if self.log:
+            self.log("[GlobalRoute] 门前视觉面向修正：向%s转 %+.1f°"
+                     "（L=%.2f C=%.2f R=%.2f，%d/%d，need>=%.2f）"
+                     % (side, deg, left_r, center_r, right_r,
+                        self._door_visual_turns, self.door_visual_max_turns, need))
+        return True
 
     def _tick_door_open(self, ctx, now, act, ready, percept):
         ready = dict(ready or {})
@@ -9593,7 +9938,12 @@ class GlobalRouteController:
                         and self.door_corner_slide_enabled
                         and self._door_slide_rounds < self.door_corner_slide_rounds
                         and vdist > self.door_interact_px)
-                    if vdist > self.door_interact_px and not _no_progress:
+                    _approach_target_px = (
+                        self.door_tight_approach_px
+                        if self.door_tight_approach_px > 0.0
+                        else self.door_interact_px
+                    )
+                    if vdist > _approach_target_px and not _no_progress:
                         self._door_from_xy = (px, py)
                         need = (int(math.ceil(vdist / self.door_approach_step_px))
                                 if self.door_approach_step_px > 0
@@ -9605,7 +9955,7 @@ class GlobalRouteController:
                         if self.log:
                             self.log("[GlobalRoute] 门逼近闭环复核：重读距门 %.1fpx"
                                      "（>%.0f）→ 第 %d/%d 轮再逼近"
-                                     % (vdist, self.door_interact_px,
+                                     % (vdist, _approach_target_px,
                                         self._door_approach_rounds,
                                         self._door_approach_round_cap()))
                     elif _slide_try:
@@ -9617,7 +9967,7 @@ class GlobalRouteController:
                     elif self.log:
                         self.log("[GlobalRoute] 门逼近闭环复核：已落进交互窗"
                                  "（距门 %.1fpx≤%.0f）→ 进扫视找气泡"
-                                 % (vdist, self.door_interact_px))
+                                 % (vdist, _approach_target_px))
                 self._close_map(ctx, act)
                 self._grab_frame(ctx)
             if verified:
@@ -9635,6 +9985,10 @@ class GlobalRouteController:
                     return True, None
                 if self.log:
                     self.log("[GlobalRoute] 门逼近侧滑脱角：两侧均无改善 → 进扫视")
+
+        if (self._door_stage == "approach"
+                and self._try_door_visual_face(ctx, now, act, ready)):
+            return True, None
 
         # 走完小步仍无提示 ⇒ 先原地扫视 360°：门在背面/侧向时，
         # `DoorPromptReader` 只有转过去才看得到气泡；扫到 `indoor_shut` 会走上面的
@@ -9751,7 +10105,13 @@ class GlobalRouteController:
         if self.log:
             self.log("[GlobalRoute] 门相位 %s：无「室内门·未开」提示（seen=%r）→ 记跳过"
                      % (self._door_source, self._door_prompt_seen))
-        self._remember_door_skip(self._door_target_canvas, now)
+        _np_ttl = (
+            self.door_stall_no_prompt_skip_sec
+            if (self._door_source == "stall"
+                and self.door_stall_no_prompt_skip_sec > 0)
+            else None
+        )
+        self._remember_door_skip(self._door_target_canvas, now, sec=_np_ttl)
         self._finish_door(ctx, "no_prompt")
         return True, None
 

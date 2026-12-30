@@ -120,13 +120,13 @@ def _match_battle_templates(frame: UiFrame) -> tuple[list[Point], int]:
     if image is None or not hasattr(image, "shape") or len(image.shape) < 2:
         return [], 0
     claim_tpl = _load_battle_template("battle_claim_button.png")
-    claimed_tpl = _load_battle_template("battle_claimed_button.png")
-    if claim_tpl is None and claimed_tpl is None:
+    if claim_tpl is None:
         return [], 0
     try:
-        claim_pts = _nms_template_points(image, claim_tpl) if claim_tpl is not None else []
-        claimed_pts = _nms_template_points(image, claimed_tpl) if claimed_tpl is not None else []
-        return claim_pts, len(claimed_pts)
+        # battle_claimed_button.png is a blank parchment crop without 「已领取」 text,
+        # so do not match it (it falsely matches unreached 0/3 reward cards).
+        claim_pts = _nms_template_points(image, claim_tpl)
+        return claim_pts, 0
     except Exception:
         return [], 0
 # 对战统计页右下角「一键领取」，OCR 常只读出「键领取」。
@@ -208,6 +208,16 @@ class LoginRoutineState:
         self._save()
         return updated
 
+    def get_flag(self, account: str, key: str) -> bool:
+        day = self._today_bucket(account)
+        return bool(day.get(key, False)) if day is not None else False
+
+    def put_flag(self, account: str, key: str, value: bool) -> None:
+        day = self._today_bucket(account, create=True)
+        assert day is not None
+        day[key] = bool(value)
+        self._save()
+
     def put(self, account: str, routine: str, status: str) -> None:
         day = self._today_bucket(account, create=True)
         assert day is not None
@@ -258,6 +268,8 @@ class LoginRoutineRunner:
                 result = RoutineResult(name, "failed", str(error))
             if result.status in ("done", "skipped_already"):
                 self.state.put(self.account, name, result.status)
+                if name == "battle_stats" and result.status == "done":
+                    self.state.put_flag(self.account, "battle_stats_verified", True)
             results.append(result)
             await self.ui.log(
                 "info" if result.status in ("done", "skipped_already") else "warning",
@@ -1098,7 +1110,8 @@ class LoginRoutineRunner:
         if not self.config.enabled or not getattr(self.config, "battle_stats", True):
             return RoutineResult(name, "skipped_already", "未启用每日对局奖励领取")
         previous = self.state.get(self.account, name)
-        if previous in ("done", "skipped_already"):
+        verified = self.state.get_flag(self.account, "battle_stats_verified")
+        if previous == "done" or (previous == "skipped_already" and verified):
             return RoutineResult(name, previous, "今日已完成，跳过")
         try:
             result = await self._run_battle_stats(name)
@@ -1110,6 +1123,10 @@ class LoginRoutineRunner:
             result = RoutineResult(name, "failed", str(error))
         if result.status in ("done", "skipped_already"):
             self.state.put(self.account, name, result.status)
+            self.state.put_flag(self.account, "battle_stats_verified", True)
+        elif result.status == "not_ready" and previous == "skipped_already":
+            self.state.put(self.account, name, "not_ready")
+            self.state.put_flag(self.account, "battle_stats_verified", False)
         await self.ui.log(
             "info" if result.status in ("done", "skipped_already", "not_ready") else "warning",
             f"每日对局奖励 {name}: {result.status} {result.message}".strip(),
@@ -1135,7 +1152,7 @@ class LoginRoutineRunner:
         if not frame.text.has("今日前三场战斗"):
             return RoutineResult(name, "unavailable", "对战统计页没有今日奖励")
 
-        claim_pts, initial_claimed_cnt = _match_battle_templates(frame)
+        claim_pts, _initial_claimed_cnt = _match_battle_templates(frame)
         has_claim_all = frame.text.has("一键领取", "键领取")
         has_claimable = frame.text.has("点击领取") or bool(claim_pts)
         claimed = 0
@@ -1175,23 +1192,24 @@ class LoginRoutineRunner:
         frame = await self.ui.read() or frame
         if claimed > 0:
             return RoutineResult(name, "done", f"已领取 {claimed} 项")
-        _rem_pts, final_claimed_cnt = _match_battle_templates(frame)
-        under_three = bool(re.search(r"\b[012]\s*/\s*3\b", frame.text.normalized))
+        _rem_pts, _final_claimed_cnt = _match_battle_templates(frame)
+        under_three = bool(re.search(r"(?<!\d)[012]\s*/\s*3(?!\d)", frame.text.text))
         has_any_claimable_now = (
             frame.text.has("点击领取", "一键领取", "键领取") or bool(_rem_pts)
         )
         claimed_text_count = sum(
-            1 for item in getattr(frame.text, "items", ()) if "已领取" in item.text
+            1
+            for item in getattr(frame.text, "items", ())
+            if getattr(item, "confidence", 1.0) >= 0.55 and "已领取" in item.text
         )
-        all_done_by_tpl = final_claimed_cnt >= 3 or (
-            initial_claimed_cnt >= 3 and not has_claimable
-        )
+        # Never trust blank battle_claimed_button.png template counts alone to
+        # mark skipped_already; require >= 3 OCR 「已领取」 labels with no claimable UI.
         all_done_by_text = (
             claimed_text_count >= 3
             and not has_any_claimable_now
             and not under_three
         )
-        if all_done_by_tpl or all_done_by_text:
+        if all_done_by_text:
             return RoutineResult(name, "skipped_already", "今日对战奖励已领完")
         return RoutineResult(name, "not_ready", "今日对局未满3局，暂不可领取")
 
@@ -1398,7 +1416,10 @@ async def maybe_claim_daily_battle_rewards(
         and getattr(routine_cfg, "battle_stats_after_matches", True)
     ):
         return None
-    if state.get(account, "battle_stats") in ("done", "skipped_already"):
+    prev = state.get(account, "battle_stats")
+    if prev == "done" or (
+        prev == "skipped_already" and state.get_flag(account, "battle_stats_verified")
+    ):
         return None
     min_matches = max(1, int(getattr(routine_cfg, "battle_stats_min_matches", 3) or 3))
     if matches < min_matches:

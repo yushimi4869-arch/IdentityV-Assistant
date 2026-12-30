@@ -141,3 +141,143 @@ def test_cross_mode_counter_triggers_battle_claim_on_third_match(monkeypatch, tm
     # 4th match after done does not re-trigger
     assert asyncio.run(maybe_claim_daily_battle_rewards(ctx, ctrl, source="hunter_rank")) is None
     assert called == [True]
+
+
+def test_battle_stats_ignores_blank_claimed_template_and_under_three_counter(monkeypatch) -> None:
+    import numpy as np
+
+    lobby = _frame("编辑大厅", "危机", "互动")
+    season = _frame("第四十六赛季", "剧情奖励", "对战统计", "登录分享")
+
+    # Even if template matching returns >= 3 claimed matches, zero OCR 已领取 must not skip.
+    monkeypatch.setattr(lr, "_match_battle_templates", lambda _f: ([], 3))
+    ui_tpl_only = _FakeUi([lobby, season, _frame("对战统计", "今日前三场战斗", "0/3")])
+    assert asyncio.run(LoginRoutineRunner._run_battle_stats(_runner(ui_tpl_only), "battle_stats")).status == "not_ready"
+
+    ui_no_counter = _FakeUi([lobby, season, _frame("对战统计", "今日前三场战斗")])
+    assert asyncio.run(LoginRoutineRunner._run_battle_stats(_runner(ui_no_counter), "battle_stats")).status == "not_ready"
+
+    # under_three must still block skipped_already even with 3x 已领取 (note '/' is stripped in normalized).
+    monkeypatch.setattr(lr, "_match_battle_templates", lambda _f: ([], 0))
+    ui_under3 = _FakeUi([lobby, season, _frame("对战统计", "今日前三场战斗", "进度1/3", "已领取", "已领取", "已领取")])
+    assert asyncio.run(LoginRoutineRunner._run_battle_stats(_runner(ui_under3), "battle_stats")).status == "not_ready"
+
+    # Real matcher must never report claimed matches from blank battle_claimed_button.png.
+    blank_tpl = lr._load_battle_template("battle_claimed_button.png")
+    assert blank_tpl is not None
+    canvas = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    th, tw = blank_tpl.shape[:2]
+    for idx in range(3):
+        x = 200 + idx * (tw + 80)
+        canvas[300:300 + th, x:x + tw] = blank_tpl
+    monkeypatch.undo()
+    _claim_pts, claimed_cnt = lr._match_battle_templates(SimpleNamespace(image=canvas))
+    assert claimed_cnt == 0
+
+
+def test_unverified_skipped_already_is_reverified_once(monkeypatch, tmp_path: Path) -> None:
+    import json
+
+    state_path = tmp_path / "state.json"
+
+    def _load_persisted(cls):
+        data = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+        return LoginRoutineState(state_path, data)
+
+    monkeypatch.setattr(lr.LoginRoutineState, "load", classmethod(_load_persisted))
+
+    # Case 1: legacy login-time skipped_already (no battle_stats_verified flag) -> re-check runs and clears to not_ready.
+    seed = _load_persisted(LoginRoutineState)
+    seed.put("acc-v", "battle_stats", "skipped_already")
+
+    def _make_runner(outcome: RoutineResult):
+        calls = {"n": 0}
+        runner = object.__new__(LoginRoutineRunner)
+        runner.account = "acc-v"
+        runner.config = SimpleNamespace(enabled=True, battle_stats=True)
+        runner.state = _load_persisted(LoginRoutineState)
+        runner.ui = _FakeUi([_frame("编辑大厅", "危机", "互动")])
+
+        async def _fake_run(_name: str) -> RoutineResult:
+            calls["n"] += 1
+            return outcome
+
+        async def _noop() -> None:
+            return None
+
+        runner._run_battle_stats = _fake_run
+        runner._return_home = _noop
+        return runner, calls
+
+    r1, c1 = _make_runner(RoutineResult("battle_stats", "not_ready", "今日对局未满3局，暂不可领取"))
+    res1 = asyncio.run(r1.run_battle_stats_only())
+    assert res1.status == "not_ready" and c1["n"] == 1
+    assert _load_persisted(LoginRoutineState).get("acc-v", "battle_stats") == "not_ready"
+
+    # Case 2: unverified skipped_already -> confirmed skipped_already sets verified flag; next call skips.
+    seed2 = _load_persisted(LoginRoutineState)
+    seed2.put("acc-v", "battle_stats", "skipped_already")
+    r2, c2 = _make_runner(RoutineResult("battle_stats", "skipped_already", "今日对战奖励已领完"))
+    assert asyncio.run(r2.run_battle_stats_only()).status == "skipped_already"
+    assert c2["n"] == 1
+    assert _load_persisted(LoginRoutineState).get_flag("acc-v", "battle_stats_verified") is True
+    r3, c3 = _make_runner(RoutineResult("battle_stats", "done", "should not run"))
+    assert asyncio.run(r3.run_battle_stats_only()).status == "skipped_already"
+    assert c3["n"] == 0
+
+
+def test_maybe_claim_rechecks_unverified_skipped_already_at_three_matches(monkeypatch, tmp_path: Path) -> None:
+    import json
+
+    state_path = tmp_path / "state.json"
+
+    def _load_persisted(cls):
+        data = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+        return LoginRoutineState(state_path, data)
+
+    monkeypatch.setattr(lr.LoginRoutineState, "load", classmethod(_load_persisted))
+    seed = _load_persisted(LoginRoutineState)
+    seed.record_match_completed("acc-m", delta=2)
+    seed.put("acc-m", "battle_stats", "skipped_already")
+
+    called: list[bool] = []
+
+    class FakeRunner:
+        def __init__(self, _ctx, _control, _deadline) -> None:
+            pass
+
+        async def run_battle_stats_only(self, *, return_home: bool = True):
+            called.append(return_home)
+            st = _load_persisted(LoginRoutineState)
+            st.put("acc-m", "battle_stats", "skipped_already")
+            st.put_flag("acc-m", "battle_stats_verified", True)
+            return RoutineResult("battle_stats", "skipped_already", "今日对战奖励已领完")
+
+    monkeypatch.setattr(lr, "LoginRoutineRunner", FakeRunner)
+
+    async def fake_emit(*_a, **_kw):
+        return None
+
+    ctx = SimpleNamespace(
+        config=SimpleNamespace(
+            automation=SimpleNamespace(
+                login_account_uuid="acc-m",
+                login_account_name="",
+                login_routine=SimpleNamespace(
+                    enabled=True,
+                    battle_stats=True,
+                    battle_stats_after_matches=True,
+                    battle_stats_min_matches=3,
+                ),
+            )
+        ),
+        emit=fake_emit,
+    )
+    ctrl = TaskControl()
+
+    res = asyncio.run(maybe_claim_daily_battle_rewards(ctx, ctrl, source="blackjack"))
+    assert res is not None and res.status == "skipped_already"
+    assert called == [True]
+    # Once verified, the 4th match skips cleanly.
+    assert asyncio.run(maybe_claim_daily_battle_rewards(ctx, ctrl, source="hunter_match")) is None
+    assert called == [True]

@@ -377,3 +377,88 @@ def test_journal_daily_unavailable_entry_never_blind_clicks(tmp_path: Path) -> N
     assert [a for _, a in ui.refs] == ["journal_checkin_open_activity_point"]
     assert state.get("acc-1", "journal_checkin") is None
     assert state.get("acc-1", "journal_rewards") is None
+
+
+def test_journal_rewards_does_not_match_sidebar_anchor_and_logs_ocr(tmp_path: Path) -> None:
+    lobby_dot = {
+        "texts": [("开始推演", (1594, 1033, 147, 39)), ("活动", (1808, 370, 59, 34))],
+        "reds": [(1850, 305, 1872, 327)],
+    }
+    act_dot = {
+        "texts": [("精彩活动", (16, 232, 152, 41)), ("每日签到", (17, 365, 147, 41)), ("每日任务", (16, 496, 151, 45))],
+        "reds": [(166, 490, 184, 508)],
+    }
+    # After clicking 每日任务, only sidebar text remains (panel never loaded).
+    sidebar_only = {
+        "texts": [("精彩活动", (16, 232, 152, 41)), ("每日任务", (16, 496, 151, 45))],
+    }
+    ui = _FakeRedDotUi([lobby_dot, act_dot, sidebar_only, _LOBBY])
+    state = LoginRoutineState(tmp_path / "state.json")
+    cfg = JournalDailyConfig(checkin_enabled=False, rewards_enabled=True)
+    res = asyncio.run(_runner(ui, tmp_path, cfg=cfg, state=state).run())
+    assert res[0].status == "unavailable"
+    assert "每日任务页未加载" in res[0].message
+    assert "每日任务" in res[0].message
+    assert state.get("acc-1", "journal_rewards") is None
+    assert any("OCR=" in msg for lvl, msg in ui.logs if lvl == "warning")
+
+
+def test_journal_rewards_title_without_buttons_returns_unavailable_not_confirm_timeout(tmp_path: Path) -> None:
+    lobby_dot = {
+        "texts": [("开始推演", (1594, 1033, 147, 39)), ("活动", (1808, 370, 59, 34))],
+        "reds": [(1850, 305, 1872, 327)],
+    }
+    act_dot = {
+        "texts": [("精彩活动", (16, 232, 152, 41)), ("每日签到", (17, 365, 147, 41)), ("每日任务", (16, 496, 151, 45))],
+        "reds": [(166, 490, 184, 508)],
+    }
+    title_only = {
+        "texts": [("圣诞每日任务（3选1）", (817, 4, 436, 50)), ("说明文字", (900, 300, 120, 40))],
+    }
+    ui = _FakeRedDotUi([lobby_dot, act_dot, title_only, _LOBBY])
+    state = LoginRoutineState(tmp_path / "state.json")
+    cfg = JournalDailyConfig(checkin_enabled=False, rewards_enabled=True)
+    res = asyncio.run(_runner(ui, tmp_path, cfg=cfg, state=state).run())
+    assert res[0].status == "unavailable"
+    assert "未识别到提交/领取按钮" in res[0].message
+    assert "圣诞每日任务（3选1）" in res[0].message
+    assert "未复核到" not in res[0].message
+    assert state.get("acc-1", "journal_rewards") is None
+    assert [a for a, _ in ui.clicks] == ["journal_rewards_open_activity", "journal_rewards_open_task"]
+
+
+def test_journal_rewards_waits_for_body_buttons_after_title(tmp_path: Path) -> None:
+    lobby_dot = {
+        "texts": [("开始推演", (1594, 1033, 147, 39)), ("活动", (1808, 370, 59, 34))],
+        "reds": [(1850, 305, 1872, 327)],
+    }
+    act_dot = {
+        "texts": [("精彩活动", (16, 232, 152, 41)), ("每日签到", (17, 365, 147, 41)), ("每日任务", (16, 496, 151, 45))],
+        "reds": [(166, 490, 184, 508)],
+    }
+    title_only = {
+        "texts": [("圣诞每日任务（3选1）", (817, 4, 436, 50))],
+    }
+    claimed_page = {
+        "texts": [("圣诞每日任务（3选1）", (817, 4, 436, 50)), ("已领取", (1575, 939, 120, 41))],
+    }
+
+    class _DelayedButtonsUi(_FakeRedDotUi):
+        def __init__(self, screens: list[dict]) -> None:
+            super().__init__(screens)
+            self._title_reads = 0
+
+        async def read(self):
+            cur = self._current()
+            if cur is title_only:
+                self._title_reads += 1
+                if self._title_reads >= 2:
+                    self._advance()
+            return await super().read()
+
+    ui = _DelayedButtonsUi([lobby_dot, act_dot, title_only, claimed_page, _LOBBY])
+    state = LoginRoutineState(tmp_path / "state.json")
+    cfg = JournalDailyConfig(checkin_enabled=False, rewards_enabled=True)
+    res = asyncio.run(_runner(ui, tmp_path, cfg=cfg, state=state).run())
+    assert res[0].status == "skipped_already"
+    assert state.get("acc-1", "journal_rewards") == "skipped_already"

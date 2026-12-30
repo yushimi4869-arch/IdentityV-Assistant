@@ -46,7 +46,8 @@ CHECKIN_ALREADY_POPUP_LABELS = ("今日已签", "已签到", "已经签到", "�
 LOBBY_ACTIVITY_RED_DOT_RECT = (0.93, 0.25, 0.995, 0.35)
 ACTIVITY_TASK_RED_DOT_RECT = (0.075, 0.43, 0.135, 0.52)
 RED_DOT_MIN_PIXELS = 25
-DAILY_TASK_PAGE_ANCHORS = ("每日任务", "提交物品", "领取奖励", "已领取", "暂未提交物品", "圣诞每日任务")
+DAILY_TASK_PAGE_ANCHORS = ("提交物品", "领取奖励", "已领取", "暂未提交物品", "圣诞每日任务")
+DAILY_TASK_ACTION_LABELS = ("提交物品", "领取奖励", "已领取", "暂未提交物品")
 CLAIM_LABELS = ("领取奖励", "全部领取", "一键领取", "领取全部", "确认领取", "立即签到", "签到", "领取")
 ALREADY_CLAIMED_LABELS = ("已领取", "今日已签", "已签到", "已完成")
 
@@ -420,6 +421,20 @@ class JournalDailyRoutine:
         mask = (r > 140) & (r - g > 60) & (r - b > 60)
         return int(mask.sum()) >= min_pixels
 
+    @staticmethod
+    def _ocr_snippet(frame: Any, limit: int = 8) -> str:
+        text_obj = getattr(frame, "text", None)
+        items = getattr(text_obj, "items", ()) or ()
+        parts: list[str] = []
+        for item in items:
+            raw = str(getattr(item, "text", "")).strip()
+            if not raw:
+                continue
+            parts.append(raw)
+            if len(parts) >= limit:
+                break
+        return " / ".join(parts) if parts else "无"
+
     async def _run_journal_rewards(self, name: str) -> RoutineResult:
         frame = await self.ui.read()
         if frame is None:
@@ -452,12 +467,20 @@ class JournalDailyRoutine:
             return RoutineResult(name, "failed", "「每日任务」入口点击失败")
         panel = await self.ui.wait_for(*DAILY_TASK_PAGE_ANCHORS, timeout=6.0)
         if panel is None:
-            return RoutineResult(name, "unavailable", "每日任务页未加载")
+            snippet = self._ocr_snippet(await self.ui.read())
+            await self.ui.log(
+                "warning",
+                f"加页手记日常 {name}: 每日任务页未加载，OCR={snippet}",
+            )
+            return RoutineResult(name, "unavailable", f"每日任务页未加载（OCR: {snippet}）")
+        if not panel.text.has(*DAILY_TASK_ACTION_LABELS, min_confidence=0.55):
+            panel = await self.ui.wait_for(*DAILY_TASK_ACTION_LABELS, timeout=4.0) or panel
         if panel.text.has("已领取", min_confidence=0.55) and not panel.text.has(
             "提交物品", "领取奖励", min_confidence=0.55
         ):
             return RoutineResult(name, "skipped_already", "今日每日任务奖励已领取")
         submitted = False
+        claimed = False
         if panel.text.has("提交物品", min_confidence=0.55):
             if await self.ui.click_text("提交物品", action="journal_rewards_submit", min_confidence=0.55):
                 submitted = True
@@ -472,7 +495,17 @@ class JournalDailyRoutine:
         if panel.text.has("领取奖励", min_confidence=0.55) and not panel.text.has("已领取", min_confidence=0.55):
             if not await self.ui.click_text("领取奖励", action="journal_rewards_claim", min_confidence=0.55):
                 return RoutineResult(name, "failed", "「领取奖励」按钮点击失败")
+            claimed = True
             await self.ui.sleep(0.8)
+        if not submitted and not claimed:
+            snippet = self._ocr_snippet(panel)
+            await self.ui.log(
+                "warning",
+                f"加页手记日常 {name}: 未识别到可执行的提交/领取按钮，OCR={snippet}",
+            )
+            return RoutineResult(
+                name, "unavailable", f"每日任务页未识别到提交/领取按钮（OCR: {snippet}）"
+            )
         popup = await self.ui.wait_for("确认记录", "获得新记忆", "已领取", timeout=5.0)
         if popup is not None and popup.text.has("确认记录", "获得新记忆", min_confidence=0.55):
             confirmed = await self.ui.click_text("确认记录", action="journal_rewards_confirm", min_confidence=0.55)

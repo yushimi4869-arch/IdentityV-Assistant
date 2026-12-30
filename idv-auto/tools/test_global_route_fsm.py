@@ -7460,13 +7460,13 @@ class Fix140658CountdownAndChestNativeTests(unittest.TestCase):
         self.assertIs(c2.should_defer_threshold_evac(now=300.0), True)
 
     def test_production_countdown_evac_margin_covers_extraction(self):
-        """b58：生产硬保底必须 ≥300s（实测完整撤离 3m17s~3m33s + 余量）。"""
+        """b82：基于 20261230 10/10 实测撤离 115–229s（中位 162s），硬保底 240s / 阈值 270s。"""
         gr = config.GLOBAL_ROUTE
         hard = float(gr.get("raid_countdown_hard_evac_sec", 0.0) or 0.0)
         thresh = float(gr.get("raid_countdown_threshold_evac_sec", 0.0) or 0.0)
-        self.assertGreaterEqual(hard, 300.0, "硬保底倒计时不足，达标局会跑到超时")
+        self.assertGreaterEqual(hard, 240.0, "硬保底倒计时不足，达标局可能跑到超时")
         self.assertGreaterEqual(thresh, hard, "阈值撤离不应晚于硬保底")
-        # 用生产新值模拟：余 290s 就该硬保底切撤离（旧 210/165 不会触发）。
+        # 用生产新值模拟：余 230s 触发硬保底切撤离。
         c, ctx = self._ctl(
             raid_countdown_evac_enabled=True,
             raid_countdown_threshold_evac_sec=thresh,
@@ -7474,7 +7474,7 @@ class Fix140658CountdownAndChestNativeTests(unittest.TestCase):
             time_budget_sec=570.0)
         c._started_at = 0.0
         c._raid_deadline_at = 500.0
-        c.tick(ctx, 210.0, lambda *a, **kw: True,
+        c.tick(ctx, 270.0, lambda *a, **kw: True,
                ready={"motion": True, "nav_map": True})
         self.assertTrue(c._evac_mode)
         self.assertEqual(c._evac_reason, "raid_countdown")
@@ -17183,6 +17183,7 @@ class B60OutdoorDetourHardeningTests(unittest.TestCase):
     def test_north_edge_lift_stall_transitions_directly_to_cross(self):
         c, logs = self._ctl(
             exit_outdoor_detour_min_y=230.0,
+            exit_outdoor_detour_lift_overshoot_enabled=False,
         )
         c._od_detour_state = "lift"
         c._od_detour_origin = (1189.0, 420.0)
@@ -17260,6 +17261,459 @@ class B60OutdoorDetourHardeningTests(unittest.TestCase):
         self.assertEqual(gr["run_refresh_min_dist_px"], 40.0)
         self.assertTrue(gr["exit_outdoor_prelift_enabled"])
         self.assertEqual(en["skew_step_shrink_max_dist_px"], 90.0)
+
+
+class B82FixesTests(unittest.TestCase):
+    """b82 四项 D006 修复回归测试（Fix A / B / C / D）。"""
+
+    class _PitchMotion:
+        def __init__(self):
+            self.events = []
+
+        def turn_deg(self, deg):
+            self.events.append(("turn_deg", float(deg)))
+            return True
+
+        def pitch_deg(self, deg):
+            self.events.append(("pitch_deg", float(deg)))
+            return True
+
+        def move(self, forward=0, strafe=0, run=False):
+            self.events.append(("move", forward, strafe, run))
+            return True
+
+        def stop(self):
+            self.events.append(("stop",))
+            return True
+
+    @staticmethod
+    def _act(ctx, label, ready, fn=None, *a, **kw):
+        if fn is not None:
+            fn(*a, **kw)
+        return True
+
+    def _ctl(self, **cfg):
+        c = dict(
+            open_wait_sec=0.0, view_retry_gap_sec=0.0, fullview_wait_sec=0.0,
+            step_sec=0.0, settle_sec=0.0, target_timeout_sec=0.0,
+            locate_fallback_sec=0.0, evac_via_astar=True, evac_on_timeout=False,
+            door_approach_step_sec=0.0, door_prompt_wait_sec=0.0,
+            door_sweep_settle_sec=0.0, door_phase_timeout_sec=0.0,
+            door_blind_f_enabled=False,
+            chest_native_footprint_step_sec=0.0, chest_native_step_sec=0.0,
+            chest_native_orbit_hold_sec=0.0, stuck_jump_hold_sec=0.0,
+            door_cooldown_sec=0.0,
+        )
+        c.update(cfg)
+        ctx = FakeCtx()
+        ctx.motion = self._PitchMotion()
+        aligner = FakeAligner()
+        ctrl = GlobalRouteController(
+            cfg=c, graph=FakeGraph(), aligner=aligner,
+            map_reader=FakeMapReader(), q_reader=FakeQ(),
+            navigator=FakeNavigator(),
+            open_map_fn=lambda *a, **k: True,
+            close_map_fn=lambda *a, **k: True,
+            clock=lambda: 100.0, log=ctx.log)
+        ctrl._close_map = lambda _c, _a: True
+        ctrl._save_live_snap = lambda *_a, **_k: False
+        return ctrl, ctx
+
+    def _prep_cn(self, **cfg):
+        c, ctx = self._ctl(chest_native_nav_enabled=True, **cfg)
+        c._target = {"id": "map_chest_10", "kind": "xy",
+                     "xy": (486.6, 114.6), "screen_xy": (900, 500)}
+        c._begin_chest_native(ctx, 100.0, {}, self._act,
+                              {"motion": True, "nav_map": True})
+        return c, ctx
+
+    def test_a1_refresh_q_budget_on_timeout_and_signal_lost_and_d006(self):
+        # timeout (ON)
+        c, ctx = self._prep_cn(chest_native_refresh_q_budget_enabled=True,
+                               chest_native_timeout_sec=5.0)
+        c._q_t0, c._q_done = 1.0, True
+        c._tick_chest_native(ctx, 106.0, self._act, {"motion": True},
+                             types.SimpleNamespace(door=None))
+        self.assertEqual(c.phase, Q_START)
+        self.assertEqual(c._q_t0, 106.0)
+        self.assertFalse(c._q_done)
+        # signal_lost footprint branch (ON)
+        c2, ctx2 = self._prep_cn(chest_native_refresh_q_budget_enabled=True,
+                                 chest_native_footprint_max_scans=0,
+                                 chest_native_signal_grace_sec=1.0)
+        c2._q_t0, c2._q_done = 2.0, True
+        p_lost = types.SimpleNamespace(footprints={"found": False}, door=None)
+        c2._tick_chest_native(ctx2, 101.0, self._act, {"motion": True}, p_lost)
+        c2._tick_chest_native(ctx2, 102.5, self._act, {"motion": True}, p_lost)
+        self.assertEqual(c2.phase, Q_START)
+        self.assertEqual(c2._q_t0, 102.5)
+        self.assertFalse(c2._q_done)
+        # signal_lost legacy branch (ON)
+        c3, ctx3 = self._prep_cn(chest_native_refresh_q_budget_enabled=True,
+                                 chest_native_footprint_enabled=False,
+                                 chest_native_signal_grace_sec=1.0)
+        c3._q_t0, c3._q_done = 3.0, True
+        p_l = types.SimpleNamespace(eye={"found": False}, arrow={"found": False}, door=None)
+        c3._tick_chest_native(ctx3, 101.0, self._act, {"motion": True}, p_l)
+        c3._tick_chest_native(ctx3, 102.5, self._act, {"motion": True}, p_l)
+        self.assertEqual(c3.phase, Q_START)
+        self.assertEqual(c3._q_t0, 102.5)
+        self.assertFalse(c3._q_done)
+        # D006 OFF keeps stale _q_t0 / _q_done
+        c4, ctx4 = self._prep_cn(chest_native_refresh_q_budget_enabled=False,
+                                 chest_native_timeout_sec=5.0)
+        c4._q_t0, c4._q_done = 4.0, True
+        c4._tick_chest_native(ctx4, 106.0, self._act, {"motion": True},
+                              types.SimpleNamespace(door=None))
+        self.assertEqual(c4.phase, Q_START)
+        self.assertEqual(c4._q_t0, 4.0)
+        self.assertTrue(c4._q_done)
+
+    def test_a2_eye_flicker_reset_cap_and_total_scan_cap(self):
+        c, ctx = self._prep_cn(chest_native_eye_flicker_max_resets=3,
+                               chest_native_max_total_scans=5,
+                               chest_native_footprint_max_scans=9,
+                               chest_native_obstacle_avoid_enabled=False)
+        p_none = types.SimpleNamespace(footprints={"found": False}, eye={"found": False}, door=None)
+        p_eye = types.SimpleNamespace(footprints={"found": False}, eye={"found": True, "dx_norm": 0.1}, door=None)
+        for i in range(3):
+            c._tick_chest_native(ctx, 101.0 + i * 2, self._act, {"motion": True}, p_none)
+            c._tick_chest_native(ctx, 102.0 + i * 2, self._act, {"motion": True}, p_eye)
+        self.assertEqual(c._chest_native_eye_resets, 3)
+        self.assertEqual(c._chest_native_total_scans, 3)
+        # 第 3 次 flicker 后不再把 _chest_native_scans 清零，且 total_scans 持续累加
+        self.assertEqual(c._chest_native_scans, 1)
+        c._tick_chest_native(ctx, 110.0, self._act, {"motion": True}, p_none)
+        c._tick_chest_native(ctx, 111.0, self._act, {"motion": True}, p_none)
+        self.assertEqual(c._chest_native_total_scans, 5)
+        self.assertEqual(c._chest_native_scans, 3)
+        # 已达 total_scans=5 上限 → 不再扫，转 signal_lost 宽限 → Q_START
+        c.chest_native_signal_grace_sec = 0.5
+        c._tick_chest_native(ctx, 112.0, self._act, {"motion": True}, p_none)
+        c._tick_chest_native(ctx, 113.0, self._act, {"motion": True}, p_none)
+        self.assertEqual(c.phase, Q_START)
+
+    def test_a3_arrow_align_in_footprint_branch_and_behind_bearing_and_d006(self):
+        c, ctx = self._prep_cn(chest_native_arrow_align_enabled=True,
+                               chest_native_turn_deg=28.0)
+        # bearing=0 (正右) → delta=+90 (右转，钳制 +28)，abs(90)>75 不前移 w
+        n0 = len(ctx.motion.events)
+        p_r = types.SimpleNamespace(footprints={"found": False}, eye={"found": False},
+                                    arrow={"found": True, "bearing": 0.0}, door=None)
+        c._tick_chest_native(ctx, 101.0, self._act, {"motion": True}, p_r)
+        ev = ctx.motion.events[n0:]
+        self.assertIn(("turn_deg", 28.0), ev)
+        self.assertFalse(any(e[0] == "move" for e in ev))
+        # bearing=180 (正左) → delta=-90 (左转，钳制 -28)，不前移 w
+        n1 = len(ctx.motion.events)
+        p_l = types.SimpleNamespace(footprints={"found": False}, eye={"found": False},
+                                    arrow={"found": True, "bearing": 180.0}, door=None)
+        c._tick_chest_native(ctx, 102.0, self._act, {"motion": True}, p_l)
+        ev = ctx.motion.events[n1:]
+        self.assertIn(("turn_deg", -28.0), ev)
+        self.assertFalse(any(e[0] == "move" for e in ev))
+        # bearing=-90 (正后方) → delta=-180 (原地掉头，钳制 -28)，绝不倒走
+        n2 = len(ctx.motion.events)
+        p_b = types.SimpleNamespace(footprints={"found": False}, eye={"found": False},
+                                    arrow={"found": True, "bearing": -90.0}, door=None)
+        c._tick_chest_native(ctx, 103.0, self._act, {"motion": True}, p_b)
+        ev = ctx.motion.events[n2:]
+        self.assertIn(("turn_deg", -28.0), ev)
+        self.assertFalse(any(e[0] == "move" for e in ev))
+        # bearing=90 (正前方) → delta=0 (不转) + 前移 w
+        n3 = len(ctx.motion.events)
+        p_f = types.SimpleNamespace(footprints={"found": False}, eye={"found": False},
+                                    arrow={"found": True, "bearing": 90.0}, door=None)
+        c._tick_chest_native(ctx, 104.0, self._act, {"motion": True}, p_f)
+        ev = ctx.motion.events[n3:]
+        self.assertFalse(any(e[0] == "turn_deg" for e in ev))
+        self.assertIn(("move", 1, 0, False), ev)
+        # D006 OFF：忽略 arrow 直接扫链
+        c_off, ctx_off = self._prep_cn(chest_native_arrow_align_enabled=False,
+                                       chest_native_footprint_scan_deg=40.0)
+        n4 = len(ctx_off.motion.events)
+        c_off._tick_chest_native(ctx_off, 101.0, self._act, {"motion": True}, p_f)
+        self.assertIn(("turn_deg", 40.0), ctx_off.motion.events[n4:])
+        self.assertEqual(c_off._chest_native_scans, 1)
+
+    def test_a4_stall_low_obstacle_jump_and_tall_screen_orbit_and_d006(self):
+        import numpy as np
+        # 1) 低矮障碍优先跳跃越障
+        c, ctx = self._prep_cn(chest_native_obstacle_avoid_enabled=True,
+                               chest_native_stall_ticks=2,
+                               chest_native_jump_max=1,
+                               chest_native_orbit_max=2)
+        static_frame = np.full((100, 160, 3), 120, dtype=np.uint8)
+        ctx.frame = static_frame
+        c._low_obstacle_fn = lambda _f: {"valid": True, "is_low_obstacle": True}
+        p_fp = types.SimpleNamespace(footprints={"found": True, "dx_norm": 0.0}, door=None)
+        c._tick_chest_native(ctx, 101.0, self._act, {"motion": True}, p_fp)
+        c._tick_chest_native(ctx, 102.0, self._act, {"motion": True}, p_fp)
+        self.assertEqual(c._chest_native_jumps, 1)
+        self.assertIn(("key_tap", "space"), ctx.inp.events)
+        # 2) 再次卡滞且 jump 已满 → 侧移绕行交替 a/d + 回转
+        n0 = len(ctx.motion.events)
+        c._tick_chest_native(ctx, 103.0, self._act, {"motion": True}, p_fp)
+        c._tick_chest_native(ctx, 104.0, self._act, {"motion": True}, p_fp)
+        self.assertEqual(c._chest_native_orbits, 1)
+        ev1 = ctx.motion.events[n0:]
+        self.assertIn(("move", 0, -1, False), ev1)   # side "a"
+        self.assertIn(("turn_deg", 25.0), ev1)
+        # 下一次绕行切 "d" 并反向回转 -25°
+        n1 = len(ctx.motion.events)
+        c._tick_chest_native(ctx, 105.0, self._act, {"motion": True}, p_fp)
+        c._tick_chest_native(ctx, 106.0, self._act, {"motion": True}, p_fp)
+        self.assertEqual(c._chest_native_orbits, 2)
+        ev2 = ctx.motion.events[n1:]
+        self.assertIn(("move", 0, 1, False), ev2)    # side "d"
+        self.assertIn(("turn_deg", -25.0), ev2)
+        # 3) D006 OFF 不触发跳越/侧移
+        c_off, ctx_off = self._prep_cn(chest_native_obstacle_avoid_enabled=False,
+                                       chest_native_stall_ticks=1)
+        ctx_off.frame = static_frame
+        c_off._low_obstacle_fn = lambda _f: {"valid": True, "is_low_obstacle": True}
+        c_off._tick_chest_native(ctx_off, 101.0, self._act, {"motion": True}, p_fp)
+        c_off._tick_chest_native(ctx_off, 102.0, self._act, {"motion": True}, p_fp)
+        self.assertEqual(c_off._chest_native_jumps, 0)
+        self.assertEqual(c_off._chest_native_orbits, 0)
+
+    def test_b1_door_tight_approach_and_d006(self):
+        c, ctx = self._ctl(door_approach_verify=True, door_interact_px=24.0,
+                           door_tight_approach_px=10.0, door_sweep_enabled=True,
+                           door_sweep_views=1, door_approach_rounds=2,
+                           door_approach_steps=3, door_approach_max_steps=24,
+                           door_approach_step_px=4.0, door_visual_face_enabled=False)
+        c.phase = DOOR_OPEN
+        c._door_target_canvas = (300.0, 400.0)
+        c._door_from_xy = (270.0, 400.0)
+        c._door_stage = "approach"
+        c._door_steps_left = 0
+        c._door_next_at = 0.0
+        c._aligner.obs = {"ok": True, "x": 286.0, "y": 400.0, "scale": 1.0,
+                          "player_screen": (960.0, 540.0)}  # 距门 14px (10 < 14 <= 24)
+        c._tick_door_open(ctx, 100.0, self._act, {"motion": True, "nav_map": True},
+                          types.SimpleNamespace(door={"present": False}))
+        self.assertGreater(c._door_steps_left, 0, "14px > 10px 应继续逼近")
+        self.assertEqual(c._door_stage, "approach")
+        # D006 OFF (0.0) 回退 door_interact_px=24 → 14 <= 24 直接进扫视
+        c2, ctx2 = self._ctl(door_approach_verify=True, door_interact_px=24.0,
+                             door_tight_approach_px=0.0, door_sweep_enabled=True,
+                             door_sweep_views=1, door_approach_rounds=2,
+                             door_visual_face_enabled=False)
+        c2.phase = DOOR_OPEN
+        c2._door_target_canvas = (300.0, 400.0)
+        c2._door_from_xy = (270.0, 400.0)
+        c2._door_stage = "approach"
+        c2._door_steps_left = 0
+        c2._door_next_at = 0.0
+        c2._aligner.obs = {"ok": True, "x": 286.0, "y": 400.0, "scale": 1.0,
+                           "player_screen": (960.0, 540.0)}
+        c2._tick_door_open(ctx2, 100.0, self._act, {"motion": True, "nav_map": True},
+                           types.SimpleNamespace(door={"present": False}))
+        self.assertEqual(c2._door_steps_left, 0)
+        self.assertEqual(c2._door_stage, "sweep")
+
+    def test_b2_door_visual_face_turns_toward_brown_gate_and_mock_safe_and_d006(self):
+        import numpy as np
+        # 构造 1920x1080 黑帧，仅右侧 ROI (1160..1560, 180..900) 涂棕色 (BGR≈(40,90,150))
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        frame[200:880, 1200:1520] = (40, 90, 150)
+        c, ctx = self._ctl(door_visual_face_enabled=True, door_approach_verify=False,
+                           door_sweep_enabled=True, door_sweep_views=1,
+                           door_visual_turn_deg=22.0, door_visual_max_turns=2)
+        ctx.frame = frame
+        c.phase = DOOR_OPEN
+        c._door_target_canvas = (300.0, 400.0)
+        c._door_from_xy = (290.0, 400.0)
+        c._door_stage = "approach"
+        c._door_steps_left = 0
+        c._door_next_at = 0.0
+        c._tick_door_open(ctx, 100.0, self._act, {"motion": True, "nav_map": True},
+                          types.SimpleNamespace(door={"present": False}))
+        self.assertEqual(c._door_visual_turns, 1)
+        self.assertIn(("turn_deg", 22.0), ctx.motion.events)
+        self.assertEqual(c._door_stage, "approach", "视觉转向后先复查门气泡，不直接进扫视")
+        # 左侧棕门应向左转 -22°
+        frame_l = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        frame_l[200:880, 400:720] = (40, 90, 150)
+        ctx.frame = frame_l
+        c._door_next_at = 0.0
+        c._tick_door_open(ctx, 101.0, self._act, {"motion": True, "nav_map": True},
+                          types.SimpleNamespace(door={"present": False}))
+        self.assertEqual(c._door_visual_turns, 2)
+        self.assertIn(("turn_deg", -22.0), ctx.motion.events)
+        # mock/None 帧安全跳过，直接进 sweep
+        c_m, ctx_m = self._ctl(door_visual_face_enabled=True, door_approach_verify=False,
+                               door_sweep_enabled=True, door_sweep_views=1)
+        ctx_m.frame = None
+        c_m.phase = DOOR_OPEN
+        c_m._door_stage = "approach"
+        c_m._door_steps_left = 0
+        c_m._door_next_at = 0.0
+        c_m._tick_door_open(ctx_m, 100.0, self._act, {"motion": True, "nav_map": True},
+                            types.SimpleNamespace(door={"present": False}))
+        self.assertEqual(c_m._door_visual_turns, 0)
+        self.assertEqual(c_m._door_stage, "sweep")
+        # D006 OFF 不做棕色门面转向
+        c_off, ctx_off = self._ctl(door_visual_face_enabled=False, door_approach_verify=False,
+                                   door_sweep_enabled=True, door_sweep_views=1)
+        ctx_off.frame = frame
+        c_off.phase = DOOR_OPEN
+        c_off._door_stage = "approach"
+        c_off._door_steps_left = 0
+        c_off._door_next_at = 0.0
+        c_off._tick_door_open(ctx_off, 100.0, self._act, {"motion": True, "nav_map": True},
+                              types.SimpleNamespace(door={"present": False}))
+        self.assertEqual(c_off._door_visual_turns, 0)
+        self.assertEqual(c_off._door_stage, "sweep")
+
+    def test_c_outdoor_lift_overshoot_r06_trace_and_d006(self):
+        # R06 实测轨迹：goal_y=361, tol=20, 374↔342 一步 31.5px → ON 时 1 拍切 cross
+        c, _ctx = self._ctl(exit_outdoor_detour_lift_overshoot_enabled=True,
+                            exit_outdoor_detour_tol_px=20.0)
+        c._od_detour_state = "lift"
+        c._od_detour_dir = -1.0
+        c._od_detour_origin = (1200.0, 531.0)
+        c._od_detour_goal_y = 361.0
+        c._od_detour_goal_x = 920.0
+        out = c._od_detour_update((1200.0, 374.0))
+        self.assertEqual(c._od_detour_state, "cross")
+        self.assertEqual(out[2], "b47绕行·横穿")
+        # 过冲到 342 同样 1 拍切 cross
+        c._od_detour_state = "lift"
+        out2 = c._od_detour_update((1200.0, 342.0))
+        self.assertEqual(c._od_detour_state, "cross")
+        self.assertEqual(out2[2], "b47绕行·横穿")
+        # 未到达 (405) 仍继续抬升
+        c._od_detour_state = "lift"
+        out3 = c._od_detour_update((1200.0, 405.0))
+        self.assertEqual(c._od_detour_state, "lift")
+        self.assertEqual(out3[2], "b47绕行·抬升")
+        # D006 OFF 回退 abs(dy)<=12.0 → 374 (dy=-13) 继续抬升
+        c_off, _ctx_off = self._ctl(exit_outdoor_detour_lift_overshoot_enabled=False,
+                                    exit_outdoor_detour_tol_px=20.0)
+        c_off._od_detour_state = "lift"
+        c_off._od_detour_dir = -1.0
+        c_off._od_detour_origin = (1200.0, 531.0)
+        c_off._od_detour_goal_y = 361.0
+        c_off._od_detour_goal_x = 920.0
+        out_off = c_off._od_detour_update((1200.0, 374.0))
+        self.assertEqual(c_off._od_detour_state, "lift")
+        self.assertEqual(out_off[2], "b47绕行·抬升")
+        # b60 贴北界逻辑在 b82 开启且 y=255 (25px > tol=20, <= min_y+30) 时仍生效
+        c_ne, _ctx_ne = self._ctl(exit_outdoor_detour_lift_overshoot_enabled=True,
+                                  exit_outdoor_detour_min_y=230.0,
+                                  exit_outdoor_detour_tol_px=20.0)
+        c_ne._od_detour_state = "lift"
+        c_ne._od_detour_origin = (1189.0, 420.0)
+        c_ne._od_detour_dir = -1.0
+        c_ne._od_detour_goal_y = 230.0
+        c_ne._od_detour_goal_x = 909.0
+        c_ne._od_detour_update((1189.0, 255.0))
+        c_ne._od_detour_update((1189.0, 255.0))
+        out_ne = c_ne._od_detour_update((1189.0, 255.0))
+        self.assertEqual(c_ne._od_detour_state, "cross")
+        self.assertEqual(out_ne[2], "b47绕行·横穿")
+
+    def test_d_b82_config_keys_and_countdown_defaults(self):
+        gr = config.GLOBAL_ROUTE
+        self.assertEqual(gr["raid_countdown_threshold_evac_sec"], 270.0)
+        self.assertEqual(gr["raid_countdown_hard_evac_sec"], 240.0)
+        self.assertTrue(gr["chest_native_refresh_q_budget_enabled"])
+        self.assertEqual(gr["chest_native_eye_flicker_max_resets"], 3)
+        self.assertEqual(gr["chest_native_max_total_scans"], 12)
+        self.assertTrue(gr["chest_native_arrow_align_enabled"])
+        self.assertTrue(gr["chest_native_obstacle_avoid_enabled"])
+        self.assertEqual(gr["chest_native_stall_ticks"], 3)
+        self.assertEqual(gr["chest_native_jump_max"], 2)
+        self.assertEqual(gr["chest_native_orbit_hold_sec"], 0.55)
+        self.assertEqual(gr["chest_native_orbit_max"], 4)
+        self.assertEqual(gr["door_tight_approach_px"], 10.0)
+        self.assertTrue(gr["door_visual_face_enabled"])
+        self.assertEqual(gr["door_visual_min_ratio"], 0.18)
+        self.assertEqual(gr["door_visual_ratio_gain"], 1.35)
+        self.assertEqual(gr["door_visual_turn_deg"], 22.0)
+        self.assertEqual(gr["door_visual_max_turns"], 2)
+        self.assertTrue(gr["exit_outdoor_detour_lift_overshoot_enabled"])
+        self.assertEqual(gr["door_stall_no_prompt_skip_sec"], 90.0)
+        self.assertTrue(gr["stuck_blind_sweep_inject_origin_enabled"])
+
+    def test_e_stall_no_prompt_uses_long_skip_ttl(self):
+        c, ctx = self._ctl(
+            door_sweep_enabled=False,
+            door_blind_f_enabled=False,
+            door_stall_no_prompt_skip_sec=90.0,
+            door_skip_cd_sec=20.0,
+        )
+        c._door_source = "stall"
+        c._door_target_canvas = (541.9, 107.6)
+        c._door_stage = "sweep_done"
+        c._door_next_at = 0.0
+        c._door_t0 = 100.0
+        c._door_steps_left = 0
+        c._door_verify_last_dist = 7.5
+        c._tick_door_open(ctx, 101.0, self._act, {"motion": True},
+                          types.SimpleNamespace(door={"present": False}))
+        key = c._door_skip_key((541.9, 107.6))
+        self.assertAlmostEqual(c._door_skips[key], 191.0, places=3)
+
+        c2, ctx2 = self._ctl(
+            door_sweep_enabled=False,
+            door_blind_f_enabled=False,
+            door_stall_no_prompt_skip_sec=0.0,
+            door_skip_cd_sec=20.0,
+        )
+        c2._door_source = "stall"
+        c2._door_target_canvas = (541.9, 107.6)
+        c2._door_stage = "sweep_done"
+        c2._door_next_at = 0.0
+        c2._door_t0 = 100.0
+        c2._door_steps_left = 0
+        c2._door_verify_last_dist = 7.5
+        c2._tick_door_open(ctx2, 101.0, self._act, {"motion": True},
+                           types.SimpleNamespace(door={"present": False}))
+        self.assertAlmostEqual(c2._door_skips[key], 121.0, places=3)
+
+    def test_f_blind_sweep_success_injects_origin_obstacle(self):
+        added = []
+
+        class _Nav:
+            dynamic_blocked = []
+
+            def add_dynamic_obstacle(self, xy, radius_px=14.0):
+                added.append((xy, radius_px))
+                self.dynamic_blocked.append((xy[0], xy[1], radius_px))
+                return True
+
+        c, ctx = self._ctl(stuck_blind_sweep_inject_origin_enabled=True,
+                           stuck_obstacle_radius_px=14.0)
+        c._navigator = _Nav()
+        c._blind_sweep = {
+            "origin": (384.9, 278.4),
+            "pending": ("s",),
+            "order": [],
+            "tried": [],
+            "target": "green3_chest_nw",
+        }
+        obs = {"ok": True, "x": 400.0, "y": 290.0}
+        self.assertTrue(c._blind_sweep_after_step(ctx, 50.0, obs, self._act, {"motion": True}))
+        self.assertEqual(added, [((384.9, 278.4), 14.0)])
+        self.assertTrue(c._preserve_obstacles_next)
+
+        added.clear()
+        c2, ctx2 = self._ctl(stuck_blind_sweep_inject_origin_enabled=False,
+                             stuck_obstacle_radius_px=14.0)
+        c2._navigator = _Nav()
+        c2._navigator.dynamic_blocked = []
+        c2._blind_sweep = {
+            "origin": (384.9, 278.4),
+            "pending": ("s",),
+            "order": [],
+            "tried": [],
+            "target": "green3_chest_nw",
+        }
+        self.assertTrue(c2._blind_sweep_after_step(ctx2, 50.0, obs, self._act, {"motion": True}))
+        self.assertEqual(added, [])
 
 
 if __name__ == "__main__":

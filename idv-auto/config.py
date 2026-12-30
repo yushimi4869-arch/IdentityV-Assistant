@@ -583,6 +583,9 @@ GLOBAL_ROUTE = dict(
     stuck_blind_sweep_min_px=8.0,
     # 一次盲扫结束（成功或 8 向全失败）后，再次允许盲扫的冷却（秒）。
     stuck_blind_sweep_cooldown_sec=25.0,
+    # ★ 2026-12-30 b82 Fix F（D006 可回退）：盲扫脱困成功后在原点注入临时家具阻塞圆，
+    #   防 A* 立刻重规划走回同一死角（R04 (385,280) 连续 3 目标浪费 ~150s，R10 (399,269) 34s）。
+    stuck_blind_sweep_inject_origin_enabled=True,
     # 入口厅的等待房间门也共用 gate 提示；只在入口区域允许按 F，
     # 深处遇到 gate 仍视为大门，不误按离场。
     door_gate_press_entry=True,
@@ -765,6 +768,15 @@ GLOBAL_ROUTE = dict(
     #   转向**完成后**再计 settle（旧版用转向前 tick 起点，settle 被转向耗时吃掉≈0）。
     door_approach_verify=True,
     door_interact_px=24.0,       # 门交互窗半径：重读后距门 ≤ 该值才算落进窗
+    # ★ 2026-12-30 b82（D006 可回退）：门闭环复核更紧逼近半径（0.0 = 回退 door_interact_px）。
+    #   实测 journal_20261230_203954.log：12/25 次开门 no_prompt（dist=5.2~14.2px ≤ 24 直接进 8×45° 扫视）。
+    door_tight_approach_px=10.0,
+    # ★ 2026-12-30 b82（D006 可回退）：门前无提示时复用 gate_visual.measure_brown_gate 侧偏面向修正。
+    door_visual_face_enabled=True,
+    door_visual_min_ratio=0.18,
+    door_visual_ratio_gain=1.35,
+    door_visual_turn_deg=22.0,
+    door_visual_max_turns=2,
     # ★ 2026-12-06（b23，D006 可回退）：**未标定态不抢跑关图逼近门**。
     #   `set_goal(reset_vectors=True)` 后首拍在标定探针期，`vec_w=None` 时开门相位
     #   会按默认键背向真门走 15s；True = 全览门图标命中但 `navigator.status ==
@@ -817,6 +829,9 @@ GLOBAL_ROUTE = dict(
     #   防逐个锚点反复撞同一扇打不开的门。ttl=0 或 count=0 = 关闭（仍用旧 20s TTL）。
     door_timeout_block_count=2,
     door_timeout_block_ttl_sec=180.0,
+    # ★ 2026-12-30 b82 Fix E（D006 可回退）：stall 来源开门扫完无提示（no_prompt）后的长冷却，
+    #   今晚 (542,108) 连续 7/7 no_prompt 耗 82s、(367,528) 2/2 耗 21s；0.0 = 回退 door_skip_cd_sec。
+    door_stall_no_prompt_skip_sec=90.0,
     q_scan_enabled=True,         # 关图 Q 扫描 3D 搜刮开关
     q_scan_cd_sec=1.2,           # 两次 Q 扫描最小间隔
     q_scan_settle_sec=0.65,      # Q 扫描后的稳定等待
@@ -1037,10 +1052,14 @@ GLOBAL_ROUTE = dict(
     #   第 4 局 21:13:40 带 3:52 剩余切撤离，21:16:35 倒计时耗尽失败 ⇒ 旧 210/165 根本
     #   小于完整撤离所需 ~3:30，硬保底触发时已必输。新值留出 ~1.5 分钟安全余量，
     #   倒计时 ≤5:00 无论背包是否达标立即撤离，保证达标局完整跑完提交。
+    # ★ 2026-12-30 b82（D006 回退：改回 330/300 即旧 b58 行为）：
+    #   实测 `journal_20261230_203954.log` 10/10 通关：9 局非异常撤离总耗时 115–229s
+    #   （中位 162s），旧 330s 提前放走 R01/R08/R09/R10（剩 2~3 分钟）。
+    #   调整为 4m30s（270s）阈值撤离 / 4m00s（240s）硬保底撤离，保留安全余量。
     raid_countdown_evac_enabled=True,
     raid_countdown_poll_sec=15.0,
-    raid_countdown_threshold_evac_sec=330.0,
-    raid_countdown_hard_evac_sec=300.0,
+    raid_countdown_threshold_evac_sec=270.0,
+    raid_countdown_hard_evac_sec=240.0,
     # ★ 2026-12-29 b75（夜莺 Y 键应急保底提交 · D006 可回退）：
     #   撤离剩余 ≤60s 仍未回准备房提交时，按 Y 打开「提交辞章」选中第 1 格
     #   （固定按价值降序）并确认，保底带出最高价值紫词章；使用后左侧 Y 图标消失。
@@ -1164,6 +1183,17 @@ GLOBAL_ROUTE = dict(
     chest_native_footprint_turn_deg=22.0,     # 跟脚印水平纠偏最大单拍转角（度）
     chest_native_footprint_scan_deg=40.0,     # 视野暂无脚印时低头原地水平寻链单拍转角（度）
     chest_native_footprint_max_scans=9,       # 原地寻链最大拍数（9×40°=360° 扫完无链后转入信号丢失宽限）
+    # ★ 2026-12-30 b82（D006 可回退）：CHEST_NATIVE 四修（A1 退出刷 Q 预算 / A2 防 eye 闪断重置 /
+    #   A3 脚印分支接入雷达箭头 / A4 低矮障碍跳越与高屏风侧移绕行）。
+    chest_native_refresh_q_budget_enabled=True,
+    chest_native_eye_flicker_max_resets=3,
+    chest_native_max_total_scans=12,          # 0 = 无总上限（旧行为）
+    chest_native_arrow_align_enabled=True,
+    chest_native_obstacle_avoid_enabled=True,
+    chest_native_stall_ticks=3,
+    chest_native_jump_max=2,
+    chest_native_orbit_hold_sec=0.55,
+    chest_native_orbit_max=4,
     # ★ 2026-11-30 lead（bug④ 自堵通道 · D006 可回退）：撤离段卡死重规划是否落临时家具阻塞圆。
     #   现象：旧逻辑往「朝向 exit 前方」落圆，圆(247,482)堵死东侧唯一通道、圆(170,510)堵死
     #   西侧窄条，进展闸又续保这些圆 → 脚本自己把橙线两条绕路全堵死 → 永久震荡。
@@ -1451,6 +1481,8 @@ GLOBAL_ROUTE = dict(
     exit_outdoor_prelift_x_min=1205.0,
     exit_outdoor_prelift_x_max=1275.0,
     exit_outdoor_prelift_min_y=420.0,
+    # ★ 2026-12-30 b82（D006 可回退）：b78/b47 抬升过冲防乒乓（False=旧 abs(dy)<=12.0）。
+    exit_outdoor_detour_lift_overshoot_enabled=True,
     # ---------- 实时诊断抓帧（桌面真机跑时供 Agent 侧 read_file 看画面） ----------
     # 默认关（D006）；由 work/local_normal_route.py 显式打开并按时间戳建目录。
     live_snap_enabled=False,
