@@ -42,8 +42,12 @@ _STAGE_LABELS = {
     "activity_page": "活动页",
     "lobby_song_popup": "大厅歌声弹窗",
     "journal_settle": "对局结算页",
+    "journal_active": "加页手记/对局内画面",
     "home_lobby": "归宿大厅",
 }
+
+_ANNOUNCEMENT_OCR_HINTS = ("公告", "维护", "更新", "知道了", "活动", "版本", "修复")
+_DEFAULT_ANNOUNCEMENT_HEURISTIC_MAX = 8
 
 
 def _integrity_pair(hwnd: int) -> tuple[str, str]:
@@ -115,6 +119,11 @@ class LoginLobbyTask(AutomationTask):
         self._last_recover_at = 0.0
         self._recover_clicks = 0
         self._last_frame: Any = None
+        # D006 guard against bright non-announcement frames looping forever.
+        self._announcement_guard_enabled = True
+        self._announcement_from_heuristic = False
+        self._heuristic_announcement_exhausted = False
+        self._last_ocr_snippet = "（空）"
 
     async def run(self, ctx: AutomationContext, control: TaskControl) -> TaskFinishReason:
         deadline = _ActiveDeadline(monotonic() + ctx.config.automation.login_timeout_seconds)
@@ -152,6 +161,21 @@ class LoginLobbyTask(AutomationTask):
             activity_click_index = 0
             announcement_click_index = 0
             announcement_clicks = 0
+            announcement_streak = 0
+            heuristic_announcement_streak = 0
+            self._announcement_guard_enabled = bool(
+                getattr(ctx.config.automation, "login_announcement_guard_enabled", True)
+            )
+            raw_heuristic_limit = getattr(
+                ctx.config.automation, "login_announcement_heuristic_max", None
+            )
+            heuristic_limit = (
+                _DEFAULT_ANNOUNCEMENT_HEURISTIC_MAX
+                if raw_heuristic_limit is None
+                else int(raw_heuristic_limit)
+            )
+            self._heuristic_announcement_exhausted = False
+            self._announcement_from_heuristic = False
             while True:
                 try:
                     stage, window, deadline = await self._wait_for_confirmed_stage(ctx, control, deadline)
@@ -161,7 +185,21 @@ class LoginLobbyTask(AutomationTask):
                     #   重试，最多 N 次；仍失败才按原逻辑 TIMEOUT。
                     retries = int(getattr(self, "_timeout_retries", 0))
                     limit = int(getattr(ctx.config.automation, "login_timeout_retry_max", 2) or 0)
-                    if retries >= limit:
+                    announcement_stagnant = (
+                        self._announcement_guard_enabled
+                        and heuristic_limit > 0
+                        and self._log_stage == "announcement"
+                        and announcement_streak >= heuristic_limit
+                    )
+                    if retries >= limit or announcement_stagnant:
+                        if announcement_stagnant:
+                            self._dump_timeout_frame()
+                            await self._log(
+                                ctx,
+                                f"公告页连续处理 {announcement_streak} 次仍未退出且识别超时，"
+                                f"跳过重试（OCR={self._last_ocr_snippet}）",
+                                level="warning",
+                            )
                         raise
                     self._timeout_retries = retries + 1
                     self._dump_timeout_frame()
@@ -180,11 +218,14 @@ class LoginLobbyTask(AutomationTask):
                 if stage != self._log_stage:
                     self._log_stage = stage
                     self._unchanged_streak = 0
+                    if stage != "announcement":
+                        announcement_streak = 0
+                        heuristic_announcement_streak = 0
                     await self._log(
                         ctx,
                         f"识别到登录阶段：{_STAGE_LABELS.get(stage, stage)}",
                     )
-                if stage == "home_lobby":
+                if stage in {"home_lobby", "journal_active"}:
                     break
                 if stage == "account_login":
                     announcement_clicks = 0
@@ -258,6 +299,27 @@ class LoginLobbyTask(AutomationTask):
                         action = "enter_selected_account"
                     account_click_index += 1
                 if stage in {"announcement", "activity_popup"}:
+                    if stage == last_action_stage and monotonic() - last_action_at < 2.0:
+                        await self._random_delay(ctx, control, 250, 50, deadline)
+                        continue
+                    if (
+                        stage == "announcement"
+                        and self._announcement_guard_enabled
+                        and heuristic_limit > 0
+                        and self._announcement_from_heuristic
+                        and heuristic_announcement_streak >= heuristic_limit
+                    ):
+                        self._heuristic_announcement_exhausted = True
+                        self._dump_timeout_frame()
+                        await self._log(
+                            ctx,
+                            f"启发式公告页连续处理 {heuristic_announcement_streak} 次仍未切换阶段且无公告 OCR，"
+                            f"已停止循环并结束登录等待（OCR={self._last_ocr_snippet}）",
+                            level="warning",
+                        )
+                        raise TimeoutError(
+                            f"heuristic announcement loop (OCR={self._last_ocr_snippet})"
+                        )
                     announcement_clicks += 1
                     if announcement_clicks > 2:
                         announcement_clicks = 0
@@ -266,6 +328,20 @@ class LoginLobbyTask(AutomationTask):
                         ):
                             last_action_stage = stage
                             last_action_at = monotonic()
+                            if stage == "announcement":
+                                announcement_streak += 1
+                                if self._announcement_from_heuristic:
+                                    heuristic_announcement_streak += 1
+                                else:
+                                    heuristic_announcement_streak = 0
+                                if announcement_streak > 3:
+                                    await self._log(
+                                        ctx,
+                                        f"公告页连续第 {announcement_streak} 次处理仍未退出"
+                                        f"（来源={'启发式' if self._announcement_from_heuristic else 'OCR'}，"
+                                        f"OCR={self._last_ocr_snippet}）",
+                                        level="warning",
+                                    )
                         continue
                 if point is None and stage == "lobby_song_popup":
                     # The popup blocks login completion until one of its two
@@ -313,14 +389,37 @@ class LoginLobbyTask(AutomationTask):
                 if await self._click(ctx, control, deadline, stage, point, action):
                     last_action_stage = stage
                     last_action_at = monotonic()
-            await ctx.emit(
-                "log",
-                level="info",
-                source="login_lobby",
-                message="Login completed and the home lobby was recognized",
-                data={"important": True},
-            )
-            await self._run_login_routine(ctx, control, deadline)
+                    if stage == "announcement":
+                        announcement_streak += 1
+                        if self._announcement_from_heuristic:
+                            heuristic_announcement_streak += 1
+                        else:
+                            heuristic_announcement_streak = 0
+                        if announcement_streak > 3:
+                            await self._log(
+                                ctx,
+                                f"公告页连续第 {announcement_streak} 次处理仍未退出"
+                                f"（来源={'启发式' if self._announcement_from_heuristic else 'OCR'}，"
+                                f"OCR={self._last_ocr_snippet}）",
+                                level="warning",
+                            )
+            if stage == "journal_active":
+                await ctx.emit(
+                    "log",
+                    level="info",
+                    source="login_lobby",
+                    message="已识别到游戏内/加页手记画面，结束登录任务交接后续队列",
+                    data={"important": True},
+                )
+            else:
+                await ctx.emit(
+                    "log",
+                    level="info",
+                    source="login_lobby",
+                    message="Login completed and the home lobby was recognized",
+                    data={"important": True},
+                )
+                await self._run_login_routine(ctx, control, deadline)
         except _TaskStopped:
             return TaskFinishReason.USER_STOPPED
         except TaskCancelled:
@@ -538,6 +637,8 @@ class LoginLobbyTask(AutomationTask):
         # task sits there until the login timeout.
         self._song_popup_point = None
         self._settle_continue_point = None
+        self._announcement_from_heuristic = False
+        self._last_ocr_snippet = self._format_ocr_snippet(text)
         if text.has("点击继续", "点击任意区域继续", min_confidence=0.5) and text.has(
             "迷失", "真相揭示", "带出价值", "本局提交", "本局记录", min_confidence=0.5
         ):
@@ -590,15 +691,54 @@ class LoginLobbyTask(AutomationTask):
             return "announcement"
         if text.has("点击屏幕进入游戏", min_confidence=0.55):
             return "login_landing"
+        if self._announcement_guard_enabled and self._is_journal_active_text(text):
+            return "journal_active"
         if is_login_landing(image):
             return self._classify_login_page(image)
         if is_activity_popup(image):
             return "activity_popup"
         if is_announcement(image):
+            self._announcement_from_heuristic = not text.has(
+                *_ANNOUNCEMENT_OCR_HINTS, min_confidence=0.45
+            )
+            if (
+                self._announcement_guard_enabled
+                and self._announcement_from_heuristic
+                and self._heuristic_announcement_exhausted
+            ):
+                return None
             return "announcement"
         if is_platform_choice(image):
             return "platform_choice"
         return None
+
+    @staticmethod
+    def _is_journal_active_text(text: Any) -> bool:
+        """Recognize unambiguous journal-lobby or in-match OCR anchors."""
+        return (
+            text.has("开始推演", min_confidence=0.55)
+            or text.has("探索目标", min_confidence=0.55)
+            or (
+                text.has("准备阶段", min_confidence=0.55)
+                and text.has("切换职业", min_confidence=0.55)
+            )
+            or (
+                text.has("购买道具", min_confidence=0.55)
+                and text.has("切换职业", min_confidence=0.55)
+            )
+        )
+
+    @staticmethod
+    def _format_ocr_snippet(text: Any, limit: int = 120) -> str:
+        raw = getattr(text, "text", None)
+        if not raw:
+            words = getattr(text, "words", None)
+            if words:
+                raw = " ".join(str(word) for word in sorted(words))
+        cleaned = " ".join(str(raw or "").split())
+        if not cleaned:
+            return "（空）"
+        return cleaned if len(cleaned) <= limit else f"{cleaned[:limit]}..."
 
     def _classify_login_page(self, image: Any) -> str:
         text = self._read_text(image)
