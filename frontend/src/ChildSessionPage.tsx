@@ -337,7 +337,7 @@ export default function ChildSessionPage({
           </SettingRow>
           <SettingRow
             icon="play"
-            title={zh ? "游戏就绪后自动开始加页手记" : "Auto-start once game is ready"}
+            title={zh ? "游戏就绪后选择自动开始的任务" : "Choose task to auto-start when game is ready"}
             description={
               zh
                 ? "检测到游戏窗口后仅开始加页手记，或按已启用任务顺序自动开启队列。"
@@ -346,7 +346,7 @@ export default function ChildSessionPage({
             language={language}
           >
             <select
-              aria-label={zh ? "游戏就绪后自动开始加页手记" : "Auto-start once game is ready"}
+              aria-label={zh ? "游戏就绪后选择自动开始的任务" : "Choose task to auto-start when game is ready"}
               value={autoStartMode}
               onChange={(event) => {
                 const mode = event.target.value as ChildSessionAutoStartMode;

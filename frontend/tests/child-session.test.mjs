@@ -51,6 +51,7 @@ test("primary desktop clone page renders Chinese and English controls", () => {
   }));
   assert.match(zh, /IVA 专用远程桌面分身/);
   assert.match(zh, /启动桌面分身/);
+  assert.match(zh, /游戏就绪后选择自动开始的任务/);
   assert.match(zh, /仅开始加页手记/);
   assert.match(zh, /自动按顺序开启任务队列/);
   assert.doesNotMatch(zh, /请先在「设置 → 游戏窗口」中调整/);
