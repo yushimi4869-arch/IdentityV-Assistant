@@ -140,9 +140,12 @@ export interface JournalHistoryRow {
   [key: string]: unknown;
 }
 
+export type ChildSessionAutoStartMode = "off" | "journal" | "queue";
+
 export interface ChildSessionSettings {
   auto_launch_game: boolean;
   auto_start_journal: boolean;
+  auto_start_mode?: ChildSessionAutoStartMode;
   start_muted: boolean;
   suppress_gameviewer?: boolean;
   launch_via_wts?: boolean;
@@ -175,6 +178,7 @@ export interface ChildSessionHostState {
   muted: boolean;
   auto_launch_game: boolean;
   auto_start_journal: boolean;
+  auto_start_mode?: ChildSessionAutoStartMode;
   started_at: string | null;
   last_error: string | null;
 }
@@ -184,6 +188,7 @@ export interface RuntimeSessionInfo {
   session_id: number;
   auto_launch_game: boolean;
   auto_start_journal: boolean;
+  auto_start_mode?: ChildSessionAutoStartMode;
 }
 
 export type OverlayMode = "off" | "sidebar" | "corner";

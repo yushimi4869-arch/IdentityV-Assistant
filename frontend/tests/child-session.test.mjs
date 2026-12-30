@@ -35,6 +35,7 @@ test("child session defaults disable auto launch/journal and start muted", () =>
   assert.deepEqual(DEFAULT_CHILD_SESSION_SETTINGS, {
     auto_launch_game: false,
     auto_start_journal: false,
+    auto_start_mode: "off",
     start_muted: true,
   });
 });
@@ -50,6 +51,8 @@ test("primary desktop clone page renders Chinese and English controls", () => {
   }));
   assert.match(zh, /IVA 专用远程桌面分身/);
   assert.match(zh, /启动桌面分身/);
+  assert.match(zh, /仅开始加页手记/);
+  assert.match(zh, /自动按顺序开启任务队列/);
   assert.doesNotMatch(zh, /请先在「设置 → 游戏窗口」中调整/);
 
   const en = renderToStaticMarkup(createElement(ChildSessionPage, {

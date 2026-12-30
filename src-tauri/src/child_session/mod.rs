@@ -13,9 +13,10 @@ pub mod types;
 
 use std::sync::OnceLock;
 use types::{
-    parse_host_cli_args, settings_from_value, ChildSessionEnvReport, ChildSessionHostState,
-    ChildSessionSettings, RuntimeSessionInfo, ARG_AUTO_LAUNCH_GAME, ARG_AUTO_START_JOURNAL,
-    ARG_CHILD_SESSION_HOST, ARG_IN_CHILD_SESSION, ARG_START_MUTED, ARG_START_UNMUTED,
+    normalize_auto_start_mode, parse_host_cli_args, settings_from_value, ChildSessionEnvReport,
+    ChildSessionHostState, ChildSessionSettings, RuntimeSessionInfo, ARG_AUTO_LAUNCH_GAME,
+    ARG_AUTO_START_JOURNAL, ARG_AUTO_START_QUEUE, ARG_CHILD_SESSION_HOST, ARG_IN_CHILD_SESSION,
+    ARG_START_MUTED, ARG_START_UNMUTED, AUTO_START_JOURNAL, AUTO_START_QUEUE,
 };
 
 pub use types::migrate;
@@ -272,8 +273,16 @@ pub async fn child_session_start(
         if cfg.auto_launch_game {
             cmd.arg(ARG_AUTO_LAUNCH_GAME);
         }
-        if cfg.auto_start_journal {
-            cmd.arg(ARG_AUTO_START_JOURNAL);
+        let auto_mode =
+            normalize_auto_start_mode(Some(cfg.auto_start_mode.as_str()), cfg.auto_start_journal);
+        match auto_mode.as_str() {
+            AUTO_START_QUEUE => {
+                cmd.arg(ARG_AUTO_START_QUEUE);
+            }
+            AUTO_START_JOURNAL => {
+                cmd.arg(ARG_AUTO_START_JOURNAL);
+            }
+            _ => {}
         }
         cmd.arg(if cfg.start_muted {
             ARG_START_MUTED
@@ -289,7 +298,8 @@ pub async fn child_session_start(
             "已启动桌面分身预览窗 / Started child session host",
             serde_json::json!({
                 "auto_launch_game": cfg.auto_launch_game,
-                "auto_start_journal": cfg.auto_start_journal,
+                "auto_start_journal": auto_mode != "off",
+                "auto_start_mode": auto_mode,
                 "start_muted": cfg.start_muted,
             }),
         );
@@ -429,11 +439,20 @@ mod tests {
             json!({
                 "auto_launch_game": false,
                 "auto_start_journal": false,
+                "auto_start_mode": "off",
                 "start_muted": true,
                 "suppress_gameviewer": true,
                 "launch_via_wts": false,
             })
         );
+        let mut legacy = json!({"child_session": {"auto_start_journal": true}});
+        migrate(&mut legacy);
+        assert_eq!(legacy["child_session"]["auto_start_mode"], json!("journal"));
+        assert_eq!(legacy["child_session"]["auto_start_journal"], json!(true));
+        let mut queue_cfg = json!({"child_session": {"auto_start_mode": "queue", "auto_start_journal": false}});
+        migrate(&mut queue_cfg);
+        assert_eq!(queue_cfg["child_session"]["auto_start_mode"], json!("queue"));
+        assert_eq!(queue_cfg["child_session"]["auto_start_journal"], json!(true));
         settings["child_session"]["auto_launch_game"] = json!(true);
         settings["child_session"]["start_muted"] = json!(false);
         migrate(&mut settings);
@@ -450,6 +469,7 @@ mod tests {
         let defaults = ChildSessionSettings {
             auto_launch_game: true,
             auto_start_journal: false,
+            auto_start_mode: AUTO_START_OFF.into(),
             start_muted: true,
             suppress_gameviewer: false,
             launch_via_wts: false,
@@ -466,8 +486,16 @@ mod tests {
         .unwrap();
         assert!(opts.auto_launch_game);
         assert!(opts.auto_start_journal);
+        assert_eq!(opts.auto_start_mode, AUTO_START_JOURNAL);
         assert!(!opts.start_muted);
         assert!(!opts.suppress_gameviewer);
+        let opts_q = parse_host_cli_args(
+            [ARG_CHILD_SESSION_HOST, ARG_AUTO_START_QUEUE],
+            &defaults,
+        )
+        .unwrap();
+        assert!(opts_q.auto_start_journal);
+        assert_eq!(opts_q.auto_start_mode, AUTO_START_QUEUE);
     }
 
     #[test]
@@ -479,6 +507,11 @@ mod tests {
         assert_eq!(
             parse_child_cli_flags(raw_both.split_whitespace()),
             (true, true, true)
+        );
+        let raw_queue = build_child_iva_args_for_mode(true, AUTO_START_QUEUE);
+        assert_eq!(
+            parse_child_cli_flags_with_mode(raw_queue.split_whitespace()),
+            (true, true, true, AUTO_START_QUEUE.into())
         );
     }
 

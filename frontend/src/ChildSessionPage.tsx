@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { bridge } from "./bridge";
 import SettingRow, { SettingGroup } from "./SettingRow";
 import type {
+  ChildSessionAutoStartMode,
   ChildSessionEnvReport,
   ChildSessionHostState,
   ChildSessionSettings,
@@ -13,6 +14,7 @@ import "./childSession.css";
 export const DEFAULT_CHILD_SESSION_SETTINGS: ChildSessionSettings = {
   auto_launch_game: false,
   auto_start_journal: false,
+  auto_start_mode: "off",
   start_muted: true,
 };
 
@@ -36,6 +38,12 @@ export default function ChildSessionPage({
     ...DEFAULT_CHILD_SESSION_SETTINGS,
     ...settings.child_session,
   };
+  const autoStartMode: ChildSessionAutoStartMode =
+    cfg.auto_start_mode === "off" || cfg.auto_start_mode === "journal" || cfg.auto_start_mode === "queue"
+      ? cfg.auto_start_mode
+      : cfg.auto_start_journal
+        ? "journal"
+        : "off";
 
   const [envReport, setEnvReport] = useState<ChildSessionEnvReport | null>(null);
   const [envLoading, setEnvLoading] = useState(true);
@@ -329,20 +337,29 @@ export default function ChildSessionPage({
           </SettingRow>
           <SettingRow
             icon="play"
-            title={zh ? "游戏就绪后自动开始加页手记" : "Auto-start Journal once game is ready"}
+            title={zh ? "游戏就绪后自动开始加页手记" : "Auto-start once game is ready"}
             description={
               zh
-                ? "检测到游戏窗口后自动开始加页手记。"
-                : "Start Journal once the game window appears."
+                ? "检测到游戏窗口后仅开始加页手记，或按已启用任务顺序自动开启队列。"
+                : "Start Journal only, or run enabled tasks in queue order once the game window appears."
             }
             language={language}
           >
-            <input
-              type="checkbox"
-              role="switch"
-              checked={cfg.auto_start_journal}
-              onChange={(event) => onSettingsChange({ auto_start_journal: event.target.checked })}
-            />
+            <select
+              aria-label={zh ? "游戏就绪后自动开始加页手记" : "Auto-start once game is ready"}
+              value={autoStartMode}
+              onChange={(event) => {
+                const mode = event.target.value as ChildSessionAutoStartMode;
+                onSettingsChange({
+                  auto_start_mode: mode,
+                  auto_start_journal: mode !== "off",
+                });
+              }}
+            >
+              <option value="off">{zh ? "关闭" : "Off"}</option>
+              <option value="journal">{zh ? "仅开始加页手记" : "Start Journal only"}</option>
+              <option value="queue">{zh ? "自动按顺序开启任务队列" : "Auto-start enabled task queue"}</option>
+            </select>
           </SettingRow>
           <SettingRow
             icon="monitor"

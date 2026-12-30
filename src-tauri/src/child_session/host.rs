@@ -10,8 +10,8 @@ use super::{
     },
     session_launch, state_file,
     types::{
-        build_child_iva_args, ChildSessionHostState, HostCliOptions, CHILD_SESSION_HEIGHT,
-        CHILD_SESSION_WIDTH,
+        build_child_iva_args, build_child_iva_args_for_mode, ChildSessionHostState, HostCliOptions,
+        AUTO_START_OFF, CHILD_SESSION_HEIGHT, CHILD_SESSION_WIDTH,
     },
 };
 use std::ffi::c_void;
@@ -1160,9 +1160,13 @@ impl HostApp {
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
-        let args = build_child_iva_args(
+        let args = build_child_iva_args_for_mode(
             auto_flags && self.opts.auto_launch_game,
-            auto_flags && self.opts.auto_start_journal,
+            if auto_flags {
+                self.opts.auto_start_mode.as_str()
+            } else {
+                AUTO_START_OFF
+            },
         );
         match session_launch::launch_in_session(sid, &exe, &args) {
             Ok(()) => {
@@ -2104,6 +2108,7 @@ pub fn run_host_window(opts: HostCliOptions) -> i32 {
         input_locked: false,
         auto_launch_game: opts.auto_launch_game,
         auto_start_journal: opts.auto_start_journal,
+        auto_start_mode: opts.auto_start_mode.clone(),
         started_at: Some(chrono::Utc::now().to_rfc3339()),
         last_error: None,
     };

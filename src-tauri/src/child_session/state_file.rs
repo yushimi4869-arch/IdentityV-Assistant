@@ -92,6 +92,7 @@ mod tests {
             input_locked: false,
             auto_launch_game: true,
             auto_start_journal: false,
+            auto_start_mode: "off".into(),
             started_at: Some("2026-12-17T00:00:00Z".into()),
             last_error: None,
         };

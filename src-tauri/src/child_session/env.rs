@@ -345,17 +345,23 @@ mod platform {
 }
 
 pub fn detect_runtime_session() -> RuntimeSessionInfo {
-    let (flag_in_child, auto_launch_game, auto_start_journal) =
-        parse_child_cli_flags(std::env::args().skip(1));
+    let (flag_in_child, auto_launch_game, auto_start_journal, auto_start_mode) =
+        super::types::parse_child_cli_flags_with_mode(std::env::args().skip(1));
     #[cfg(windows)]
     {
         let sid = platform::current_session_id();
         let in_child_session = flag_in_child || platform::is_rdp_session();
+        let mode = if in_child_session {
+            auto_start_mode
+        } else {
+            super::types::AUTO_START_OFF.into()
+        };
         RuntimeSessionInfo {
             in_child_session,
             session_id: sid,
             auto_launch_game: in_child_session && auto_launch_game,
             auto_start_journal: in_child_session && auto_start_journal,
+            auto_start_mode: mode,
         }
     }
     #[cfg(not(windows))]
@@ -365,6 +371,7 @@ pub fn detect_runtime_session() -> RuntimeSessionInfo {
             session_id: 0,
             auto_launch_game: false,
             auto_start_journal: false,
+            auto_start_mode: super::types::AUTO_START_OFF.into(),
         }
     }
 }

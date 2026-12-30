@@ -857,10 +857,16 @@ const nav: Array<{ id: Page; icon: IconName }> = [
   { id: "settings", icon: "settings" },
 ];
 const TASK_ORDER_KEY = "idv-assistant:task-order";
-function applyTaskOrder(items: TaskItem[]): TaskItem[] {
+function applyTaskOrder(items: TaskItem[], fallbackOrder?: string[]): TaskItem[] {
   try {
-    const raw: unknown = JSON.parse(localStorage.getItem(TASK_ORDER_KEY) ?? "[]");
-    if (!Array.isArray(raw) || !raw.length) return items;
+    const stored: unknown = JSON.parse(localStorage.getItem(TASK_ORDER_KEY) ?? "[]");
+    const raw =
+      Array.isArray(stored) && stored.length
+        ? stored
+        : Array.isArray(fallbackOrder) && fallbackOrder.length
+          ? fallbackOrder
+          : [];
+    if (!raw.length) return items;
     const rank = new Map<string, number>();
     raw.forEach((id, idx) => { if (typeof id === "string" && !rank.has(id)) rank.set(id, idx); });
     return [...items].sort((a, b) => (rank.get(a.id) ?? 9999) - (rank.get(b.id) ?? 9999));
@@ -1217,6 +1223,8 @@ export default function App() {
   engineStatusRef.current = engineState(snapshot);
   const [tasks, setTasks] = useState<TaskItem[]>(() => applyTaskOrder(initialTasks));
   const enabledTaskIds = tasks.filter((task) => task.enabled).map((task) => task.id).join(",");
+  const enabledTaskIdsRef = useRef(enabledTaskIds);
+  enabledTaskIdsRef.current = enabledTaskIds;
   const requestedTaskQueueRef = useRef<string[]>([]);
   const activeTaskIdRef = useRef<string | null>(null);
   // Last task chosen on the Tasks page; global start falls back to journal.
@@ -1446,18 +1454,21 @@ export default function App() {
       .loadSettings()
       .then((loaded) => {
         if (disposed) return;
-        const enabled = new Set(
-          (loaded.tasks?.enabled ?? defaults.tasks.enabled).map((id) =>
-            id === "home_book" ? "blackjack" : id,
-          ),
+        const rawEnabled = (loaded.tasks?.enabled ?? defaults.tasks.enabled).map((id) =>
+          id === "home_book" ? "blackjack" : id,
         );
-        setTasks(applyTaskOrder(initialTasks.map((task) => ({ ...task, enabled: enabled.has(task.id) }))));
+        const enabled = new Set(rawEnabled);
+        const orderedTasks = applyTaskOrder(
+          initialTasks.map((task) => ({ ...task, enabled: enabled.has(task.id) })),
+          rawEnabled,
+        );
+        setTasks(orderedTasks);
         const journalState = hydrateJournal(loaded);
         const hydrated: Settings = {
           ...defaults,
           ...loaded,
           child_session: { ...DEFAULT_CHILD_SESSION_SETTINGS, ...loaded.child_session },
-          tasks: { enabled: initialTasks.filter((task) => enabled.has(task.id)).map((task) => task.id) },
+          tasks: { enabled: orderedTasks.filter((task) => task.enabled).map((task) => task.id) },
           app: { ...defaults.app, ...loaded.app },
           engine: { ...defaults.engine, ...loaded.engine },
           game_window: { ...defaults.game_window, ...loaded.game_window },
@@ -1822,6 +1833,7 @@ export default function App() {
     session_id: 0,
     auto_launch_game: false,
     auto_start_journal: false,
+    auto_start_mode: "off",
   });
   const [childAutoStartBanner, setChildAutoStartBanner] = useState<string | null>(null);
   const childAutoStartStartedRef = useRef(false);
@@ -1837,7 +1849,13 @@ export default function App() {
   }, []);
   useEffect(() => {
     if (!settingsLoaded || !runtimeSession.in_child_session || childAutoStartStartedRef.current) return;
-    if (!runtimeSession.auto_launch_game && !runtimeSession.auto_start_journal) return;
+    const autoStartMode =
+      runtimeSession.auto_start_mode === "off" || runtimeSession.auto_start_mode === "journal" || runtimeSession.auto_start_mode === "queue"
+        ? runtimeSession.auto_start_mode
+        : runtimeSession.auto_start_journal
+          ? "journal"
+          : "off";
+    if (!runtimeSession.auto_launch_game && autoStartMode === "off") return;
     childAutoStartStartedRef.current = true;
     childAutoStartCancelledRef.current = false;
     const sleep = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
@@ -1857,8 +1875,13 @@ export default function App() {
             appendLog("warning", `${zh ? "分身自动启动游戏未完成：" : "Clone auto-launch game failed: "}${asMessage(error)}`, "child_session", true);
           }
         }
-        if (runtimeSession.auto_start_journal && !childAutoStartCancelledRef.current) {
-          setChildAutoStartBanner(zh ? "等待第五人格窗口就绪后自动开始加页手记（如首次登录请先完成登录）…" : "Waiting for Identity V window to auto-start Journal…");
+        if (autoStartMode !== "off" && !childAutoStartCancelledRef.current) {
+          const isQueue = autoStartMode === "queue";
+          setChildAutoStartBanner(
+            isQueue
+              ? zh ? "等待第五人格窗口就绪后自动按顺序开启任务队列…" : "Waiting for Identity V window to auto-start task queue…"
+              : zh ? "等待第五人格窗口就绪后自动开始加页手记（如首次登录请先完成登录）…" : "Waiting for Identity V window to auto-start Journal…",
+          );
           if (["stopped", "error"].includes(engineStatusRef.current)) {
             await bridge.startEngine().catch(() => {});
             for (let i = 0; i < 25 && !childAutoStartCancelledRef.current && ["stopped", "starting", "error"].includes(engineStatusRef.current); i += 1) {
@@ -1873,10 +1896,24 @@ export default function App() {
             await sleep(1500);
           }
           if (found && !childAutoStartCancelledRef.current) {
-            appendLog("info", zh ? "分身内已检测到第五人格窗口，自动开始加页手记" : "Game window detected in clone; starting Journal task", "child_session", true);
-            await sendEngineCommand("分身自动任务", { type: "start_tasks", tasks: ["login_lobby", "journal"] });
+            const queue = isQueue
+              ? enabledTaskIdsRef.current.split(",").filter(Boolean)
+              : ["login_lobby", "journal"];
+            if (!queue.length) {
+              appendLog("warning", zh ? "分身自动任务队列跳过：当前未勾选任何已启用任务" : "Clone auto-start queue skipped: no enabled tasks", "child_session", true);
+            } else {
+              appendLog(
+                "info",
+                isQueue
+                  ? zh ? `分身内已检测到第五人格窗口，按顺序启动任务队列：${queue.join(" → ")}` : `Game window detected in clone; starting task queue: ${queue.join(" -> ")}`
+                  : zh ? "分身内已检测到第五人格窗口，自动开始加页手记" : "Game window detected in clone; starting Journal task",
+                "child_session",
+                true,
+              );
+              await sendEngineCommand("分身自动任务", { type: "start_tasks", tasks: queue });
+            }
           } else if (!childAutoStartCancelledRef.current) {
-            appendLog("warning", zh ? "等待第五人格窗口超时，未自动启动加页手记" : "Timed out waiting for game window in clone", "child_session", true);
+            appendLog("warning", zh ? "等待第五人格窗口超时，未自动启动任务" : "Timed out waiting for game window in clone", "child_session", true);
           }
         }
       } finally {
