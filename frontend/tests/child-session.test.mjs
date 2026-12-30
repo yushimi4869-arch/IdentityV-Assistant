@@ -37,6 +37,7 @@ test("child session defaults disable auto launch/journal and start muted", () =>
     auto_start_journal: false,
     auto_start_mode: "off",
     start_muted: true,
+    default_input_locked: true,
   });
 });
 
@@ -54,6 +55,7 @@ test("primary desktop clone page renders Chinese and English controls", () => {
   assert.match(zh, /游戏就绪后选择自动开始的任务/);
   assert.match(zh, /仅开始加页手记/);
   assert.match(zh, /自动按顺序开启任务队列/);
+  assert.match(zh, /分身启动时默认禁用键鼠/);
   assert.doesNotMatch(zh, /请先在「设置 → 游戏窗口」中调整/);
 
   const en = renderToStaticMarkup(createElement(ChildSessionPage, {

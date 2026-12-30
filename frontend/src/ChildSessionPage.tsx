@@ -16,6 +16,7 @@ export const DEFAULT_CHILD_SESSION_SETTINGS: ChildSessionSettings = {
   auto_start_journal: false,
   auto_start_mode: "off",
   start_muted: true,
+  default_input_locked: true,
 };
 
 export default function ChildSessionPage({
@@ -376,6 +377,23 @@ export default function ChildSessionPage({
               role="switch"
               checked={cfg.start_muted}
               onChange={(event) => onSettingsChange({ start_muted: event.target.checked })}
+            />
+          </SettingRow>
+          <SettingRow
+            icon="keyboard"
+            title={zh ? "分身启动时默认禁用键鼠" : "Disable keyboard & mouse by default"}
+            description={
+              zh
+                ? "启动分身时默认锁定主桌面键鼠转发，防鼠标被吸附；可在分身顶栏随时解锁。"
+                : "Lock host keyboard/mouse forwarding on clone start to prevent cursor capture; toggle anytime in the toolbar."
+            }
+            language={language}
+          >
+            <input
+              type="checkbox"
+              role="switch"
+              checked={cfg.default_input_locked ?? true}
+              onChange={(event) => onSettingsChange({ default_input_locked: event.target.checked })}
             />
           </SettingRow>
         </SettingGroup>

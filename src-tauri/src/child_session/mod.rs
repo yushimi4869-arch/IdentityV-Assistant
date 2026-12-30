@@ -15,8 +15,9 @@ use std::sync::OnceLock;
 use types::{
     normalize_auto_start_mode, parse_host_cli_args, settings_from_value, ChildSessionEnvReport,
     ChildSessionHostState, ChildSessionSettings, RuntimeSessionInfo, ARG_AUTO_LAUNCH_GAME,
-    ARG_AUTO_START_JOURNAL, ARG_AUTO_START_QUEUE, ARG_CHILD_SESSION_HOST, ARG_IN_CHILD_SESSION,
-    ARG_START_MUTED, ARG_START_UNMUTED, AUTO_START_JOURNAL, AUTO_START_QUEUE,
+    ARG_AUTO_START_JOURNAL, ARG_AUTO_START_QUEUE, ARG_CHILD_SESSION_HOST,
+    ARG_DEFAULT_INPUT_LOCKED, ARG_DEFAULT_INPUT_UNLOCKED, ARG_IN_CHILD_SESSION, ARG_START_MUTED,
+    ARG_START_UNMUTED, AUTO_START_JOURNAL, AUTO_START_QUEUE,
 };
 
 pub use types::migrate;
@@ -289,6 +290,11 @@ pub async fn child_session_start(
         } else {
             ARG_START_UNMUTED
         });
+        cmd.arg(if cfg.default_input_locked {
+            ARG_DEFAULT_INPUT_LOCKED
+        } else {
+            ARG_DEFAULT_INPUT_UNLOCKED
+        });
         cmd.spawn()
             .map_err(|e| format!("启动桌面分身窗口进程失败：{e}"))?;
         crate::logs::record(
@@ -301,6 +307,7 @@ pub async fn child_session_start(
                 "auto_start_journal": auto_mode != "off",
                 "auto_start_mode": auto_mode,
                 "start_muted": cfg.start_muted,
+                "default_input_locked": cfg.default_input_locked,
             }),
         );
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -441,6 +448,7 @@ mod tests {
                 "auto_start_journal": false,
                 "auto_start_mode": "off",
                 "start_muted": true,
+                "default_input_locked": true,
                 "suppress_gameviewer": true,
                 "launch_via_wts": false,
             })
@@ -471,6 +479,7 @@ mod tests {
             auto_start_journal: false,
             auto_start_mode: AUTO_START_OFF.into(),
             start_muted: true,
+            default_input_locked: true,
             suppress_gameviewer: false,
             launch_via_wts: false,
         };
@@ -480,6 +489,7 @@ mod tests {
                 ARG_CHILD_SESSION_HOST,
                 ARG_AUTO_START_JOURNAL,
                 ARG_START_UNMUTED,
+                ARG_DEFAULT_INPUT_UNLOCKED,
             ],
             &defaults,
         )
@@ -488,6 +498,7 @@ mod tests {
         assert!(opts.auto_start_journal);
         assert_eq!(opts.auto_start_mode, AUTO_START_JOURNAL);
         assert!(!opts.start_muted);
+        assert!(!opts.default_input_locked);
         assert!(!opts.suppress_gameviewer);
         let opts_q = parse_host_cli_args(
             [ARG_CHILD_SESSION_HOST, ARG_AUTO_START_QUEUE],

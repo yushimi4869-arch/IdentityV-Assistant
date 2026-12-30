@@ -147,6 +147,7 @@ export interface ChildSessionSettings {
   auto_start_journal: boolean;
   auto_start_mode?: ChildSessionAutoStartMode;
   start_muted: boolean;
+  default_input_locked?: boolean;
   suppress_gameviewer?: boolean;
   launch_via_wts?: boolean;
 }

@@ -11,6 +11,8 @@ pub const ARG_AUTO_START_JOURNAL: &str = "--auto-start-journal";
 pub const ARG_AUTO_START_QUEUE: &str = "--auto-start-queue";
 pub const ARG_START_MUTED: &str = "--start-muted";
 pub const ARG_START_UNMUTED: &str = "--start-unmuted";
+pub const ARG_DEFAULT_INPUT_LOCKED: &str = "--default-input-locked";
+pub const ARG_DEFAULT_INPUT_UNLOCKED: &str = "--default-input-unlocked";
 
 pub const AUTO_START_OFF: &str = "off";
 pub const AUTO_START_JOURNAL: &str = "journal";
@@ -46,6 +48,9 @@ pub struct ChildSessionSettings {
     #[serde(default = "default_auto_start_mode")]
     pub auto_start_mode: String,
     pub start_muted: bool,
+    /// Lock host keyboard/mouse forwarding to the child RDP window by default on start.
+    #[serde(default = "default_true")]
+    pub default_input_locked: bool,
     /// Suppress MuMu GameViewer inside the child session only. The main desktop's
     /// GameViewer / HKCU Run entry is left untouched. Default on; set false to keep it.
     #[serde(default = "default_true")]
@@ -63,6 +68,7 @@ impl Default for ChildSessionSettings {
             auto_start_journal: false,
             auto_start_mode: AUTO_START_OFF.into(),
             start_muted: true,
+            default_input_locked: true,
             suppress_gameviewer: true,
             launch_via_wts: false,
         }
@@ -102,6 +108,12 @@ pub fn migrate(settings: &mut Value) {
         section["start_muted"] = json!(defaults.start_muted);
     }
     if !section
+        .get("default_input_locked")
+        .is_some_and(Value::is_boolean)
+    {
+        section["default_input_locked"] = json!(defaults.default_input_locked);
+    }
+    if !section
         .get("suppress_gameviewer")
         .is_some_and(Value::is_boolean)
     {
@@ -136,6 +148,10 @@ pub fn settings_from_value(settings: &Value) -> ChildSessionSettings {
             .get("start_muted")
             .and_then(Value::as_bool)
             .unwrap_or(defaults.start_muted),
+        default_input_locked: section
+            .get("default_input_locked")
+            .and_then(Value::as_bool)
+            .unwrap_or(defaults.default_input_locked),
         suppress_gameviewer: section
             .get("suppress_gameviewer")
             .and_then(Value::as_bool)
@@ -220,6 +236,7 @@ pub struct HostCliOptions {
     pub auto_start_journal: bool,
     pub auto_start_mode: String,
     pub start_muted: bool,
+    pub default_input_locked: bool,
     pub suppress_gameviewer: bool,
 }
 
@@ -241,6 +258,7 @@ where
         auto_start_journal: default_mode != AUTO_START_OFF,
         auto_start_mode: default_mode,
         start_muted: defaults.start_muted,
+        default_input_locked: defaults.default_input_locked,
         suppress_gameviewer: defaults.suppress_gameviewer,
     };
     for arg in &items {
@@ -256,6 +274,8 @@ where
             }
             ARG_START_MUTED => opts.start_muted = true,
             ARG_START_UNMUTED => opts.start_muted = false,
+            ARG_DEFAULT_INPUT_LOCKED => opts.default_input_locked = true,
+            ARG_DEFAULT_INPUT_UNLOCKED => opts.default_input_locked = false,
             _ => {}
         }
     }

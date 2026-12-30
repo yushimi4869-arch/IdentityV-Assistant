@@ -2105,7 +2105,7 @@ pub fn run_host_window(opts: HostCliOptions) -> i32 {
         session_id: env::active_child_session_id(),
         hidden: false,
         muted: opts.start_muted,
-        input_locked: false,
+        input_locked: opts.default_input_locked,
         auto_launch_game: opts.auto_launch_game,
         auto_start_journal: opts.auto_start_journal,
         auto_start_mode: opts.auto_start_mode.clone(),
@@ -2153,6 +2153,7 @@ pub fn run_host_window(opts: HostCliOptions) -> i32 {
         gv_watchdog_stop: Arc::new(AtomicBool::new(false)),
         gv_watchdog_started: false,
     });
+    app.apply_input_lock_state();
     app.layout();
     app.persist();
 
@@ -2197,7 +2198,10 @@ pub fn run_host_window(opts: HostCliOptions) -> i32 {
         Ok(rdp) => unsafe {
             host_log("RdpClientControl::create_and_connect returned Ok");
             (*app_ptr).rdp = Some(rdp);
-            (*app_ptr).focus_remote();
+            (*app_ptr).apply_input_lock_state();
+            if !(*app_ptr).state.input_locked {
+                (*app_ptr).focus_remote();
+            }
         },
         Err(err) => unsafe {
             host_log(&format!(

@@ -333,7 +333,20 @@ fn tick(app: &AppHandle) {
     let window = match ensure_window(app, mode) {
         Ok(window) => window,
         Err(error) => {
-            eprintln!("Unable to create live log overlay: {error}");
+            static LAST_ERR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+            let mut guard = LAST_ERR.lock().unwrap();
+            if guard.as_deref() != Some(error.as_str()) {
+                *guard = Some(error.clone());
+                drop(guard);
+                eprintln!("Unable to create live log overlay: {error}");
+                crate::logs::record(
+                    app,
+                    "warning",
+                    "overlay",
+                    "创建实时日志浮层失败 / Failed to create live log overlay",
+                    serde_json::json!({ "error": error }),
+                );
+            }
             return;
         }
     };
@@ -356,7 +369,7 @@ fn ensure_window(app: &AppHandle, mode: OverlayMode) -> Result<WebviewWindow, St
     if let Some(window) = app.get_webview_window(LABEL) {
         return Ok(window);
     }
-    let window =
+    let mut builder =
         WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html?overlay=1".into()))
             .title("Identity V Assistant · Live log")
             .inner_size(SIDEBAR_WIDTH as f64, 720.0)
@@ -367,9 +380,12 @@ fn ensure_window(app: &AppHandle, mode: OverlayMode) -> Result<WebviewWindow, St
             .shadow(false)
             .focused(false)
             .resizable(false)
-            .visible(false)
-            .build()
-            .map_err(|error| error.to_string())?;
+            .visible(false);
+    if let Some(dir) = crate::child_session::overlay_webview_data_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        builder = builder.data_directory(dir);
+    }
+    let window = builder.build().map_err(|error| error.to_string())?;
     apply_no_activate(&window);
     let _ = window.set_ignore_cursor_events(mode == OverlayMode::Corner);
     *state.last_rect.lock().unwrap() = None;
