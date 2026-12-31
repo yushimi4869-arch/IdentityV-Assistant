@@ -393,15 +393,21 @@ class LoginRoutineRunner:
                 loaded = await self.ui.wait_for(*SEASON_LABELS, timeout=5)
                 if loaded is not None:
                     return loaded
-        # 优先按顶部梯度模板定位「推理之径」，避免活动增减导致固定坐标失配。
-        tpl_point = _find_topbar_icon(frame, "topbar_reasoning_icon.png")
+        # 优先按顶部梯度模板定位「线索板」（剧情奖励/对战统计/登录分享入口），
+        # 避免误点左侧相邻的「推理之径」骰子图标或因活动增减导致固定坐标失配。
+        tpl_point = _find_topbar_icon(frame, "topbar_clue_board_icon.png")
         if tpl_point is not None:
             if await self.ui.click_reference(tpl_point, f"{action}_icon_tpl"):
                 loaded = await self.ui.wait_for(*SEASON_LABELS, timeout=5)
                 if loaded is not None:
                     return loaded
         # 活动限定图标出现时顶栏会整体位移，按常见多档位置依次兜底。
-        for point in (Point(1055, 75), REASONING_ICON, Point(1026, 50), Point(995, 50)):
+        for point in (Point(1181, 75), REASONING_ICON, Point(1026, 50), Point(995, 50)):
+            check = await self.ui.read()
+            if check is not None and check.text.has(*SEASON_LABELS):
+                return check
+            if check is not None and not check.text.has(*HOME_LABELS):
+                await self._return_home()
             if not await self.ui.click_reference(point, f"{action}_topbar"):
                 continue
             loaded = await self.ui.wait_for(*SEASON_LABELS, timeout=5)

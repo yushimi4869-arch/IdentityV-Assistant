@@ -36,6 +36,7 @@ def _make_shifted_canvas(template_name: str, cx: int, cy: int, *, bg: int = 40) 
 
 def test_all_four_topbar_templates_match_when_shifted_and_recolored_bg() -> None:
     cases = (
+        ("topbar_clue_board_icon.png", 960, 72),
         ("topbar_reasoning_icon.png", 900, 68),
         ("topbar_store_icon.png", 1180, 72),
         ("topbar_guild_icon.png", 1320, 70),
@@ -50,7 +51,7 @@ def test_all_four_topbar_templates_match_when_shifted_and_recolored_bg() -> None
 
 
 def test_open_season_page_clicks_shifted_reasoning_template_before_fixed_points() -> None:
-    canvas = _make_shifted_canvas("topbar_reasoning_icon.png", 860, 78, bg=32)
+    canvas = _make_shifted_canvas("topbar_clue_board_icon.png", 860, 78, bg=32)
     home_frame = SimpleNamespace(image=canvas, text=build_snapshot([]))
     home_frame.text = SimpleNamespace(has=lambda *labels, **kw: any(l in HOME_LABELS for l in labels))
     season_frame = SimpleNamespace(
