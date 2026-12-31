@@ -69,6 +69,73 @@ def test_classify_update_disabled_by_toggle() -> None:
     assert task._classify_update_stage(_FakeText(["下载失败，请重新尝试"])) is None
 
 
+def test_maintenance_announcement_not_misclassified_as_updating() -> None:
+    task = LoginLobbyTask()
+    task._update_wait_enabled = True
+    ann = _FakeText(["系统公告", "2026年12月31日维护公告", "致诸位尊敬的访客", "版本更新", "下载"])
+    assert task._classify_update_stage(ann) is None
+
+
+def test_login_landing_checks_external_account_popup() -> None:
+    async def _run() -> None:
+        from core.models import Point
+        task = LoginLobbyTask()
+        checked: list[str] = []
+
+        class _FakeFrame:
+            image = object()
+
+        class _FakeWin:
+            hwnd = 1
+            is_minimized = False
+            client_rect = SimpleNamespace(left=0, top=0, width=1920, height=1080)
+
+        class _Ctx:
+            config = SimpleNamespace(
+                automation=SimpleNamespace(click_interval_jitter_ms=0),
+                vision=SimpleNamespace(state_confirmation_count=2),
+            )
+            metrics = SimpleNamespace(screenshots=0)
+            memory_guard = SimpleNamespace(protect=lambda: None)
+            cancellation = SimpleNamespace(cancelled=False)
+            capture = SimpleNamespace(capture=lambda _r, _h: _FakeFrame())
+            window = SimpleNamespace(find_window=lambda: _FakeWin(), bring_to_front=lambda: None)
+
+            async def emit(self, *_a, **_kw) -> None:
+                return None
+
+        class _Ctrl:
+            cancelled = SimpleNamespace(is_set=lambda: False)
+            resumed = SimpleNamespace(is_set=lambda: True)
+
+        async def _noop(*_a, **_kw):
+            return None
+
+        task._detect_stage = lambda _img: "login_landing"  # type: ignore[method-assign]
+        task._save_stage_debug = lambda *_a: None  # type: ignore[method-assign]
+        task._recover_unknown_stage = lambda *_a: asyncio.sleep(0, result=False)  # type: ignore[method-assign]
+        task._random_delay = _noop  # type: ignore[method-assign]
+
+        def _fake_popup(_ctx, _dl):
+            checked.append("popup_checked")
+            return Point(960, 620)
+
+        task._detect_account_popup_screen = _fake_popup  # type: ignore[method-assign]
+        import tasks.login_lobby_task as mod
+        orig_det = mod.BlackjackDetector
+        mod.BlackjackDetector = lambda: SimpleNamespace(detect=lambda *_a: SimpleNamespace(found=False))
+        try:
+            stage, _w, _dl = await task._wait_for_confirmed_stage(
+                _Ctx(), _Ctrl(), _ActiveDeadline(1e18)  # type: ignore[arg-type]
+            )
+        finally:
+            mod.BlackjackDetector = orig_det
+        assert checked == ["popup_checked"]
+        assert stage == "account_login"
+
+    asyncio.run(_run())
+
+
 def test_game_updating_freezes_deadline_and_never_clicks() -> None:
     async def _run() -> None:
         task = LoginLobbyTask()

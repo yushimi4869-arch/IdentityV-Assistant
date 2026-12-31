@@ -628,12 +628,12 @@ class LoginLobbyTask(AutomationTask):
                     if stage is None and await self._recover_unknown_stage(
                             ctx, control, deadline, frame):
                         continue
-                    if stage in {None, "announcement", "activity_popup"}:
+                    if stage in {None, "announcement", "activity_popup", "login_landing"}:
                         # The account card can be a separate top-level window
                         # above the game.  A window-scoped WGC capture then
-                        # sees only the maintenance page behind it, so OCR the
-                        # full desktop for the dialog's own labels and calculate
-                        # an absolute screen-space button point.
+                        # sees only the maintenance or landing page behind it,
+                        # so OCR the full desktop for the dialog's own labels
+                        # and calculate an absolute screen-space button point.
                         self._account_screen_point = self._detect_account_popup_screen(
                             ctx, deadline
                         )
@@ -808,6 +808,9 @@ class LoginLobbyTask(AutomationTask):
     ) -> str | None:
         """Recognize in-game patch download/verify/retry screens (D006 toggleable)."""
         if not getattr(self, "_update_wait_enabled", True):
+            return None
+        # Never treat announcement/maintenance prose as an active patch download.
+        if text.has("系统公告", "维护公告", "致诸位尊敬的访客", min_confidence=0.45):
             return None
         if text.has(*_UPDATE_ERROR_HINTS, min_confidence=0.45) or (
             text.has("下载", min_confidence=0.45)
