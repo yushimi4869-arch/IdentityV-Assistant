@@ -5187,6 +5187,7 @@ class Loot(_Base):
     _chest_gone_at = 0.0
     _post_pickup_logged = False
     _pickup_seen_after_chest = False
+    _world_chest_acted = False
     _pickup_gone_at = 0.0
     _chain_anchor_xy = None   # ★ 210342 开箱链：首个箱徽章锚点（新交互位移判定）
     _bag_val_enter = None     # ★ 154123：进入 Loot 时的背包价值（退出前判"已捡进包"）
@@ -5459,6 +5460,7 @@ class Loot(_Base):
         self._chest_gone_at = 0.0
         self._post_pickup_logged = False
         self._pickup_seen_after_chest = False
+        self._world_chest_acted = False
         self._pickup_gone_at = 0.0
         self._chain_anchor_xy = None
         self._esc_sent = False
@@ -5742,7 +5744,16 @@ class Loot(_Base):
                                 ctx.log("[Loot] 开箱链：检出位移新交互徽章 → 重置连按计数")
                 self._acts += 1
                 self._post_pickup_logged = False
-                if _badge_in_panel:
+                _require_prior = bool(
+                    it_cfg.get("chest_panel_badge_require_prior_chest_enabled", False)
+                )
+                _allow_panel_confirm = (
+                    not _require_prior
+                    or bool(getattr(pol, "_pickup_open", False))
+                    or bool(self._world_chest_acted)
+                    or self._acts >= 2
+                )
+                if _badge_in_panel and _allow_panel_confirm:
                     # ★ 154123：面板区 F 徽章被误检成 chest —— 这次按下实际是「拾取」。
                     #   只许把 `_pickup_seen_after_chest` 置 True（**绝不**改回 False），
                     #   否则会空等 post_wait 并在退出时误按 ESC 弹出游戏设置页。
@@ -5752,7 +5763,15 @@ class Loot(_Base):
                     self._pickup_seen_after_chest = True
                     self._chest_gone_at = 0.0
                     self._pickup_gone_at = 0.0
+                elif _badge_in_panel:
+                    # ★ 2026-12-31 b87：尚无前置世界开箱且 OCR 未见拾取面板时，
+                    #   不凭坐标直接跳过 post_wait/min_total，避免首按真宝箱提前退出。
+                    ctx.log("[Loot] 面板区 F 徽章但无前置开箱且 OCR 未见拾取面板 → 按开箱留等续按")
+                    self._chest_gone_at = 0.0
+                    self._pickup_seen_after_chest = False
+                    self._pickup_gone_at = 0.0
                 else:
+                    self._world_chest_acted = True
                     self._chest_gone_at = 0.0
                     self._pickup_seen_after_chest = False
                     self._pickup_gone_at = 0.0

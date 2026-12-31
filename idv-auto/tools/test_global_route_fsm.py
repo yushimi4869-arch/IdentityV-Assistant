@@ -17716,5 +17716,145 @@ class B82FixesTests(unittest.TestCase):
         self.assertEqual(added, [])
 
 
+class B87FixesTests(unittest.TestCase):
+    """2026-12-31 b87 复盘修复回归（含 D006 回退校验）。"""
+
+    def _ctl(self, **overrides):
+        cfg = dict(config.GLOBAL_ROUTE)
+        cfg.update(overrides)
+        c = GlobalRouteController(cfg=cfg, log=lambda *_: None)
+        ctx = FakeCtx()
+        return c, ctx
+
+    @staticmethod
+    def _act(ctx, label, gate, fn, *args, **kwargs):
+        if not gate:
+            return False
+        fn(*args, **kwargs)
+        return True
+
+    def test_b87_config_defaults(self):
+        gr = config.GLOBAL_ROUTE
+        it = config.INTERACT
+        self.assertTrue(gr["nightingale_reopen_map_enabled"])
+        self.assertTrue(gr["door_verify_reject_worse_enabled"])
+        self.assertEqual(gr["door_slide_extra_budget_sec"], 8.0)
+        self.assertTrue(gr["stuck_blind_sweep_zero_move_esc_enabled"])
+        self.assertTrue(it["chest_panel_badge_require_prior_chest_enabled"])
+
+    def test_b87_nightingale_reopens_outdoor_map_and_d006(self):
+        for enabled in (True, False):
+            c, ctx = self._ctl(
+                nightingale_emergency_enabled=True,
+                nightingale_emergency_remain_sec=60.0,
+                nightingale_reopen_map_enabled=enabled,
+            )
+            c._evac_mode = True
+            c.phase = EXIT_OUTDOOR_WALK
+            c._raid_deadline_at = 130.0
+            c._map_open = True
+            c._exit_outdoor_lost = 3
+            reopened = []
+            c._close_map_fn = lambda _ctx, _act: True
+            c._open_map_bare = lambda _ctx, _act, _rd: (reopened.append(1) or True)
+            with mock.patch("core.nightingale.try_nightingale_emergency_submit",
+                            return_value={"status": "submitted"}):
+                ok = c._maybe_nightingale_emergency(ctx, self._act, {"nav_map": True}, 100.0)
+            self.assertTrue(ok)
+            if enabled:
+                self.assertEqual(reopened, [1])
+                self.assertEqual(c._exit_outdoor_lost, 0)
+            else:
+                self.assertEqual(reopened, [])
+                self.assertEqual(c._exit_outdoor_lost, 3)
+
+    def test_b87_door_verify_rejects_worse_distance_and_d006(self):
+        for enabled in (True, False):
+            c, ctx = self._ctl(
+                door_approach_verify=True,
+                door_approach_verify_no_progress_break=True,
+                door_verify_progress_px=3.0,
+                door_verify_reject_worse_enabled=enabled,
+                door_corner_slide_enabled=False,
+                door_sweep_enabled=False,
+                door_tight_approach_px=10.0,
+            )
+            c.phase = DOOR_OPEN
+            c._door_stage = "approach"
+            c._door_t0 = 100.0
+            c._door_next_at = 0.0
+            c._door_steps_left = 0
+            c._door_target_canvas = (300.0, 400.0)
+            c._door_verify_last_dist = 8.1
+            c._open_map_fn = lambda _ctx, _act: True
+            c._close_map_fn = lambda _ctx, _act: True
+            c._locate = lambda _ctx: {"ok": True, "x": 313.9, "y": 400.0}
+            c._tick_door_open(ctx, 101.0, self._act, {"motion": True, "nav_map": True},
+                              types.SimpleNamespace(door={"present": False}))
+            if enabled:
+                self.assertEqual(c._door_steps_left, 0, "背门走远(8.1→13.9)应判无进展停止续逼近")
+            else:
+                self.assertGreater(c._door_steps_left, 0, "D006 关闭恢复旧 abs() 语义")
+
+    def test_b87_door_slide_extends_deadline_and_d006(self):
+        for extra_sec in (8.0, 0.0):
+            c, ctx = self._ctl(
+                door_corner_slide_enabled=True,
+                door_corner_slide_steps=1,
+                door_corner_slide_rounds=2,
+                door_verify_progress_px=3.0,
+                door_phase_timeout_sec=18.0,
+                door_slide_extra_budget_sec=extra_sec,
+                door_approach_step_sec=0.0,
+            )
+            c.phase = DOOR_OPEN
+            c._door_stage = "approach"
+            c._door_t0 = 100.0
+            c._door_target_canvas = (300.0, 400.0)
+            c._open_map_fn = lambda _ctx, _act: True
+            c._close_map_fn = lambda _ctx, _act: True
+            c._locate = lambda _ctx: {"ok": True, "x": 280.0, "y": 400.0}
+            ok = c._door_corner_slide(ctx, self._act, 117.0, {"motion": True, "nav_map": True}, (260.0, 400.0))
+            self.assertTrue(ok)
+            self.assertEqual(c._door_extra_budget_sec, extra_sec)
+            c._door_next_at = 999.0
+            c._tick_door_open(ctx, 119.0, self._act, {"motion": True, "nav_map": True},
+                              types.SimpleNamespace(door={"present": False}))
+            if extra_sec > 0:
+                self.assertEqual(c.phase, DOOR_OPEN, "顺延后 119s 不得超时")
+            else:
+                self.assertNotEqual(c.phase, DOOR_OPEN, "D006 关闭在 119s 仍超时")
+
+    def test_b87_blind_sweep_zero_move_presses_esc_and_d006(self):
+        for enabled, moved_x, expect_esc in (
+            (True, 375.3, True),
+            (True, 378.0, False),
+            (False, 375.3, False),
+        ):
+            c, ctx = self._ctl(
+                stuck_blind_sweep_enabled=True,
+                stuck_blind_sweep_zero_move_esc_enabled=enabled,
+            )
+            c._map_open = True
+            c._close_map_fn = lambda _ctx, _act: True
+            taps = []
+            ctx.inp = types.SimpleNamespace(
+                key_tap=lambda k: taps.append(k),
+                key_down=lambda *_: None,
+                key_up=lambda *_: None,
+            )
+            c._blind_sweep = {
+                "origin": (375.3, 377.4),
+                "pending": ("w+d",),
+                "order": [],
+                "tried": [("s", 0.0), ("a", 0.0), ("d", 0.0)],
+                "target": "green1_chest_sw",
+            }
+            obs = {"ok": True, "x": moved_x, "y": 377.4}
+            c._blind_sweep_after_step(ctx, 60.0, obs, self._act,
+                                      {"motion": True, "interact": True, "nav_map": True})
+            self.assertEqual("esc" in taps, expect_esc)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

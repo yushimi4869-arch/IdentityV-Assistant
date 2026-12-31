@@ -488,6 +488,10 @@ class GlobalRouteController:
             c.get("door_approach_verify_no_progress_break", True))
         self.door_verify_progress_px = float(
             c.get("door_verify_progress_px", 3.0) or 0.0)
+        self.door_verify_reject_worse_enabled = bool(
+            c.get("door_verify_reject_worse_enabled", True))
+        self.door_slide_extra_budget_sec = float(
+            c.get("door_slide_extra_budget_sec", 8.0) or 0.0)
         self.door_stuck_inject_enabled = bool(
             c.get("door_stuck_inject_enabled", False))
         self.door_stuck_near_px = float(
@@ -499,6 +503,7 @@ class GlobalRouteController:
         #   门相位开始、reset、request_evac 清零，口径同现有 door 运行态）。
         self._door_slide_rounds = 0
         self._door_slide_extra = 0
+        self._door_extra_budget_sec = 0.0
         self._door_slide_flip = 0
         self._chest_retry = {}
         self._q_empty_snapped = False
@@ -559,6 +564,8 @@ class GlobalRouteController:
             c.get("nightingale_emergency_icon_threshold", 0.78) or 0.78)
         self.nightingale_emergency_max_tries = max(
             1, int(c.get("nightingale_emergency_max_tries", 1) or 1))
+        self.nightingale_reopen_map_enabled = bool(
+            c.get("nightingale_reopen_map_enabled", True))
         self._nightingale_done = False
         self._nightingale_tries = 0
         # 倒计时锚点（真实剩余秒 → 本地时钟绝对 deadline）与轮询节流时间；reset 清零。
@@ -816,6 +823,8 @@ class GlobalRouteController:
             c.get("stuck_blind_sweep_cooldown_sec", 25.0) or 0.0)
         self.stuck_blind_sweep_inject_origin_enabled = bool(
             c.get("stuck_blind_sweep_inject_origin_enabled", True))
+        self.stuck_blind_sweep_zero_move_esc_enabled = bool(
+            c.get("stuck_blind_sweep_zero_move_esc_enabled", True))
         self._blind_sweep = None
         self._blind_sweep_done_at = 0.0
         self.door_gate_press_entry = bool(c.get("door_gate_press_entry", True))
@@ -1757,6 +1766,7 @@ class GlobalRouteController:
         # ★ 2026-12-04 223804：门框角侧滑运行态随新局清零。
         self._door_slide_rounds = 0
         self._door_slide_extra = 0
+        self._door_extra_budget_sec = 0.0
         self._door_slide_flip = 0
         self._door_jump_tried = False
         self._door_pressed = False
@@ -2133,6 +2143,7 @@ class GlobalRouteController:
             # ★ 2026-12-04 223804：撤离是新一段流程，门框角侧滑运行态清零。
             self._door_slide_rounds = 0
             self._door_slide_extra = 0
+            self._door_extra_budget_sec = 0.0
             self._door_slide_flip = 0
             self._door_jump_tried = False
             # ★ 2026-11-29：撤离是新一段流程，出口门/室外返程运行态全部重来。
@@ -2645,6 +2656,7 @@ class GlobalRouteController:
             return False
         if str(self.phase or "").lower() in ("evac_handoff", "submit", "done"):
             return False
+        was_map_open = bool(self._map_open)
         try:
             self._release_nav_hold(ctx)
             if self._map_open:
@@ -2661,6 +2673,15 @@ class GlobalRouteController:
                 self._nightingale_done = True
             if self.log:
                 self.log("[GlobalRoute][夜莺] 剩余 %.0fs 触发保底提交 -> %s" % (remain, res))
+            if (self.nightingale_reopen_map_enabled
+                    and was_map_open
+                    and self.phase == EXIT_OUTDOOR_WALK):
+                self._exit_outdoor_lost = 0
+                self._exit_pin = None
+                reopened = bool(self._open_map_bare(ctx, act, ready))
+                if self.log:
+                    self.log("[GlobalRoute][夜莺] 室外返程提交后重开地图=%s"
+                             % ("成功" if reopened else "失败"))
             return status == "submitted"
         except Exception as exc:                     # noqa: BLE001
             if self.log:
@@ -5122,13 +5143,20 @@ class GlobalRouteController:
                 return True
         if self._blind_sweep_issue(ctx, now, act, ready):
             return True
-        # 8 向全试完仍无有效位移 → 结束盲扫，交回原 STUCK_3D_ESCAPE 链路。
+        # 8 向全试完仍无有效位移 → 结束盲扫；若 8 向全 <1.0px，先关图按一次 ESC 解冻
+        #   疑似残留 UI/交互锁（复用 calib_deadlock 的设置页复检），再交回 STUCK_3D_ESCAPE。
         tried = sw.get("tried") or []
         if self.log:
             self.log("[GlobalRoute] 盲扫脱困结束：8 向 × %.2fs 均无有效位移（%s）→ 交回原 "
                      "STUCK_3D_ESCAPE 链路"
                      % (self.stuck_blind_sweep_hold_sec,
                         "、".join("%s %.1fpx" % (d, m) for d, m in tried) or "无读数"))
+        max_moved = max((float(m) for _d, m in tried), default=0.0)
+        if (self.stuck_blind_sweep_zero_move_esc_enabled
+                and tried
+                and max_moved < 1.0
+                and ctx is not None and callable(act)):
+            self._try_zero_move_esc(ctx, act, ready)
         self._blind_sweep = None
         self._blind_sweep_done_at = float(now)
         self._stuck_anchor = xy
@@ -5141,6 +5169,41 @@ class GlobalRouteController:
                 0, min(int(self._stuck_replans),
                        max(1, int(self.stuck_3d_trigger_replan) - 1)))
         except (TypeError, ValueError):
+            pass
+        return True
+
+    def _try_zero_move_esc(self, ctx, act, ready):
+        """b87：盲扫 8 向全 <1.0px 时关图按一次 ESC 解冻（并复检设置页防误开）。"""
+        rd = dict(ready or {})
+        if not bool(rd.get("interact", False)):
+            return False
+        if self._map_open:
+            try:
+                self._close_map(ctx, act)
+            except Exception as e:                    # noqa: BLE001
+                if self.log:
+                    self.log("[GlobalRoute] 盲扫零位移解冻关图异常：%r" % (e,))
+        ok_esc = act(ctx, "全局路线：盲扫零位移按ESC解冻",
+                     bool(rd.get("interact", False)),
+                     ctx.inp.key_tap, "esc")
+        if not ok_esc:
+            return False
+        if self.log:
+            self.log("[GlobalRoute] 盲扫 8 向全 <1.0px → 已按 ESC 解冻疑似交互/UI 锁")
+        try:
+            import numpy as _np
+            from core import hud as _hud
+            if self.settle_sec > 0:
+                time.sleep(min(0.25, self.settle_sec))
+            self._grab_frame(ctx)
+            _f2 = _ctx_frame(ctx)
+            if isinstance(_f2, _np.ndarray) and _f2.size > 0:
+                sr = _hud.SettingsPageReader().read(_f2)
+                if isinstance(sr, dict) and sr.get("found"):
+                    act(ctx, "全局路线：误触ESC打开设置页→再按ESC关闭",
+                        bool(rd.get("interact", False)),
+                        ctx.inp.key_tap, "esc")
+        except Exception:                            # noqa: BLE001
             pass
         return True
 
@@ -9391,10 +9454,13 @@ class GlobalRouteController:
             int(self.door_approach_steps),
             min(int(self.door_approach_max_steps), need))
         self._door_approach_rounds = 0
-        self._door_verify_last_dist = None
+        self._door_verify_last_dist = (
+            float(dist) if self.door_verify_reject_worse_enabled else None
+        )
         # ★ 2026-12-04 223804：每扇门全新侧滑运行态（防上一扇门计数串门）。
         self._door_slide_rounds = 0
         self._door_slide_extra = 0
+        self._door_extra_budget_sec = 0.0
         self._door_slide_flip = 0
         self._door_jump_tried = False
         # ★ 每一扇门都必须用**全新的边沿状态**：InteractPolicy 的 `_door_armed`
@@ -9584,6 +9650,16 @@ class GlobalRouteController:
                 self._door_stage = "approach"
                 self._door_verify_last_dist = vdist
                 self._door_slide_extra += 1
+                if self.door_slide_extra_budget_sec > 0.0:
+                    _cap_extra = (
+                        float(self.door_slide_extra_budget_sec)
+                        * max(1, int(self.door_corner_slide_rounds))
+                    )
+                    self._door_extra_budget_sec = min(
+                        _cap_extra,
+                        float(self._door_extra_budget_sec)
+                        + float(self.door_slide_extra_budget_sec),
+                    )
                 if self.log:
                     self.log("[GlobalRoute] 门逼近侧滑脱角：已绕开门框角 → "
                              "第 %d/%d 轮再逼近（预算 +1）"
@@ -9729,7 +9805,11 @@ class GlobalRouteController:
         #   door_sweep_budget_sec=0 ⇒ `_door_sweep_deadline` 恒 0，旧判定逐字节不变。
         _door_deadline = 0.0
         if self.door_phase_timeout_sec > 0:
-            _door_deadline = self._door_t0 + self.door_phase_timeout_sec
+            _door_deadline = (
+                self._door_t0
+                + self.door_phase_timeout_sec
+                + float(self._door_extra_budget_sec)
+            )
         if self.door_sweep_budget_sec > 0 and self._door_sweep_deadline > 0:
             _door_deadline = max(_door_deadline, self._door_sweep_deadline)
         # ★ 2026-12-05 主控加固（b13 A 的边角）：已经按过 F ⇒ 至少等到开门动画
@@ -9925,11 +10005,18 @@ class GlobalRouteController:
                     # ★ 2026-12-01 lead（210342 问题① · D006）：复核无进展中断。上一轮重读
                     #   距门与本轮几乎不变（<door_verify_progress_px）说明再逼近也走不动（被
                     #   摆放物/门框挡住）→ 不再重复逼近，直接落扫视找气泡，省时间。
-                    _no_progress = bool(
-                        self.door_approach_verify_no_progress_break
-                        and self._door_verify_last_dist is not None
-                        and abs(vdist - self._door_verify_last_dist)
-                        < self.door_verify_progress_px)
+                    if self.door_verify_reject_worse_enabled:
+                        _no_progress = bool(
+                            self.door_approach_verify_no_progress_break
+                            and self._door_verify_last_dist is not None
+                            and (self._door_verify_last_dist - vdist)
+                            < self.door_verify_progress_px)
+                    else:
+                        _no_progress = bool(
+                            self.door_approach_verify_no_progress_break
+                            and self._door_verify_last_dist is not None
+                            and abs(vdist - self._door_verify_last_dist)
+                            < self.door_verify_progress_px)
                     self._door_verify_last_dist = vdist
                     # ★ 2026-12-04 223804（D006 可回退）：无进展且开关开 → 先侧滑脱角
                     #   （门框角挡住直线逼近时，原地扫视/盲 F 都够不到交互窗）。

@@ -586,6 +586,9 @@ GLOBAL_ROUTE = dict(
     # ★ 2026-12-30 b82 Fix F（D006 可回退）：盲扫脱困成功后在原点注入临时家具阻塞圆，
     #   防 A* 立刻重规划走回同一死角（R04 (385,280) 连续 3 目标浪费 ~150s，R10 (399,269) 34s）。
     stuck_blind_sweep_inject_origin_enabled=True,
+    # ★ 2026-12-31 b87（D006 可回退）：盲扫 8 向全 <1.0px（疑似 UI/交互锁冻结）时
+    #   立即关图按一次 ESC 解冻（并复检设置页防误开），不等 STUCK_3D_ESCAPE + 3 轮标定失败。
+    stuck_blind_sweep_zero_move_esc_enabled=True,
     # 入口厅的等待房间门也共用 gate 提示；只在入口区域允许按 F，
     # 深处遇到 gate 仍视为大门，不误按离场。
     door_gate_press_entry=True,
@@ -660,6 +663,12 @@ GLOBAL_ROUTE = dict(
     #   door_stuck_inject_enabled=False=门相位/近门节点禁落圆。关闭逐项回退旧行为。
     door_approach_verify_no_progress_break=True,
     door_verify_progress_px=3.0,
+    # ★ 2026-12-31 b87（D006 可回退）：闭环复核改按「距离是否变近」判定进展，
+    #   防止背门走远（8.1→13.9→25.2px）被 abs() 当成“有进展”；False = 旧 abs() 语义。
+    door_verify_reject_worse_enabled=True,
+    # ★ 2026-12-31 b87（D006 可回退）：门框角侧滑「预算 +1」成功时同步顺延硬超时秒数
+    #   （防 1s 后仍被原 _door_t0+timeout 掐断）；0.0 = 旧行为（不顺延）。
+    door_slide_extra_budget_sec=8.0,
     door_stuck_inject_enabled=False,
     door_stuck_near_px=120.0,
     # ★ 2026-12-01 lead（210342 问题② · D006）：Q 交 Loot 后不立刻把紫箱标 looted=True。
@@ -1067,6 +1076,9 @@ GLOBAL_ROUTE = dict(
     nightingale_emergency_remain_sec=60.0,
     nightingale_emergency_icon_threshold=0.78,
     nightingale_emergency_max_tries=1,
+    # ★ 2026-12-31 b87（D006 可回退）：EXIT_OUTDOOR_WALK 期间夜莺关图按 Y 提交后
+    #   立即重开室外图并清 _exit_outdoor_lost（防次拍 4 连丢图误进 Submit 等待白等 13~24s）。
+    nightingale_reopen_map_enabled=True,
     # ★ 2026-12-04 174549 第2局漏紫箱（配额补猎 · D006 可回退）：锚点队列耗尽且紫箱配额
     #   未满时，按紫箱巡检锚点补猎 ≤N 房 Q 扫（复用 map_chest_* 到点→Q 与配额确认），
     #   不在检测器上猜「半遮图标」阈值。False = 逐字节回退旧 loot_done 直撤。
@@ -2761,6 +2773,10 @@ INTERACT = dict(
     chest_panel_badge_confirm_enabled=True,
     # 1920×1080 实拍「可拾取」面板 [F] 按钮区（中心 (1582,373)）—— 命中即可拾取。
     chest_panel_badge_box=(1530, 330, 1625, 420),
+    # ★ 2026-12-31 b87（D006 可回退）：仅在已发生前置世界开箱 F 或 OCR 确认为拾取面板时，
+    #   才允许面板区 [F] 徽章置 `_pickup_seen_after_chest=True`；防首按落在面板区的真宝箱
+    #   跳过 post_wait/min_total 1s 提前退回 Explore（journal_20261231_133134.log 13:35:44）。
+    chest_panel_badge_require_prior_chest_enabled=True,
     # ★ 2026-12-03 154123 真机（D006 可回退）：Loot 退出前若背包价值较进状态时已上涨，
     #   直接确认已拾取、免按 ESC（ESC 会弹游戏设置页）。False = 旧行为（照旧按 ESC 取消交互）。
     chest_bag_delta_confirm_enabled=True,

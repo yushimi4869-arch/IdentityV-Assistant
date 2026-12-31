@@ -2717,5 +2717,71 @@ class ChestRepositionNoPromptTests(unittest.TestCase):
             config.INTERACT.update(old)
 
 
+class B87PanelBadgePriorChestTests(unittest.TestCase):
+    """2026-12-31 b87：首按落在面板区 [F] 徽章且无前置世界开箱/OCR 面板时不得跳过留等。"""
+
+    def test_first_chest_in_panel_box_waits_and_d006_restores_legacy(self):
+        import types
+        from unittest import mock
+        import config
+        import tasks.states as ts
+
+        panel_badge = {"found": True, "score": 0.90, "center": (1582.0, 373.0)}
+        gone = {"found": False, "score": 0.0, "center": None}
+        old = dict(config.INTERACT)
+        try:
+            for req_prior, expect_seen in ((True, False), (False, True)):
+                config.INTERACT.update({
+                    "chest_panel_badge_confirm_enabled": True,
+                    "chest_panel_badge_require_prior_chest_enabled": req_prior,
+                    "chest_panel_badge_box": (1530, 330, 1625, 420),
+                    "chest_post_pickup_wait_sec": 6.5,
+                    "chest_min_open_total_sec": 10.0,
+                    "chest_cancel_esc_on_exit_enabled": True,
+                    "chest_bag_delta_confirm_enabled": False,
+                })
+                now = [1000.0]
+                pol = I.InteractPolicy(pickup_poll=2.0, pickup_enabled=True,
+                                       chest_cd=0.18, pickup_cd=0.3)
+                pol.poll_pickup = lambda frame, now=None, interval=None: False
+                pol._pickup_open = False
+                pol._pickup_folded = False
+                taps = []
+                logs = []
+                ctx = types.SimpleNamespace(
+                    frame=types.SimpleNamespace(shape=(1080, 1920, 3), size=0),
+                    inp=types.SimpleNamespace(key_tap=lambda k: taps.append(k),
+                                              key_down=lambda *_: None,
+                                              key_up=lambda *_: None),
+                    log=lambda m: logs.append(str(m)),
+                    perceive=lambda: types.SimpleNamespace(door={"present": False}),
+                    badge=lambda: ctx._badge,
+                    q_loot_badge=None,
+                    backpack_peak=0,
+                    quota=None,
+                    _badge=panel_badge,
+                    interact_policy=pol,
+                )
+                with mock.patch("tasks.states.time.time", side_effect=lambda: now[0]), \
+                        mock.patch.dict(ts.READY, {"interact": True}, clear=False):
+                    lo = ts.Loot()
+                    lo.enter(ctx)
+                    self.assertIsNone(lo.update(ctx))
+                    self.assertEqual(lo._pickup_seen_after_chest, expect_seen)
+                    now[0] = 1000.5
+                    ctx._badge = gone
+                    r1 = lo.update(ctx)
+                    self.assertIsNone(r1)
+                    now[0] = 1003.0
+                    r2 = lo.update(ctx)
+                    if req_prior:
+                        self.assertIsNone(r2, "首按面板区且未见拾取面板必须留在 Loot 等开箱完成")
+                    else:
+                        self.assertEqual(r2, "Explore", "D006 关闭恢复旧短收尾退出")
+        finally:
+            config.INTERACT.clear()
+            config.INTERACT.update(old)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
