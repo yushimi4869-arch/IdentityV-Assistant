@@ -129,6 +129,69 @@ def _match_battle_templates(frame: UiFrame) -> tuple[list[Point], int]:
         return claim_pts, 0
     except Exception:
         return [], 0
+
+
+def _grad_mag(bgr: Any) -> Any:
+    import cv2
+
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype("float32")
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    return cv2.GaussianBlur(cv2.magnitude(gx, gy), (3, 3), 0)
+
+
+def _find_topbar_icon(
+    frame: UiFrame | None,
+    filename: str,
+    *,
+    threshold: float = 0.60,
+    roi_y_ratio: float = 0.17,
+    roi_x_min_ratio: float = 0.20,
+) -> Point | None:
+    """Locate a home-lobby top-bar icon by theme-invariant gradient template matching."""
+    image = getattr(frame, "image", None) if frame is not None else None
+    if image is None or not hasattr(image, "shape") or len(image.shape) < 3:
+        return None
+    tpl = _load_battle_template(filename)
+    if tpl is None:
+        return None
+    try:
+        import cv2
+
+        h, w = int(image.shape[0]), int(image.shape[1])
+        if h <= 0 or w <= 0:
+            return None
+        y_end = max(1, min(h, round(h * roi_y_ratio)))
+        x_start = max(0, min(w - 1, round(w * roi_x_min_ratio)))
+        strip = image[0:y_end, x_start:w]
+        sh, sw = strip.shape[:2]
+        th, tw = tpl.shape[:2]
+        scaled = tpl
+        if (w, h) != (1920, 1080):
+            ntw = max(8, round(tw * w / 1920.0))
+            nth = max(8, round(th * h / 1080.0))
+            if (ntw, nth) != (tw, th):
+                scaled = cv2.resize(tpl, (ntw, nth))
+                th, tw = scaled.shape[:2]
+        if th > sh or tw > sw:
+            return None
+        strip_g = _grad_mag(strip)
+        tpl_g = _grad_mag(scaled)
+        # Drop the outer 3px gradient seam so lobby background edges don't dominate.
+        if th > 16 and tw > 16:
+            tpl_g = tpl_g[3:-3, 3:-3]
+            ox = oy = 3
+        else:
+            ox = oy = 0
+        res = cv2.matchTemplate(strip_g, tpl_g, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        if float(max_val) < threshold:
+            return None
+        cx = x_start + max_loc[0] - ox + tw / 2.0
+        cy = max_loc[1] - oy + th / 2.0
+        return Point(round(cx * 1920.0 / w), round(cy * 1080.0 / h))
+    except Exception:
+        return None
 # 对战统计页右下角「一键领取」，OCR 常只读出「键领取」。
 SEASON_CLAIM_ALL = Point(1050, 920)
 # 登录分享页「本周首次分享 - 前往领取」。
@@ -330,8 +393,15 @@ class LoginRoutineRunner:
                 loaded = await self.ui.wait_for(*SEASON_LABELS, timeout=5)
                 if loaded is not None:
                     return loaded
-        # 活动限定图标出现时顶栏会整体位移，按常见三档位置依次尝试。
-        for point in (REASONING_ICON, Point(1026, 50), Point(995, 50)):
+        # 优先按顶部梯度模板定位「推理之径」，避免活动增减导致固定坐标失配。
+        tpl_point = _find_topbar_icon(frame, "topbar_reasoning_icon.png")
+        if tpl_point is not None:
+            if await self.ui.click_reference(tpl_point, f"{action}_icon_tpl"):
+                loaded = await self.ui.wait_for(*SEASON_LABELS, timeout=5)
+                if loaded is not None:
+                    return loaded
+        # 活动限定图标出现时顶栏会整体位移，按常见多档位置依次兜底。
+        for point in (Point(1055, 75), REASONING_ICON, Point(1026, 50), Point(995, 50)):
             if not await self.ui.click_reference(point, f"{action}_topbar"):
                 continue
             loaded = await self.ui.wait_for(*SEASON_LABELS, timeout=5)
@@ -1045,7 +1115,8 @@ class LoginRoutineRunner:
             return RoutineResult(name, "failed", "游戏窗口不可用")
         if not frame.text.has("一键领取"):
             if frame.text.has(*HOME_LABELS):
-                if not await self.ui.click_reference(SOCIAL_ICON, "open_mail"):
+                mail_pt = _find_topbar_icon(frame, "topbar_social_icon.png") or SOCIAL_ICON
+                if not await self.ui.click_reference(mail_pt, "open_mail"):
                     return RoutineResult(name, "failed", "社交入口点击失败")
                 await self.ui.sleep(1.0)
                 frame = await self.ui.read()
@@ -1085,7 +1156,8 @@ class LoginRoutineRunner:
                 await self._return_home()
                 frame = await self.ui.read()
             if frame is not None and frame.text.has(*HOME_LABELS):
-                if not await self.ui.click_reference(GUILD_ICON, "open_guild"):
+                guild_pt = _find_topbar_icon(frame, "topbar_guild_icon.png") or GUILD_ICON
+                if not await self.ui.click_reference(guild_pt, "open_guild"):
                     return RoutineResult(name, "failed", "协会图标点击失败")
                 frame = await self.ui.wait_for(*inside, timeout=10)
             if frame is None or not frame.text.has("协会商店", "签到"):
@@ -1247,7 +1319,8 @@ class LoginRoutineRunner:
             return RoutineResult(name, "skipped_already")
 
         if frame.text.has(*HOME_LABELS):
-            if not await self.ui.click_reference(STORE_ICON, "open_store"):
+            store_pt = _find_topbar_icon(frame, "topbar_store_icon.png") or STORE_ICON
+            if not await self.ui.click_reference(store_pt, "open_store"):
                 return RoutineResult(name, "failed", "商城图标点击失败")
             frame = await self.ui.wait_for(*STORE_LABELS, timeout=10)
             if frame is None:
@@ -1261,7 +1334,8 @@ class LoginRoutineRunner:
                     break
             if frame is None or not frame.text.has(*HOME_LABELS):
                 return RoutineResult(name, "unavailable", "当前界面不是归宿或商城")
-            if not await self.ui.click_reference(STORE_ICON, "open_store"):
+            store_pt = _find_topbar_icon(frame, "topbar_store_icon.png") or STORE_ICON
+            if not await self.ui.click_reference(store_pt, "open_store"):
                 return RoutineResult(name, "failed", "商城图标点击失败")
             frame = await self.ui.wait_for(*STORE_LABELS, timeout=10)
             if frame is None:

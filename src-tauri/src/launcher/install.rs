@@ -11,7 +11,9 @@ use std::{
     time::Duration,
 };
 
-const UNPACKER: &str = "https://github.com/jrathlev/InnoUnpacker-Windows-GUI/releases/download/ui_2_2_13/innounp-2.zip";
+const UNPACKER: &str = "https://github.com/jrathlev/InnoUnpacker-Windows-GUI/releases/download/ui_2_2_14/innounp-2.zip";
+const UNPACKER_SIZE: u64 = 621366;
+const UNPACKER_SHA256: &str = "078ddb005aa17e669f0b5545980bff92200f7401418174172dca0d75f9e5d8f0";
 
 #[cfg(test)]
 fn verify_download(bytes: &[u8], size: u64, sha256: &str) -> Result<(), String> {
@@ -147,8 +149,8 @@ pub(super) async fn install(
         UNPACKER,
         source,
         &unpacker_zip,
-        618221,
-        "10fce27b6344b7674d5625cc34afca1c88c12183d957c6d93e401097fa2556cd",
+        UNPACKER_SIZE,
+        UNPACKER_SHA256,
         cancelled,
         &progress,
     )
@@ -222,5 +224,12 @@ mod tests {
         assert!(verify_download(b"abc", 3, hash).is_ok());
         assert!(verify_download(b"abd", 3, hash).is_err());
         assert!(verify_download(b"ab", 3, hash).is_err());
+    }
+
+    #[test]
+    fn unpacker_pin_matches_current_release_metadata() {
+        assert!(UNPACKER.ends_with("/ui_2_2_14/innounp-2.zip"));
+        assert_eq!(UNPACKER_SIZE, 621366);
+        assert_eq!(UNPACKER_SHA256.len(), 64);
     }
 }

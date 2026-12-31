@@ -1664,7 +1664,7 @@ class JournalTask(AutomationTask):
                 shared_matches = self._sync_shared_matches(ctx, cycles_now)
                 # ★ 2026-12-19 b41（D006 可回退）：轮间领取对局奖励。
                 need_claim = False
-                if (self._claim_attempts < 2
+                if (self._claim_attempts < 4
                         and bool(getattr(settings, "battle_claim_midrun_enabled", True))
                         and cycles_now > self._last_claim_cycles):
                     claim_ok, min_matches = self._claim_gate(ctx)
@@ -1829,7 +1829,7 @@ class JournalTask(AutomationTask):
                 if cycles_total > self._last_sell_cycles:
                     return True
         if (ctx is not None
-                and self._claim_attempts < 2
+                and self._claim_attempts < 4
                 and bool(getattr(settings, "battle_claim_midrun_enabled", True))
                 and cycles_total > self._last_claim_cycles):
             claim_ok, min_matches = self._claim_gate(ctx)
