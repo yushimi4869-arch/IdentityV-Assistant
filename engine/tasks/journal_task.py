@@ -1886,7 +1886,16 @@ class JournalTask(AutomationTask):
                     and getattr(ctx, "capture", None) is not None):
                 entry = await ensure_mode_entry(ctx, control, "journal")
                 if entry.status == "unknown":
-                    await self._log(ctx, "warning", f"领奖后返回加页手记未确定：{entry.detail}")
+                    await self._log(ctx, "warning", f"领奖后返回加页手记未确定：{entry.detail}；尝试先回大厅重试")
+                    try:
+                        await runner._return_home()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
+                    entry = await ensure_mode_entry(ctx, control, "journal")
+                    if entry.status == "unknown":
+                        await self._log(ctx, "warning", f"领奖后二次返回加页手记仍未确定：{entry.detail}")
         except asyncio.CancelledError:
             raise
         except Exception as error:      # noqa: BLE001 - 领取失败不影响下一局

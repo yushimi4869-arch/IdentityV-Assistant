@@ -317,14 +317,9 @@ class LoginRoutineRunner:
             frame = await self.ui.read()
         if frame is not None and frame.text.has(*SEASON_LABELS):
             return frame
-        # The 推演 lobby (加页手记匹配界面) keeps the same top bar without the
-        # 归宿-only labels; its 推理之径 icon is still at the measured point.
-        if frame is not None and not frame.text.has(*HOME_LABELS):
-            if frame.text.has("推理之径", "商城", "设置"):
-                if await self.ui.click_reference(REASONING_ICON, f"{action}_topbar"):
-                    loaded = await self.ui.wait_for(*SEASON_LABELS, timeout=8)
-                    if loaded is not None:
-                        return loaded
+        # 2026-12-31 b84：若当前在加页手记匹配界面（含「开始推演」），不能直接点顶栏
+        # (1122, 50)，必须先经 _return_home() 点左上退出箭头+确认弹窗回到归宿大厅，
+        # 再点击顶部「推理之径」（线索板）图标打开对战统计页签。
         if frame is None or not frame.text.has(*HOME_LABELS):
             await self._return_home()
             frame = await self.ui.read()
@@ -1343,6 +1338,28 @@ class LoginRoutineRunner:
         frame = await self.ui.read()
         if frame is not None and frame.text.has(*HOME_LABELS):
             return
+        # 若已弹出退出加页手记确认框，直接点「确定」并等待回到归宿大厅。
+        if frame is not None and frame.text.has("匹配界面") and frame.text.has("确定"):
+            if await self.ui.click_text("确定", action="exit_journal_lobby"):
+                home = await self.ui.wait_for(*HOME_LABELS, timeout=6)
+                if home is not None:
+                    return
+                frame = await self.ui.read()
+        # 加页手记大厅（匹配界面）：先点左上角退出箭头，再点确认框「确定」回主界面。
+        if frame is not None and frame.text.has("开始推演"):
+            if await self.ui.click_reference(Point(46, 80), "exit_journal_lobby_back"):
+                await self.ui.sleep(0.8)
+                confirm = await self.ui.wait_for("确定", *HOME_LABELS, timeout=4)
+                if confirm is not None and confirm.text.has(*HOME_LABELS):
+                    return
+                if confirm is not None and confirm.text.has("确定"):
+                    if await self.ui.click_text("确定", action="exit_journal_lobby"):
+                        home = await self.ui.wait_for(*HOME_LABELS, timeout=6)
+                        if home is not None:
+                            return
+                frame = await self.ui.read()
+                if frame is not None and frame.text.has(*HOME_LABELS):
+                    return
         if frame is not None and frame.text.has(*BACK_ARROW_SUBPAGES):
             if await self.ui.click_reference(Point(46, 80), "return_home_back"):
                 await self.ui.sleep(0.6)

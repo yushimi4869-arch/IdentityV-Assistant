@@ -281,3 +281,110 @@ def test_maybe_claim_rechecks_unverified_skipped_already_at_three_matches(monkey
     # Once verified, the 4th match skips cleanly.
     assert asyncio.run(maybe_claim_daily_battle_rewards(ctx, ctrl, source="hunter_match")) is None
     assert called == [True]
+
+
+def test_open_season_page_exits_journal_lobby_before_clicking_topbar() -> None:
+    events: list[str] = []
+
+    class _FakeText:
+        def __init__(self, labels: tuple[str, ...]) -> None:
+            self._labels = labels
+            self.normalized = "".join(labels)
+
+        def has(self, *terms: str, min_confidence: float = 0.0) -> bool:
+            return any(t in self._labels for t in terms)
+
+    class _FakeFrame:
+        def __init__(self, labels: tuple[str, ...]) -> None:
+            self.text = _FakeText(labels)
+
+    state = {"step": "journal"}
+
+    class _FakeUI:
+        async def read(self):
+            mapping = {
+                "journal": ("开始推演", "推理之径", "商城"),
+                "confirm": ("匹配界面", "确定"),
+                "home": ("编辑大厅", "推理之径"),
+                "season": ("剧情奖励", "对战统计", "登录分享"),
+            }
+            return _FakeFrame(mapping[state["step"]])
+
+        async def sleep(self, _sec: float) -> None:
+            return None
+
+        async def click_reference(self, point, action: str) -> bool:
+            events.append(f"ref:{action}:{point.x},{point.y}")
+            if action == "exit_journal_lobby_back":
+                state["step"] = "confirm"
+                return True
+            return False
+
+        async def click_text(self, label: str, *, action: str) -> bool:
+            events.append(f"txt:{action}:{label}")
+            if action == "exit_journal_lobby" and label == "确定":
+                state["step"] = "home"
+                return True
+            if action == "open_battle_stats_label" and label == "推理之径":
+                assert state["step"] == "home", "must exit journal lobby before clicking reasoning icon"
+                state["step"] = "season"
+                return True
+            return False
+
+        async def wait_for(self, *terms: str, timeout: float = 0.0):
+            frame = await self.read()
+            return frame if frame.text.has(*terms) else None
+
+        async def press(self, key: str, action: str) -> bool:
+            events.append(f"key:{action}:{key}")
+            return True
+
+    runner = object.__new__(lr.LoginRoutineRunner)
+    runner.ui = _FakeUI()
+    frame = asyncio.run(runner._open_season_page("open_battle_stats"))
+    assert frame is not None and frame.text.has("对战统计")
+    assert events == [
+        "ref:exit_journal_lobby_back:46,80",
+        "txt:exit_journal_lobby:确定",
+        "txt:open_battle_stats_label:推理之径",
+    ]
+
+
+def test_return_home_clicks_confirm_when_exit_dialog_already_open() -> None:
+    events: list[str] = []
+
+    class _FakeText:
+        def __init__(self, labels: tuple[str, ...]) -> None:
+            self._labels = labels
+            self.normalized = "".join(labels)
+
+        def has(self, *terms: str, min_confidence: float = 0.0) -> bool:
+            return any(t in self._labels for t in terms)
+
+    class _FakeFrame:
+        def __init__(self, labels: tuple[str, ...]) -> None:
+            self.text = _FakeText(labels)
+
+    state = {"step": "confirm"}
+
+    class _FakeUI:
+        async def read(self):
+            return _FakeFrame(("匹配界面", "确定") if state["step"] == "confirm" else ("编辑大厅",))
+
+        async def click_text(self, label: str, *, action: str) -> bool:
+            events.append(f"{action}:{label}")
+            state["step"] = "home"
+            return True
+
+        async def wait_for(self, *terms: str, timeout: float = 0.0):
+            frame = await self.read()
+            return frame if frame.text.has(*terms) else None
+
+        async def press(self, _key: str, action: str) -> bool:
+            events.append(f"press:{action}")
+            return True
+
+    runner = object.__new__(lr.LoginRoutineRunner)
+    runner.ui = _FakeUI()
+    asyncio.run(runner._return_home())
+    assert events == ["exit_journal_lobby:确定"]
