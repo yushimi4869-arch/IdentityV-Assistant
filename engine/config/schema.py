@@ -91,6 +91,8 @@ class AutomationConfig(_ConfigModel):
     login_stuck_recover_interval_sec: Annotated[StrictFloat, Field(ge=5, le=300)] = 20.0
     login_stuck_recover_max: Annotated[StrictInt, Field(ge=1, le=20)] = 8
     login_timeout_retry_max: Annotated[StrictInt, Field(ge=0, le=5)] = 2
+    login_game_update_wait_enabled: StrictBool = True
+    login_game_update_timeout_seconds: Annotated[StrictInt, Field(ge=60, le=7200)] = 2400
     login_account_uuid: StrictStr = ""
     login_account_name: StrictStr = ""
     login_routine: LoginRoutineConfig = Field(default_factory=LoginRoutineConfig)

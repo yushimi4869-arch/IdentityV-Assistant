@@ -350,12 +350,16 @@ fn launch_direct(
     if borderless {
         args.push("-popupwindow");
     }
+    // Bypass idv-login's Python mitmproxy for NetEase patch/CDN hosts so large
+    // multi-GB downloads do not choke mitmproxy (911x network request failed).
+    // Auth endpoints (service.mkey.163.com, sdk-os.mpsdk.easebar.com) stay proxied.
+    const GAME_NO_PROXY: &str = "localhost,127.0.0.1,::1,h55.gsf.netease.com,listsvr.x.netease.com,.gsf.netease.com,.gph.netease.com,.gdl.netease.com,.x.netease.com,.update.netease.com,.nie.netease.com,.fp.ps.netease.com";
     let child = std::process::Command::new(path)
         .args(&args)
         .current_dir(path.parent().ok_or("游戏目录无效")?)
         .env("HTTP_PROXY", &proxy)
         .env("HTTPS_PROXY", &proxy)
-        .env("NO_PROXY", "localhost,127.0.0.1,::1")
+        .env("NO_PROXY", GAME_NO_PROXY)
         .env_remove("ALL_PROXY")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

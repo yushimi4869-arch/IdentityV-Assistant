@@ -43,11 +43,29 @@ _STAGE_LABELS = {
     "lobby_song_popup": "大厅歌声弹窗",
     "journal_settle": "对局结算页",
     "journal_active": "加页手记/对局内画面",
+    "game_updating": "游戏更新/下载资源页",
+    "game_update_error": "游戏下载失败弹窗",
     "home_lobby": "归宿大厅",
 }
 
 _ANNOUNCEMENT_OCR_HINTS = ("公告", "维护", "更新", "知道了", "活动", "版本", "修复")
 _DEFAULT_ANNOUNCEMENT_HEURISTIC_MAX = 8
+_UPDATE_PROGRESS_HINTS = (
+    "正在下载",
+    "下载资源",
+    "下载进度",
+    "资源下载",
+    "资源更新",
+    "正在更新",
+    "版本更新",
+    "补丁更新",
+    "正在校验",
+    "校验文件",
+    "正在解压",
+    "解压资源",
+    "下载速度",
+)
+_UPDATE_ERROR_HINTS = ("下载失败", "更新失败", "解压失败", "校验失败")
 
 
 def _integrity_pair(hwnd: int) -> tuple[str, str]:
@@ -124,6 +142,10 @@ class LoginLobbyTask(AutomationTask):
         self._announcement_from_heuristic = False
         self._heuristic_announcement_exhausted = False
         self._last_ocr_snippet = "（空）"
+        self._update_started_at = 0.0
+        self._last_update_log_at = 0.0
+        self._update_retry_count = 0
+        self._update_retry_point: Point | None = None
 
     async def run(self, ctx: AutomationContext, control: TaskControl) -> TaskFinishReason:
         deadline = _ActiveDeadline(monotonic() + ctx.config.automation.login_timeout_seconds)
@@ -176,6 +198,12 @@ class LoginLobbyTask(AutomationTask):
             )
             self._heuristic_announcement_exhausted = False
             self._announcement_from_heuristic = False
+            self._update_wait_enabled = bool(
+                getattr(ctx.config.automation, "login_game_update_wait_enabled", True)
+            )
+            self._update_started_at = 0.0
+            self._last_update_log_at = 0.0
+            self._update_retry_count = 0
             while True:
                 try:
                     stage, window, deadline = await self._wait_for_confirmed_stage(ctx, control, deadline)
@@ -225,6 +253,65 @@ class LoginLobbyTask(AutomationTask):
                         ctx,
                         f"识别到登录阶段：{_STAGE_LABELS.get(stage, stage)}",
                     )
+                if stage == "game_updating":
+                    update_limit = int(
+                        getattr(ctx.config.automation, "login_game_update_timeout_seconds", 2400)
+                        or 2400
+                    )
+                    now = monotonic()
+                    if not self._update_started_at:
+                        self._update_started_at = now
+                    elapsed = now - self._update_started_at
+                    if elapsed >= update_limit:
+                        self._dump_timeout_frame()
+                        raise TimeoutError(
+                            f"游戏更新/下载超过 {update_limit}s 未完成（OCR={self._last_ocr_snippet}）"
+                        )
+                    # Freeze login deadline while game downloads patches; never click/ESC.
+                    deadline.expires_at = max(
+                        deadline.expires_at,
+                        now + ctx.config.automation.login_timeout_seconds,
+                    )
+                    self._none_since = 0.0
+                    self._unchanged_streak = 0
+                    if now - self._last_update_log_at >= 15.0:
+                        self._last_update_log_at = now
+                        await self._log(
+                            ctx,
+                            f"游戏正在更新/下载资源（已等待 {int(elapsed)}s/{update_limit}s，"
+                            f"暂停登录超时，OCR={self._last_ocr_snippet}）",
+                        )
+                    await self._random_delay(
+                        ctx, control, 2000, 0, deadline, freeze_deadline=True
+                    )
+                    continue
+                if stage == "game_update_error":
+                    now = monotonic()
+                    if not self._update_started_at:
+                        self._update_started_at = now
+                    deadline.expires_at = max(
+                        deadline.expires_at,
+                        now + ctx.config.automation.login_timeout_seconds,
+                    )
+                    self._none_since = 0.0
+                    self._update_retry_count += 1
+                    if self._update_retry_count > 20:
+                        self._dump_timeout_frame()
+                        raise TimeoutError(
+                            f"游戏更新连续下载失败 {self._update_retry_count - 1} 次（OCR={self._last_ocr_snippet}）"
+                        )
+                    pt = self._update_retry_point or Point(960, 620)
+                    await self._click_plain(ctx, control, deadline, pt, "game_update_retry")
+                    await self._log(
+                        ctx,
+                        f"检测到游戏下载失败弹窗，点击重试（{self._update_retry_count}/20，"
+                        f"OCR={self._last_ocr_snippet}）",
+                        level="warning",
+                    )
+                    await self._random_delay(
+                        ctx, control, 3000, 0, deadline, freeze_deadline=True
+                    )
+                    continue
                 if stage in {"home_lobby", "journal_active"}:
                     break
                 if stage == "account_login":
@@ -637,8 +724,12 @@ class LoginLobbyTask(AutomationTask):
         # task sits there until the login timeout.
         self._song_popup_point = None
         self._settle_continue_point = None
+        self._update_retry_point = None
         self._announcement_from_heuristic = False
         self._last_ocr_snippet = self._format_ocr_snippet(text)
+        update_stage = self._classify_update_stage(text, image.shape[:2] if hasattr(image, "shape") else (1080, 1920))
+        if update_stage is not None:
+            return update_stage
         if text.has("点击继续", "点击任意区域继续", min_confidence=0.5) and text.has(
             "迷失", "真相揭示", "带出价值", "本局提交", "本局记录", min_confidence=0.5
         ):
@@ -710,6 +801,36 @@ class LoginLobbyTask(AutomationTask):
             return "announcement"
         if is_platform_choice(image):
             return "platform_choice"
+        return None
+
+    def _classify_update_stage(
+        self, text: Any, shape: tuple[int, ...] = (1080, 1920)
+    ) -> str | None:
+        """Recognize in-game patch download/verify/retry screens (D006 toggleable)."""
+        if not getattr(self, "_update_wait_enabled", True):
+            return None
+        if text.has(*_UPDATE_ERROR_HINTS, min_confidence=0.45) or (
+            text.has("下载", min_confidence=0.45)
+            and text.has("请重新尝试", "重新尝试", min_confidence=0.45)
+        ):
+            height = max(1, int(shape[0])) if len(shape) >= 2 else 1080
+            width = max(1, int(shape[1])) if len(shape) >= 2 else 1920
+            for label in ("重新尝试", "重试", "确定"):
+                hit = text.find(label, min_confidence=0.45)
+                if hit is not None:
+                    box = hit.result.bbox
+                    self._update_retry_point = Point(
+                        round((box.left + box.width / 2) * 1920 / width),
+                        round((box.top + box.height / 2) * 1080 / height),
+                    )
+                    break
+            return "game_update_error"
+        if text.has(*_UPDATE_PROGRESS_HINTS, min_confidence=0.45):
+            return "game_updating"
+        if text.has("下载", "更新", min_confidence=0.45) and text.has(
+            "MB", "KB", "GB", "%", "MB/s", "KB/s", min_confidence=0.45
+        ):
+            return "game_updating"
         return None
 
     @staticmethod
